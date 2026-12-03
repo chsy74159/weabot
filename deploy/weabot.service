@@ -1,0 +1,27 @@
+[Unit]
+Description=Weabot 2.0 Polymarket METAR/NOAA Quant Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=weabot
+Group=weabot
+WorkingDirectory=/opt/weabot
+EnvironmentFile=/opt/weabot/.env
+ExecStart=/opt/weabot/.venv/bin/weabot
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/weabot/data /opt/weabot/logs
+
+[Install]
+WantedBy=multi-user.target

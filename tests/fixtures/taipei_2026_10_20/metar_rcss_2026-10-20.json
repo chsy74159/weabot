@@ -1,0 +1,1978 @@
+[
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T12:09:33.922Z",
+    "obsTime": 1792497600,
+    "reportTime": "2026-10-20T12:00:00.000Z",
+    "temp": 28,
+    "dewp": 24,
+    "wdir": 90,
+    "wspd": 8,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 201200Z 09008KT 9999 FEW020 BKN038 28/24 Q1015 NOSIG RMK A2998",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "BKN",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "BKN",
+        "base": 3800
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T11:36:24.340Z",
+    "obsTime": 1792495800,
+    "reportTime": "2026-10-20T11:30:00.000Z",
+    "temp": 28,
+    "dewp": 24,
+    "wdir": 100,
+    "wspd": 9,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 201130Z 10009KT 9999 FEW020 28/24 Q1014 NOSIG RMK A2997",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T11:09:30.227Z",
+    "obsTime": 1792494000,
+    "reportTime": "2026-10-20T11:00:00.000Z",
+    "temp": 28,
+    "dewp": 24,
+    "wdir": 100,
+    "wspd": 7,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 201100Z 10007KT 9999 FEW020 SCT040 28/24 Q1014 NOSIG RMK A2995",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 4000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T10:36:23.865Z",
+    "obsTime": 1792492200,
+    "reportTime": "2026-10-20T10:30:00.000Z",
+    "temp": 29,
+    "dewp": 24,
+    "wdir": 90,
+    "wspd": 7,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 201030Z 09007KT 9999 FEW020 SCT040 BKN060 29/24 Q1013 NOSIG RMK A2994",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "BKN",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 4000
+      },
+      {
+        "cover": "BKN",
+        "base": 6000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T10:09:21.543Z",
+    "obsTime": 1792490400,
+    "reportTime": "2026-10-20T10:00:00.000Z",
+    "temp": 30,
+    "dewp": 24,
+    "wdir": 100,
+    "wspd": 7,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 201000Z 10007KT 9999 FEW020 SCT035 BKN060 30/24 Q1013 NOSIG RMK A2994",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "BKN",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      },
+      {
+        "cover": "BKN",
+        "base": 6000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T09:36:29.659Z",
+    "obsTime": 1792488600,
+    "reportTime": "2026-10-20T09:30:00.000Z",
+    "temp": 30,
+    "dewp": 25,
+    "wdir": "VRB",
+    "wspd": 2,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200930Z VRB02KT 9999 FEW020 SCT035 BKN060 30/25 Q1013 NOSIG RMK A2992",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "BKN",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      },
+      {
+        "cover": "BKN",
+        "base": 6000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T09:06:29.189Z",
+    "obsTime": 1792486800,
+    "reportTime": "2026-10-20T09:00:00.000Z",
+    "temp": 31,
+    "dewp": 25,
+    "wdir": 290,
+    "wspd": 5,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200900Z 29005KT 9999 FEW020 SCT060 31/25 Q1012 NOSIG RMK A2991",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 6000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T08:36:27.918Z",
+    "obsTime": 1792485000,
+    "reportTime": "2026-10-20T08:30:00.000Z",
+    "temp": 32,
+    "dewp": 26,
+    "wdir": 300,
+    "wspd": 7,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200830Z 30007KT 9999 FEW025 SCT045 32/26 Q1012 NOSIG RMK A2991",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      },
+      {
+        "cover": "SCT",
+        "base": 4500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T08:06:23.784Z",
+    "obsTime": 1792483200,
+    "reportTime": "2026-10-20T08:00:00.000Z",
+    "temp": 33,
+    "dewp": 26,
+    "wdir": 300,
+    "wspd": 6,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200800Z 30006KT 260V330 9999 FEW025 SCT045 33/26 Q1012 NOSIG RMK A2990",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      },
+      {
+        "cover": "SCT",
+        "base": 4500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T07:36:29.827Z",
+    "obsTime": 1792481400,
+    "reportTime": "2026-10-20T07:30:00.000Z",
+    "temp": 34,
+    "dewp": 26,
+    "wdir": 300,
+    "wspd": 7,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200730Z 30007KT 280V340 9999 FEW025 SCT050 34/26 Q1012 NOSIG RMK A2989",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      },
+      {
+        "cover": "SCT",
+        "base": 5000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T07:06:31.046Z",
+    "obsTime": 1792479600,
+    "reportTime": "2026-10-20T07:00:00.000Z",
+    "temp": 35,
+    "dewp": 27,
+    "wdir": 280,
+    "wspd": 5,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200700Z 28005KT 220V330 9999 FEW025 SCT050 35/27 Q1012 NOSIG RMK A2989",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      },
+      {
+        "cover": "SCT",
+        "base": 5000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T06:36:18.789Z",
+    "obsTime": 1792477800,
+    "reportTime": "2026-10-20T06:30:00.000Z",
+    "temp": 34,
+    "dewp": 26,
+    "wdir": 290,
+    "wspd": 8,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200630Z 29008KT 270V330 9999 FEW025 SCT050 34/26 Q1012 NOSIG RMK A2990",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      },
+      {
+        "cover": "SCT",
+        "base": 5000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T06:06:46.337Z",
+    "obsTime": 1792476000,
+    "reportTime": "2026-10-20T06:00:00.000Z",
+    "temp": 34,
+    "dewp": 26,
+    "wdir": 300,
+    "wspd": 8,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200600Z 30008KT 9999 FEW025 SCT045 34/26 Q1012 NOSIG RMK A2991",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      },
+      {
+        "cover": "SCT",
+        "base": 4500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T05:36:17.334Z",
+    "obsTime": 1792474200,
+    "reportTime": "2026-10-20T05:30:00.000Z",
+    "temp": 33,
+    "dewp": 26,
+    "wdir": 290,
+    "wspd": 8,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200530Z 29008KT 9999 FEW025 SCT050 33/26 Q1012 NOSIG RMK A2991",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      },
+      {
+        "cover": "SCT",
+        "base": 5000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T05:06:31.767Z",
+    "obsTime": 1792472400,
+    "reportTime": "2026-10-20T05:00:00.000Z",
+    "temp": 32,
+    "dewp": 26,
+    "wdir": 310,
+    "wspd": 5,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200500Z 31005KT 260V360 9999 FEW020 SCT040 32/26 Q1013 NOSIG RMK A2993",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 4000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T04:36:18.023Z",
+    "obsTime": 1792470600,
+    "reportTime": "2026-10-20T04:30:00.000Z",
+    "temp": 33,
+    "dewp": 26,
+    "wdir": 300,
+    "wspd": 6,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200430Z 30006KT 260V320 9999 FEW020 SCT040 33/26 Q1013 NOSIG RMK A2994",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 4000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T04:06:30.084Z",
+    "obsTime": 1792468800,
+    "reportTime": "2026-10-20T04:00:00.000Z",
+    "temp": 33,
+    "dewp": 26,
+    "wdir": 300,
+    "wspd": 6,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200400Z 30006KT 260V360 9999 FEW020 SCT035 33/26 Q1014 NOSIG RMK A2996",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T03:36:30.147Z",
+    "obsTime": 1792467000,
+    "reportTime": "2026-10-20T03:30:00.000Z",
+    "temp": 34,
+    "dewp": 26,
+    "wdir": "VRB",
+    "wspd": 3,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200330Z VRB03KT 9999 FEW020 SCT035 34/26 Q1014 NOSIG RMK A2997",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T03:06:36.612Z",
+    "obsTime": 1792465200,
+    "reportTime": "2026-10-20T03:00:00.000Z",
+    "temp": 34,
+    "dewp": 26,
+    "wdir": "VRB",
+    "wspd": 2,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200300Z VRB02KT 9999 FEW020 SCT035 34/26 Q1015 NOSIG RMK A2998",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T02:36:20.091Z",
+    "obsTime": 1792463400,
+    "reportTime": "2026-10-20T02:30:00.000Z",
+    "temp": 34,
+    "dewp": 25,
+    "wdir": 130,
+    "wspd": 5,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200230Z 13005KT 040V200 9999 FEW020 SCT035 34/25 Q1015 NOSIG RMK A3000",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T02:06:31.403Z",
+    "obsTime": 1792461600,
+    "reportTime": "2026-10-20T02:00:00.000Z",
+    "temp": 33,
+    "dewp": 26,
+    "wdir": 90,
+    "wspd": 5,
+    "visib": "6+",
+    "altim": 1016,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200200Z 09005KT 020V140 9999 FEW020 SCT035 33/26 Q1016 NOSIG RMK A3001",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T01:36:18.301Z",
+    "obsTime": 1792459800,
+    "reportTime": "2026-10-20T01:30:00.000Z",
+    "temp": 32,
+    "dewp": 26,
+    "wdir": 140,
+    "wspd": 5,
+    "visib": "6+",
+    "altim": 1016,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200130Z 14005KT 100V210 9999 FEW020 SCT035 32/26 Q1016 NOSIG RMK A3002",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T01:06:33.769Z",
+    "obsTime": 1792458000,
+    "reportTime": "2026-10-20T01:00:00.000Z",
+    "temp": 32,
+    "dewp": 25,
+    "wdir": 100,
+    "wspd": 7,
+    "visib": "6+",
+    "altim": 1016,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200100Z 10007KT 060V140 9999 FEW020 32/25 Q1016 NOSIG RMK A3002",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T00:36:24.368Z",
+    "obsTime": 1792456200,
+    "reportTime": "2026-10-20T00:30:00.000Z",
+    "temp": 31,
+    "dewp": 25,
+    "wdir": 120,
+    "wspd": 5,
+    "visib": "6+",
+    "altim": 1016,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200030Z 12005KT 080V160 9999 FEW020 31/25 Q1016 NOSIG RMK A3002",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-20T00:06:29.148Z",
+    "obsTime": 1792454400,
+    "reportTime": "2026-10-20T00:00:00.000Z",
+    "temp": 30,
+    "dewp": 25,
+    "wdir": 120,
+    "wspd": 4,
+    "visib": "6+",
+    "altim": 1016,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 200000Z 12004KT 090V150 9999 FEW020 30/25 Q1016 NOSIG RMK A3002",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T23:36:33.559Z",
+    "obsTime": 1792452600,
+    "reportTime": "2026-10-19T23:30:00.000Z",
+    "temp": 30,
+    "dewp": 25,
+    "wdir": 100,
+    "wspd": 3,
+    "visib": "6+",
+    "altim": 1016,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 192330Z 10003KT 050V180 9999 FEW020 30/25 Q1016 NOSIG RMK A3001",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T23:09:20.083Z",
+    "obsTime": 1792450800,
+    "reportTime": "2026-10-19T23:00:00.000Z",
+    "temp": 28,
+    "dewp": 25,
+    "wdir": 110,
+    "wspd": 3,
+    "visib": "6+",
+    "altim": 1016,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 192300Z 11003KT 9999 FEW020 28/25 Q1016 NOSIG RMK A3001",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T22:36:27.734Z",
+    "obsTime": 1792449000,
+    "reportTime": "2026-10-19T22:30:00.000Z",
+    "temp": 27,
+    "dewp": 24,
+    "wdir": 80,
+    "wspd": 3,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 192230Z 08003KT 9999 FEW020 27/24 Q1015 NOSIG RMK A2999",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T22:09:12.973Z",
+    "obsTime": 1792447200,
+    "reportTime": "2026-10-19T22:00:00.000Z",
+    "temp": 26,
+    "dewp": 24,
+    "wdir": "VRB",
+    "wspd": 2,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 192200Z VRB02KT 9999 FEW020 26/24 Q1015 NOSIG RMK A2998",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T21:09:13.826Z",
+    "obsTime": 1792443600,
+    "reportTime": "2026-10-19T21:00:00.000Z",
+    "temp": 26,
+    "dewp": 24,
+    "wdir": 100,
+    "wspd": 3,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 192100Z 10003KT 9999 FEW020 26/24 Q1014 NOSIG RMK A2996",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T20:09:17.482Z",
+    "obsTime": 1792440000,
+    "reportTime": "2026-10-19T20:00:00.000Z",
+    "temp": 26,
+    "dewp": 24,
+    "wdir": 90,
+    "wspd": 3,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 192000Z 09003KT 9999 FEW020 26/24 Q1014 NOSIG RMK A2996",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T19:09:08.134Z",
+    "obsTime": 1792436400,
+    "reportTime": "2026-10-19T19:00:00.000Z",
+    "temp": 27,
+    "dewp": 24,
+    "wdir": 150,
+    "wspd": 4,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191900Z 15004KT 9999 FEW020 27/24 Q1014 NOSIG RMK A2996",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T18:09:12.429Z",
+    "obsTime": 1792432800,
+    "reportTime": "2026-10-19T18:00:00.000Z",
+    "temp": 27,
+    "dewp": 24,
+    "wdir": 90,
+    "wspd": 4,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191800Z 09004KT 9999 FEW020 27/24 Q1014 NOSIG RMK A2995",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T17:09:22.336Z",
+    "obsTime": 1792429200,
+    "reportTime": "2026-10-19T17:00:00.000Z",
+    "temp": 27,
+    "dewp": 24,
+    "wdir": 100,
+    "wspd": 4,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191700Z 10004KT 070V130 9999 FEW025 27/24 Q1014 NOSIG RMK A2996",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T16:09:11.808Z",
+    "obsTime": 1792425600,
+    "reportTime": "2026-10-19T16:00:00.000Z",
+    "temp": 28,
+    "dewp": 24,
+    "wdir": 110,
+    "wspd": 11,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191600Z 11011KT 9999 FEW030 28/24 Q1014 NOSIG RMK A2997",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 3000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T15:39:19.005Z",
+    "obsTime": 1792423800,
+    "reportTime": "2026-10-19T15:30:00.000Z",
+    "temp": 28,
+    "dewp": 25,
+    "wdir": 100,
+    "wspd": 10,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191530Z 10010KT 9999 FEW030 28/25 Q1014 NOSIG RMK A2997",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 3000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T15:09:55.540Z",
+    "obsTime": 1792422000,
+    "reportTime": "2026-10-19T15:00:00.000Z",
+    "temp": 28,
+    "dewp": 25,
+    "wdir": 100,
+    "wspd": 9,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191500Z 10009KT 9999 FEW030 28/25 Q1015 NOSIG RMK A2998",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 3000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T15:04:06.548Z",
+    "obsTime": 1792420200,
+    "reportTime": "2026-10-19T14:30:00.000Z",
+    "temp": 28,
+    "dewp": 25,
+    "wdir": 100,
+    "wspd": 9,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191430Z 10009KT 9999 FEW030 28/25 Q1015 NOSIG RMK A2998",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 3000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T14:09:12.142Z",
+    "obsTime": 1792418400,
+    "reportTime": "2026-10-19T14:00:00.000Z",
+    "temp": 28,
+    "dewp": 25,
+    "wdir": 80,
+    "wspd": 9,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191400Z 08009KT 040V100 9999 FEW028 28/25 Q1015 NOSIG RMK A2998",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2800
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T13:39:17.607Z",
+    "obsTime": 1792416600,
+    "reportTime": "2026-10-19T13:30:00.000Z",
+    "temp": 28,
+    "dewp": 25,
+    "wdir": 90,
+    "wspd": 9,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191330Z 09009KT 9999 FEW025 28/25 Q1015 NOSIG RMK A2999",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T13:09:13.983Z",
+    "obsTime": 1792414800,
+    "reportTime": "2026-10-19T13:00:00.000Z",
+    "temp": 28,
+    "dewp": 25,
+    "wdir": 100,
+    "wspd": 7,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191300Z 10007KT 9999 FEW025 28/25 Q1015 NOSIG RMK A2999",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T12:39:28.957Z",
+    "obsTime": 1792413000,
+    "reportTime": "2026-10-19T12:30:00.000Z",
+    "temp": 28,
+    "dewp": 25,
+    "wdir": 90,
+    "wspd": 6,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191230Z 09006KT 9999 FEW025 28/25 Q1015 NOSIG RMK A2998",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T12:09:14.316Z",
+    "obsTime": 1792411200,
+    "reportTime": "2026-10-19T12:00:00.000Z",
+    "temp": 28,
+    "dewp": 25,
+    "wdir": 110,
+    "wspd": 8,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191200Z 11008KT 9999 FEW025 28/25 Q1014 NOSIG RMK A2997",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T11:36:27.357Z",
+    "obsTime": 1792409400,
+    "reportTime": "2026-10-19T11:30:00.000Z",
+    "temp": 28,
+    "dewp": 25,
+    "wdir": 100,
+    "wspd": 8,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191130Z 10008KT 9999 FEW025 28/25 Q1014 NOSIG RMK A2997",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T11:09:30.073Z",
+    "obsTime": 1792407600,
+    "reportTime": "2026-10-19T11:00:00.000Z",
+    "temp": 29,
+    "dewp": 25,
+    "wdir": 90,
+    "wspd": 8,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191100Z 09008KT 9999 FEW020 29/25 Q1014 NOSIG RMK A2996",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T10:36:22.314Z",
+    "obsTime": 1792405800,
+    "reportTime": "2026-10-19T10:30:00.000Z",
+    "temp": 29,
+    "dewp": 25,
+    "wdir": 90,
+    "wspd": 8,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191030Z 09008KT 040V100 9999 FEW020 29/25 Q1014 NOSIG RMK A2995",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T10:09:19.812Z",
+    "obsTime": 1792404000,
+    "reportTime": "2026-10-19T10:00:00.000Z",
+    "temp": 29,
+    "dewp": 24,
+    "wdir": 100,
+    "wspd": 11,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 191000Z 10011KT 9999 FEW020 29/24 Q1014 NOSIG RMK A2995",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T09:36:23.998Z",
+    "obsTime": 1792402200,
+    "reportTime": "2026-10-19T09:30:00.000Z",
+    "temp": 30,
+    "dewp": 24,
+    "wdir": 100,
+    "wspd": 12,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190930Z 10012KT 9999 FEW020 30/24 Q1013 WS R10 NOSIG RMK A2994",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T09:11:48.805Z",
+    "obsTime": 1792401000,
+    "reportTime": "2026-10-19T09:10:00.000Z",
+    "temp": 30,
+    "dewp": 24,
+    "wdir": 100,
+    "wspd": 13,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "SPECI",
+    "rawOb": "SPECI RCSS 190910Z 10013KT 9999 FEW020 30/24 Q1013 WS R10 NOSIG RMK A2994",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T09:06:28.381Z",
+    "obsTime": 1792400400,
+    "reportTime": "2026-10-19T09:00:00.000Z",
+    "temp": 31,
+    "dewp": 24,
+    "wdir": 110,
+    "wspd": 15,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190900Z 11015KT 9999 FEW020 31/24 Q1013 NOSIG RMK A2993",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T08:36:33.304Z",
+    "obsTime": 1792398600,
+    "reportTime": "2026-10-19T08:30:00.000Z",
+    "temp": 32,
+    "dewp": 24,
+    "wdir": 100,
+    "wspd": 13,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190830Z 10013KT 070V140 9999 FEW020 32/24 Q1013 WS R10 NOSIG RMK A2992",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T08:22:45.439Z",
+    "obsTime": 1792398000,
+    "reportTime": "2026-10-19T08:20:00.000Z",
+    "temp": 32,
+    "dewp": 24,
+    "wdir": 110,
+    "wspd": 15,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "SPECI",
+    "rawOb": "SPECI RCSS 190820Z 11015KT 9999 FEW020 32/24 Q1013 WS R10 NOSIG RMK A2992",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T08:09:18.179Z",
+    "obsTime": 1792396800,
+    "reportTime": "2026-10-19T08:00:00.000Z",
+    "temp": 32,
+    "dewp": 24,
+    "wdir": 110,
+    "wspd": 15,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190800Z 11015KT 9999 FEW020 32/24 Q1012 NOSIG RMK A2991",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T07:36:23.670Z",
+    "obsTime": 1792395000,
+    "reportTime": "2026-10-19T07:30:00.000Z",
+    "temp": 33,
+    "dewp": 25,
+    "wdir": 120,
+    "wspd": 14,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190730Z 12014KT 9999 FEW020 33/25 Q1012 NOSIG RMK A2991",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T07:06:28.445Z",
+    "obsTime": 1792393200,
+    "reportTime": "2026-10-19T07:00:00.000Z",
+    "temp": 34,
+    "dewp": 24,
+    "wdir": 120,
+    "wspd": 14,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190700Z 12014KT 9999 FEW020 34/24 Q1012 WS R10 NOSIG RMK A2991",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T06:41:34.027Z",
+    "obsTime": 1792392000,
+    "reportTime": "2026-10-19T06:40:00.000Z",
+    "temp": 34,
+    "dewp": 25,
+    "wdir": 120,
+    "wspd": 15,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "SPECI",
+    "rawOb": "SPECI RCSS 190640Z 12015KT 9999 FEW020 34/25 Q1012 WS R10 NOSIG RMK A2991",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T06:36:28.057Z",
+    "obsTime": 1792391400,
+    "reportTime": "2026-10-19T06:30:00.000Z",
+    "temp": 34,
+    "dewp": 25,
+    "wdir": 110,
+    "wspd": 14,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190630Z 11014KT 080V150 9999 FEW020 34/25 Q1012 NOSIG RMK A2991",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "FEW",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T06:06:21.558Z",
+    "obsTime": 1792389600,
+    "reportTime": "2026-10-19T06:00:00.000Z",
+    "temp": 34,
+    "dewp": 25,
+    "wdir": 120,
+    "wspd": 14,
+    "visib": "6+",
+    "altim": 1012,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190600Z 12014KT 9999 FEW020 SCT035 34/25 Q1012 NOSIG RMK A2991",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T05:36:22.416Z",
+    "obsTime": 1792387800,
+    "reportTime": "2026-10-19T05:30:00.000Z",
+    "temp": 35,
+    "dewp": 25,
+    "wdir": 140,
+    "wspd": 12,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190530Z 14012KT 080V150 9999 FEW020 SCT035 35/25 Q1013 NOSIG RMK A2992",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T05:06:44.743Z",
+    "obsTime": 1792386000,
+    "reportTime": "2026-10-19T05:00:00.000Z",
+    "temp": 35,
+    "dewp": 25,
+    "wdir": 130,
+    "wspd": 12,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190500Z 13012KT 9999 FEW020 SCT035 35/25 Q1013 NOSIG RMK A2993",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T04:36:26.706Z",
+    "obsTime": 1792384200,
+    "reportTime": "2026-10-19T04:30:00.000Z",
+    "temp": 35,
+    "dewp": 25,
+    "wdir": 130,
+    "wspd": 10,
+    "visib": "6+",
+    "altim": 1013,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190430Z 13010KT 110V190 9999 FEW020 SCT035 35/25 Q1013 NOSIG RMK A2994",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T04:06:24.234Z",
+    "obsTime": 1792382400,
+    "reportTime": "2026-10-19T04:00:00.000Z",
+    "temp": 35,
+    "dewp": 26,
+    "wdir": 130,
+    "wspd": 11,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190400Z 13011KT 9999 FEW020 BKN035 35/26 Q1014 NOSIG RMK A2995",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "BKN",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "BKN",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T03:36:25.877Z",
+    "obsTime": 1792380600,
+    "reportTime": "2026-10-19T03:30:00.000Z",
+    "temp": 34,
+    "dewp": 26,
+    "wdir": 120,
+    "wspd": 10,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190330Z 12010KT 9999 FEW020 BKN035 34/26 Q1014 NOSIG RMK A2996",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "BKN",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "BKN",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T03:06:26.126Z",
+    "obsTime": 1792378800,
+    "reportTime": "2026-10-19T03:00:00.000Z",
+    "temp": 34,
+    "dewp": 27,
+    "wdir": 90,
+    "wspd": 8,
+    "visib": "6+",
+    "altim": 1014,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190300Z 09008KT 050V140 9999 FEW020 BKN035 34/27 Q1014 NOSIG RMK A2997",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "BKN",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "BKN",
+        "base": 3500
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T02:36:19.268Z",
+    "obsTime": 1792377000,
+    "reportTime": "2026-10-19T02:30:00.000Z",
+    "temp": 32,
+    "dewp": 27,
+    "wdir": 70,
+    "wspd": 7,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190230Z 07007KT 040V120 9999 FEW020 BKN032 32/27 Q1015 NOSIG RMK A2998",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "BKN",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "BKN",
+        "base": 3200
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T02:06:28.738Z",
+    "obsTime": 1792375200,
+    "reportTime": "2026-10-19T02:00:00.000Z",
+    "temp": 31,
+    "dewp": 26,
+    "wdir": 90,
+    "wspd": 8,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190200Z 09008KT 9999 FEW020 BKN030 31/26 Q1015 NOSIG RMK A2999",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "BKN",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "BKN",
+        "base": 3000
+      }
+    ],
+    "fltCat": "MVFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T01:36:30.755Z",
+    "obsTime": 1792373400,
+    "reportTime": "2026-10-19T01:30:00.000Z",
+    "temp": 32,
+    "dewp": 26,
+    "wdir": 80,
+    "wspd": 9,
+    "visib": "6+",
+    "altim": 1015,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190130Z 08009KT 050V110 9999 FEW020 BKN032 32/26 Q1015 NOSIG RMK A3000",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "BKN",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "BKN",
+        "base": 3200
+      }
+    ],
+    "fltCat": "VFR"
+  },
+  {
+    "icaoId": "RCSS",
+    "receiptTime": "2026-10-19T01:06:34.364Z",
+    "obsTime": 1792371600,
+    "reportTime": "2026-10-19T01:00:00.000Z",
+    "temp": 31,
+    "dewp": 26,
+    "wdir": 90,
+    "wspd": 10,
+    "visib": "6+",
+    "altim": 1016,
+    "qcField": 16,
+    "metarType": "METAR",
+    "rawOb": "METAR RCSS 190100Z 09010KT 9999 FEW020 SCT032 31/26 Q1016 NOSIG RMK A3001",
+    "lat": 25.069,
+    "lon": 121.552,
+    "elev": 8,
+    "name": "Taipei/Songshan Arpt, TP, TW",
+    "cover": "SCT",
+    "clouds": [
+      {
+        "cover": "FEW",
+        "base": 2000
+      },
+      {
+        "cover": "SCT",
+        "base": 3200
+      }
+    ],
+    "fltCat": "VFR"
+  }
+]

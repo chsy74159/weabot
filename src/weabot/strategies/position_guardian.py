@@ -1,0 +1,155 @@
+"""Position Guardian: emergency stop-loss exit and 0.998 binary-mirrored capital reflow."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+from ..config import RuntimeSettings
+from ..domain.models import MarketOutcomeSpec, OpenPositionView, WeatherEventSpec
+from ..domain.oracle import StationDailyTruth, evaluate_bucket_settlement_state
+from ..domain.orderbook import OrderBookHub
+from ..domain.orders import OrderIntent, quantize_price_to_tick
+
+
+def evaluate_position_guardian(
+    *,
+    positions: list[OpenPositionView],
+    events_by_id: dict[str, WeatherEventSpec],
+    truths_by_event: dict[str, StationDailyTruth],
+    book_hub: OrderBookHub,
+    settings: RuntimeSettings,
+    now_ts: float,
+) -> list[OrderIntent]:
+    """Emit SELL IOC intents for stop-loss breaches or high-bid capital reflow."""
+    if not settings.guardian_enabled and not settings.reflow_enabled:
+        return []
+
+    intents: list[OrderIntent] = []
+    for pos in positions:
+        if pos.shares <= Decimal("0"):
+            continue
+        event = events_by_id.get(pos.event_id)
+        if event is None:
+            continue
+        market: MarketOutcomeSpec | None = next(
+            (m for m in event.markets if m.market_id == pos.market_id), None
+        )
+        if market is None or market.resolved or market.closed:
+            continue
+
+        top = book_hub.top_of_book(pos.token_id)
+        if top is None or top.best_bid is None:
+            continue
+
+        truth = truths_by_event.get(pos.event_id)
+        exit_reason: str | None = None
+        is_stop_loss = False
+
+        if settings.guardian_enabled:
+            if truth is not None and truth.obs_count > 0:
+                s_state = evaluate_bucket_settlement_state(market.bound, truth, event.category)
+                if pos.outcome == "YES" and s_state == "ELIMINATED":
+                    exit_reason = f"Stop-loss: YES bucket {market.bound.label} mathematically ELIMINATED"
+                    is_stop_loss = True
+                elif pos.outcome == "NO" and s_state == "LOCKED_WIN":
+                    exit_reason = f"Stop-loss: NO bucket {market.bound.label} invalidated (YES LOCKED_WIN)"
+                    is_stop_loss = True
+                elif (
+                    pos.outcome == "YES"
+                    and event.category == "highest"
+                    and market.bound.hi_int is not None
+                    and truth.latest_reading is not None
+                    and truth.previous_reading is not None
+                    and truth.latest_reading.temp_c > truth.previous_reading.temp_c
+                ):
+                    # Rising thermal slope approaching upper bound
+                    boundary_c = (
+                        Decimal(market.bound.hi_int) + Decimal("0.5")
+                        if truth.unit == "C"
+                        else (Decimal(market.bound.hi_int) + Decimal("0.5") - Decimal("32"))
+                        * Decimal("5")
+                        / Decimal("9")
+                    )
+                    if truth.latest_reading.temp_c >= boundary_c - settings.stop_loss_temp_buffer_c:
+                        exit_reason = (
+                            f"Stop-loss: station temp {truth.latest_reading.temp_c}°C rising into "
+                            f"upper boundary {market.bound.label}"
+                        )
+                        is_stop_loss = True
+
+            # Orderbook rival breakout or mark-to-market drawdown stop-loss
+            if not is_stop_loss:
+                if pos.outcome == "YES":
+                    for other_m in event.markets:
+                        if other_m.market_id == market.market_id:
+                            continue
+                        is_rival = (
+                            (event.category == "highest" and other_m.bound.sort_key > market.bound.sort_key)
+                            or (event.category == "lowest" and other_m.bound.sort_key < market.bound.sort_key)
+                        )
+                        if not is_rival:
+                            continue
+                        other_top = book_hub.top_of_book(other_m.yes_token_id)
+                        if other_top and other_top.best_bid is not None:
+                            if other_top.best_bid >= settings.stop_loss_higher_bid_trigger:
+                                exit_reason = (
+                                    f"Stop-loss: rival bucket {other_m.bound.label} bid "
+                                    f"{other_top.best_bid} >= {settings.stop_loss_higher_bid_trigger}"
+                                )
+                                is_stop_loss = True
+                                break
+
+            if not is_stop_loss and pos.avg_entry_price > Decimal("0"):
+                ratio_floor = pos.avg_entry_price * settings.stop_loss_price_ratio
+                if top.best_bid <= ratio_floor:
+                    exit_reason = (
+                        f"Stop-loss: bid {top.best_bid} <= {settings.stop_loss_price_ratio} "
+                        f"* entry {pos.avg_entry_price}"
+                    )
+                    is_stop_loss = True
+
+        # Capital reflow take-profit (uses binary-mirrored best_bid!)
+        if exit_reason is None and settings.reflow_enabled:
+            if top.best_bid >= settings.reflow_min_bid:
+                exit_reason = f"Reflow take-profit: mirrored best_bid {top.best_bid} >= {settings.reflow_min_bid}"
+
+        if exit_reason is None:
+            continue
+
+        min_sell_p = quantize_price_to_tick(
+            max(market.tick_size, top.best_bid * Decimal("0.92")) if is_stop_loss else settings.reflow_min_bid,
+            market.tick_size,
+        )
+        slot = int(now_ts // 15)
+        kind_tag = "STOPLOSS" if is_stop_loss else "REFLOW"
+        intents.append(
+            OrderIntent(
+                idempotency_key=f"guardian:{pos.position_id}:{kind_tag}:{slot}",
+                strategy_id="position_guardian",
+                strategy_type=kind_tag.lower(),
+                city=pos.city,
+                station_local_date=pos.station_local_date,
+                event_id=pos.event_id,
+                condition_id=pos.condition_id,
+                market_id=pos.market_id,
+                market_question=pos.market_question,
+                bucket_label=pos.bucket_label,
+                token_id=pos.token_id,
+                counter_token_id=pos.counter_token_id,
+                outcome=pos.outcome,
+                side="SELL",
+                order_kind="MARKET_IOC",
+                limit_price=min_sell_p,
+                amount_usdc=(pos.shares * top.best_bid).quantize(Decimal("0.01")),
+                shares=pos.shares,
+                tick_size=market.tick_size,
+                min_order_size=market.min_order_size,
+                neg_risk=event.neg_risk,
+                post_only=False,
+                reason=exit_reason,
+                position_id=pos.position_id,
+                created_ts=now_ts,
+            )
+        )
+
+    return intents
