@@ -130,6 +130,8 @@ class TradingCoordinator:
         self._candidates: list[CandidateEvaluation] = []
         self._fee_map: dict[str, FeeSchedule] = {}
         self._live_wallet_cash_usdc: Decimal | None = None
+        self._last_rpc_wallet_cash_usdc: Decimal | None = None
+        self._recent_filled_buy_debits: list[tuple[float, Decimal]] = []
         self._live_pol_balance: Decimal = _ZERO
         self._live_remote_position_value_usdc: Decimal | None = None
         self._needs_snapshot_sync: bool = False
@@ -138,6 +140,8 @@ class TradingCoordinator:
         self._started = False
         self._ws_listeners: set[asyncio.Queue[dict[str, Any]]] = set()
         self._risk_log_last_ts: dict[tuple[str, str, str], float] = {}
+        self._cycle_lock = asyncio.Lock()
+        self._reflow_lock = asyncio.Lock()
 
     def _log_throttled_warning(
         self,
@@ -185,41 +189,87 @@ class TradingCoordinator:
         except RuntimeError:
             pass
 
-    async def _execute_fast_intent(self, intent: OrderIntent) -> None:
-        settings = self.runtime_store.settings
-        ev = self._events_by_id.get(intent.event_id)
-        truth = self._truths_by_event.get(intent.event_id)
-        ai_assess = self.ai_sentinel.get_assessment(intent.city)
-        risk = self.risk_gate.evaluate(
-            intent=intent,
-            event=ev,
-            truth=truth,
-            settings=settings,
-            bot_running=self.bot_running,
-            emergency_halted=self.emergency_halted,
-            ai_assessment=ai_assess,
-            is_manual=False,
-        )
-        if not risk.approved:
-            get_log_ring_buffer().add_event(
-                "WARNING",
-                f"[迅捷下单] 风控拦截 {intent.city} {intent.bucket_label}: {risk.reason}",
-                city=intent.city,
-            )
-            return
+    async def _submit_intent_and_sync_cash(
+        self,
+        *,
+        intent: OrderIntent,
+        risk: Any,
+        allow_multi_same_side: bool,
+        allow_existing_position_topup: bool = False,
+        fee_schedule: FeeSchedule | None = None,
+    ) -> ExecutionOutcome:
+        """Submit order via OMS and immediately deduct FILLED BUY spend from in-memory cash guard."""
         outcome = await self.oms.submit_intent(
             intent=intent,
             risk=risk,
-            allow_multi_same_side=settings.allow_multi_strategy_same_side,
-            fee_schedule=self._fee_map.get(intent.market_id),
+            allow_multi_same_side=allow_multi_same_side,
+            allow_existing_position_topup=allow_existing_position_topup,
+            fee_schedule=fee_schedule,
             wallet_cash_usdc=self._live_wallet_cash_usdc,
         )
-        lvl = "INFO" if outcome.accepted else "WARNING"
-        get_log_ring_buffer().add_event(
-            lvl,
-            f"[迅捷下单] {intent.side} {intent.outcome} {intent.city} {intent.bucket_label}: {outcome.message}",
-            city=intent.city,
-        )
+        if (
+            intent.side == "BUY"
+            and outcome.state == "FILLED"
+            and self._live_wallet_cash_usdc is not None
+        ):
+            spent = risk.adjusted_intent.amount_usdc if risk.adjusted_intent is not None else intent.amount_usdc
+            if outcome.order_id:
+                ord_row = await self.ledger.get_order(outcome.order_id)
+                if ord_row is not None:
+                    actual_gross = Decimal(str(ord_row["shares_filled"])) * Decimal(
+                        str(ord_row["avg_fill_price"])
+                    )
+                    actual_fee = Decimal(str(ord_row["fee_usdc"]))
+                    if actual_gross + actual_fee > _ZERO:
+                        spent = actual_gross + actual_fee
+            if spent > _ZERO:
+                self._live_wallet_cash_usdc = max(_ZERO, self._live_wallet_cash_usdc - spent)
+                self._recent_filled_buy_debits.append((self.clock.now_ts(), spent))
+        return outcome
+
+    async def _execute_fast_intent(self, intent: OrderIntent) -> None:
+        accepted = False
+        try:
+            settings = self.runtime_store.settings
+            ev = self._events_by_id.get(intent.event_id)
+            truth = self._truths_by_event.get(intent.event_id)
+            ai_assess = self.ai_sentinel.get_assessment(intent.city)
+            risk = self.risk_gate.evaluate(
+                intent=intent,
+                event=ev,
+                truth=truth,
+                settings=settings,
+                bot_running=self.bot_running,
+                emergency_halted=self.emergency_halted,
+                ai_assessment=ai_assess,
+                is_manual=False,
+            )
+            if not risk.approved:
+                get_log_ring_buffer().add_event(
+                    "WARNING",
+                    f"[迅捷下单] 风控拦截 {intent.city} {intent.bucket_label}: {risk.reason}",
+                    city=intent.city,
+                )
+                return
+            outcome = await self._submit_intent_and_sync_cash(
+                intent=intent,
+                risk=risk,
+                allow_multi_same_side=settings.allow_multi_strategy_same_side,
+                fee_schedule=self._fee_map.get(intent.market_id),
+            )
+            accepted = outcome.accepted
+            lvl = "INFO" if outcome.accepted else "WARNING"
+            get_log_ring_buffer().add_event(
+                lvl,
+                f"[迅捷下单] {intent.side} {intent.outcome} {intent.city} {intent.bucket_label}: {outcome.message}",
+                city=intent.city,
+            )
+        finally:
+            self.fast_engine.complete_trigger(
+                intent,
+                accepted=accepted,
+                now_ts=self.clock.now_ts(),
+            )
 
     async def startup(self) -> None:
         if self._started:
@@ -290,10 +340,15 @@ class TradingCoordinator:
         self.bot_running = False
         self.emergency_halted = True
         self.emergency_reason = reason
-        cancelled = await self.oms.cancel_all_orders()
+        cancelled = await self.oms.cancel_all_orders(fee_map=self._fee_map)
+        remote_note = (
+            f"已撤销 {cancelled} 笔活跃挂单"
+            if self.oms.last_cancel_all_remote_ok
+            else "远端 CLOB 一键撤单失败，已保留本地挂单状态交由对账循环逐笔核验"
+        )
         get_log_ring_buffer().add_event(
             "ERROR",
-            f"[紧急熔断] {reason}；已撤销 {cancelled} 笔活跃挂单",
+            f"[紧急熔断] {reason}；{remote_note}",
             logger_name="Audit",
         )
         return cancelled
@@ -639,14 +694,22 @@ class TradingCoordinator:
         for ord_row in active_orders:
             if ord_row.get("order_kind") not in ("LIMIT_GTC", "LIMIT_GTD"):
                 continue
-            if ord_row.get("side") != "BUY":
-                continue
-
-            strat = strategies_by_id.get(ord_row["strategy_id"])
-            if strat is None or strat.strategy_type != "tail_limit_maker":
-                continue
 
             order_id = ord_row["order_id"]
+            fs = self._fee_map.get(ord_row["market_id"], FeeSchedule())
+            strat = strategies_by_id.get(ord_row["strategy_id"])
+            deadline = float(ord_row.get("local_deadline_ts") or 0.0)
+
+            # Fallback local GTD deadline cancellation for deleted strategies, non-maker strategies, or limit SELLs
+            if ord_row.get("side") != "BUY" or strat is None or strat.strategy_type != "tail_limit_maker":
+                if deadline > 0 and now_ts >= deadline:
+                    await self.oms.cancel_order(
+                        order_id=order_id,
+                        reason="本地 GTD 挂单超时兜底撤单",
+                        fee_schedule=fs,
+                    )
+                continue
+
             token_id = ord_row["token_id"]
             ev = self._events_by_id.get(ord_row["event_id"])
             market = (
@@ -656,7 +719,6 @@ class TradingCoordinator:
             )
             top = self.book_hub.top_of_book(token_id)
             timer_key = f"{strat.id}:{token_id}"
-            fs = self._fee_map.get(ord_row["market_id"], FeeSchedule())
 
             # 1. Cancel on Bid2 invalidation (protects against collapsing support beneath our resting bid)
             if (
@@ -681,7 +743,6 @@ class TradingCoordinator:
                 continue
 
             # 2. Local GTD timeout -> apply reprice_policy
-            deadline = float(ord_row.get("local_deadline_ts") or 0.0)
             if deadline > 0 and now_ts >= deadline:
                 policy = strat.reprice_policy
                 if policy == "keep_until_expiry":
@@ -702,10 +763,17 @@ class TradingCoordinator:
                         if not cancelled:
                             timer.set_cooldown(timer_key, now_ts=now_ts, seconds=60.0)
                             continue
-                        # Re-read remaining notional after cancel (respects partial fills)
-                        req_sh = Decimal(str(ord_row["shares_requested"]))
-                        fil_sh = Decimal(str(ord_row.get("shares_filled") or "0"))
+                        # Re-read fresh order snapshot from DB after cancel (captures last-second partial/full fills!)
+                        # Note: partially-filled-then-cancelled orders finalize with state='FILLED' and shares_filled < shares_requested,
+                        # so we check remaining unfilled shares rather than state == 'FILLED'.
+                        fresh = await self.ledger.get_order(order_id)
+                        if fresh is None:
+                            continue
+                        req_sh = Decimal(str(fresh["shares_requested"]))
+                        fil_sh = Decimal(str(fresh.get("shares_filled") or "0"))
                         rem_sh = max(_ZERO, req_sh - fil_sh)
+                        if rem_sh <= _ZERO:
+                            continue
                         rem_usdc = (rem_sh * new_px).quantize(Decimal("0.01"))
                         new_shares = quantize_shares(rem_usdc, new_px)
                         if rem_usdc >= Decimal("1") and new_shares >= market.min_order_size:
@@ -713,8 +781,8 @@ class TradingCoordinator:
                                 idempotency_key=f"{strat.id}:{token_id}:REPRICE:{int(now_ts)}",
                                 strategy_id=strat.id,
                                 strategy_type=strat.strategy_type,
-                                city=ord_row["city"],
-                                station_local_date=ord_row["station_local_date"],
+                                city=fresh["city"],
+                                station_local_date=fresh["station_local_date"],
                                 event_id=ev.event_id,
                                 condition_id=market.condition_id,
                                 market_id=market.market_id,
@@ -735,6 +803,7 @@ class TradingCoordinator:
                                 local_timeout_seconds=strat.limit_timeout_seconds,
                                 reason=f"[自动重挂] {strat.name} 新挂单价={new_px:.3f}",
                                 created_ts=now_ts,
+                                metadata={"reprice_parent_order_id": order_id},
                             )
                             risk = self.risk_gate.evaluate(
                                 intent=reprice_intent,
@@ -746,19 +815,23 @@ class TradingCoordinator:
                                 is_manual=False,
                             )
                             if risk.approved:
-                                out = await self.oms.submit_intent(
+                                out = await self._submit_intent_and_sync_cash(
                                     intent=reprice_intent,
                                     risk=risk,
                                     allow_multi_same_side=settings.allow_multi_strategy_same_side,
+                                    allow_existing_position_topup=(fil_sh > _ZERO),
                                     fee_schedule=fs,
-                                    wallet_cash_usdc=self._live_wallet_cash_usdc,
                                 )
                                 get_log_ring_buffer().add_event(
                                     "INFO",
-                                    f"[限价重挂] {ord_row['city']} {ord_row['bucket_label']} @{new_px:.3f}: {out.message}",
-                                    city=ord_row["city"],
+                                    f"[限价重挂] {fresh['city']} {fresh['bucket_label']} @{new_px:.3f}: {out.message}",
+                                    city=fresh["city"],
                                 )
-                            continue
+                            else:
+                                timer.set_cooldown(timer_key, now_ts=now_ts, seconds=30.0)
+                        else:
+                            timer.set_cooldown(timer_key, now_ts=now_ts, seconds=30.0)
+                        continue
 
                 # Default: cancel_and_cooldown
                 cancelled = await self.oms.cancel_order(
@@ -770,6 +843,8 @@ class TradingCoordinator:
         """Refresh on-chain collateral (pUSD/USDC/POL) and Polymarket Data API v2 position value."""
         if not self.signer.is_ready:
             self._live_wallet_cash_usdc = None
+            self._last_rpc_wallet_cash_usdc = None
+            self._recent_filled_buy_debits.clear()
             self._live_pol_balance = _ZERO
             self._live_remote_position_value_usdc = None
             return {"balance_ok": False, "position_value_ok": False}
@@ -781,11 +856,39 @@ class TradingCoordinator:
         )
         balance_ok = False
         if isinstance(bal_res, dict) and bal_res.get("query_success"):
-            self._live_wallet_cash_usdc = bal_res["usdc_total"]
+            now_ts = self.clock.now_ts()
+            rpc_cash = bal_res["usdc_total"]
+            # Drop debits older than 12s (already settled or superseded by chain truth)
+            self._recent_filled_buy_debits = [
+                (ts, amt) for ts, amt in self._recent_filled_buy_debits if (now_ts - ts) <= 12.0
+            ]
+            # If RPC cash dropped since previous query, reconcile confirmed debits FIFO
+            if (
+                self._last_rpc_wallet_cash_usdc is not None
+                and rpc_cash < self._last_rpc_wallet_cash_usdc
+                and self._recent_filled_buy_debits
+            ):
+                confirmed_drop = self._last_rpc_wallet_cash_usdc - rpc_cash
+                remaining_debits: list[tuple[float, Decimal]] = []
+                for ts, amt in self._recent_filled_buy_debits:
+                    if confirmed_drop >= amt:
+                        confirmed_drop -= amt
+                    elif confirmed_drop > _ZERO:
+                        remaining_debits.append((ts, amt - confirmed_drop))
+                        confirmed_drop = _ZERO
+                    else:
+                        remaining_debits.append((ts, amt))
+                self._recent_filled_buy_debits = remaining_debits
+
+            self._last_rpc_wallet_cash_usdc = rpc_cash
+            pending_debits = sum((amt for _, amt in self._recent_filled_buy_debits), _ZERO)
+            self._live_wallet_cash_usdc = max(_ZERO, rpc_cash - pending_debits)
             self._live_pol_balance = bal_res["pol"]
             balance_ok = True
         else:
             self._live_wallet_cash_usdc = None
+            self._last_rpc_wallet_cash_usdc = None
+            self._recent_filled_buy_debits.clear()
 
         position_value_ok = False
         if isinstance(pos_res, dict) and pos_res.get("query_success"):
@@ -795,6 +898,10 @@ class TradingCoordinator:
         return {"balance_ok": balance_ok, "position_value_ok": position_value_ok}
 
     async def run_strategy_cycle(self) -> list[ExecutionOutcome]:
+        async with self._cycle_lock:
+            return await self._run_strategy_cycle_locked()
+
+    async def _run_strategy_cycle_locked(self) -> list[ExecutionOutcome]:
         now_ts = self.clock.now_ts()
         settings = self.runtime_store.settings
         strategies = await self.strategy_store.list_all()
@@ -958,12 +1065,11 @@ class TradingCoordinator:
                     city=intent.city,
                 )
                 continue
-            outcome = await self.oms.submit_intent(
+            outcome = await self._submit_intent_and_sync_cash(
                 intent=intent,
                 risk=risk,
                 allow_multi_same_side=settings.allow_multi_strategy_same_side,
                 fee_schedule=fee_map.get(intent.market_id),
-                wallet_cash_usdc=self._live_wallet_cash_usdc,
             )
             outcomes.append(outcome)
             if outcome.accepted:
@@ -996,6 +1102,10 @@ class TradingCoordinator:
         return outcomes
 
     async def run_reflow(self, *, force: bool = False) -> tuple[list[ExecutionOutcome], str]:
+        async with self._reflow_lock:
+            return await self._run_reflow_locked(force=force)
+
+    async def _run_reflow_locked(self, *, force: bool = False) -> tuple[list[ExecutionOutcome], str]:
         now_ts = self.clock.now_ts()
         settings = self.runtime_store.settings
         if self.emergency_halted:
@@ -1025,12 +1135,11 @@ class TradingCoordinator:
             )
             if not risk.approved:
                 continue
-            out = await self.oms.submit_intent(
+            out = await self._submit_intent_and_sync_cash(
                 intent=intent,
                 risk=risk,
                 allow_multi_same_side=False,
                 fee_schedule=self._fee_map.get(intent.market_id),
-                wallet_cash_usdc=self._live_wallet_cash_usdc,
             )
             outcomes.append(out)
             if out.accepted:
@@ -1127,12 +1236,11 @@ class TradingCoordinator:
         if self.signer.is_ready and self._live_wallet_cash_usdc is None:
             await self.refresh_account_balances()
 
-        outcome_res = await self.oms.submit_intent(
+        outcome_res = await self._submit_intent_and_sync_cash(
             intent=intent,
             risk=risk,
             allow_multi_same_side=True,
             fee_schedule=market.fee_schedule,
-            wallet_cash_usdc=self._live_wallet_cash_usdc,
         )
         get_log_ring_buffer().add_event(
             "INFO" if outcome_res.accepted else "WARNING",
@@ -1196,12 +1304,11 @@ class TradingCoordinator:
             emergency_halted=self.emergency_halted,
             is_manual=True,
         )
-        return await self.oms.submit_intent(
+        return await self._submit_intent_and_sync_cash(
             intent=intent,
             risk=risk,
             allow_multi_same_side=False,
             fee_schedule=self._fee_map.get(pos.market_id),
-            wallet_cash_usdc=self._live_wallet_cash_usdc,
         )
 
     async def _settle_resolved_positions(self) -> None:
@@ -1272,7 +1379,8 @@ class TradingCoordinator:
     async def _strategy_loop(self) -> None:
         while True:
             try:
-                await self.run_strategy_cycle()
+                if not self._cycle_lock.locked():
+                    await self.run_strategy_cycle()
             except asyncio.CancelledError:
                 raise
             except Exception as e:

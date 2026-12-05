@@ -114,9 +114,90 @@ def test_fast_reaction_buy_no_ws_trigger_and_ladder_handover() -> None:
     assert intents[0].side == "BUY"
     assert intents[0].token_id == "n33"
 
-    # Ladder automatically handed over to next bucket (m2: 34°C)
+    # Before OMS confirms acceptance, ladder stays on current bucket & in-flight guard blocks duplicates
+    snap_pending = engine.get_status_snapshot("CONNECTED")
+    assert snap_pending["targets"][0]["bucket_label"] == "33°C or below"
+    assert engine.on_ws_book_tick("y33", t0 + 0.55) == []
+
+    # After OMS accepts, ladder hands over to next bucket (m2: 34°C)
+    engine.complete_trigger(intents[0], accepted=True, now_ts=t0 + 0.6)
     snap = engine.get_status_snapshot("CONNECTED")
     assert snap["targets"][0]["bucket_label"] == "34°C"
+
+
+def test_fast_reaction_multi_strategy_window_isolation_and_rejected_retry() -> None:
+    st, ev = _build_event()
+    tz = ZoneInfo(st.tz_name)
+    t0 = datetime(2026, 8, 10, 14, 0, tzinfo=tz).timestamp()
+
+    hub = OrderBookHub()
+    for m in ev.markets:
+        hub.register_pair(m.yes_token_id, m.no_token_id)
+    hub.get_or_create("y33").apply_snapshot(
+        [(Decimal("0.85"), Decimal("50"))], [(Decimal("0.86"), Decimal("50"))], ts=t0
+    )
+
+    # Strategy A has short 1.0s window (high threshold); Strategy B has long 8.0s window (lower threshold)
+    strat_short = StrategyConfig(
+        name="ShortWin",
+        strategy_type="flash_dislocation",
+        market_category="highest",
+        flash_target_side="BUY_NO",
+        fast_trigger_price=Decimal("0.80"),
+        flash_window_seconds=1.0,
+        flash_drop_threshold=Decimal("0.50"),
+        fast_no_max_price=Decimal("0.45"),
+        order_amount_usdc=Decimal("5"),
+    )
+    strat_long = StrategyConfig(
+        name="LongWin",
+        strategy_type="flash_dislocation",
+        market_category="highest",
+        flash_target_side="BUY_NO",
+        fast_trigger_price=Decimal("0.80"),
+        flash_window_seconds=8.0,
+        flash_drop_threshold=Decimal("0.20"),
+        fast_no_max_price=Decimal("0.45"),
+        order_amount_usdc=Decimal("5"),
+    )
+    engine = FastReactionEngine(book_hub=hub)
+    engine.sync_context(
+        events=[ev],
+        summaries_by_event={},
+        strategies=[strat_short, strat_long],
+        settings=RuntimeSettings(fast_reaction_enabled=True),
+        now_ts=t0,
+    )
+
+    # Tick at t0 (0.85) -> recorded ONCE (not twice!)
+    assert engine.on_ws_book_tick("y33", t0) == []
+    assert len(engine._detector._windows["y33"]) == 1
+
+    # Tick at t0 + 6.5s drops to 0.62 -> outside short 5s prune horizon, INSIDE long 8s window!
+    hub.get_or_create("y33").apply_snapshot(
+        [(Decimal("0.62"), Decimal("50"))], [(Decimal("0.64"), Decimal("50"))], ts=t0 + 6.5
+    )
+    intents = engine.on_ws_book_tick("y33", t0 + 6.5)
+    assert len(intents) == 1
+    assert intents[0].strategy_id == strat_long.id
+    assert len(engine._detector._windows["y33"]) == 2
+
+    # Simulate RiskGate/paused rejection -> MUST NOT handover or permanently burn trigger!
+    engine.complete_trigger(intents[0], accepted=False, now_ts=t0 + 6.6, reject_cooldown_seconds=5.0)
+    assert engine.get_status_snapshot("CONNECTED")["targets"][0]["bucket_label"] == "33°C or below"
+    # Cooldown prevents immediate spam
+    assert engine.on_ws_book_tick("y33", t0 + 7.0) == []
+
+    # After cooldown expires, re-prime high price & drop -> can trigger again!
+    hub.get_or_create("y33").apply_snapshot(
+        [(Decimal("0.84"), Decimal("50"))], [(Decimal("0.85"), Decimal("50"))], ts=t0 + 12.0
+    )
+    assert engine.on_ws_book_tick("y33", t0 + 12.0) == []
+    hub.get_or_create("y33").apply_snapshot(
+        [(Decimal("0.61"), Decimal("50"))], [(Decimal("0.63"), Decimal("50"))], ts=t0 + 12.5
+    )
+    intents_retry = engine.on_ws_book_tick("y33", t0 + 12.5)
+    assert len(intents_retry) == 1
 
 
 @pytest.mark.asyncio

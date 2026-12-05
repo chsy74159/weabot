@@ -11,7 +11,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
-from typing import Any
+from typing import Any, Literal
 
 from eth_abi import encode as abi_encode
 from eth_account import Account
@@ -640,17 +640,55 @@ class PolymarketClobAdapter:
                 raw_status="network_uncertain",
             )
 
-    async def get_order(self, clob_order_id: str) -> dict[str, Any] | None:
+    async def lookup_order(
+        self, order_id_or_hash: str
+    ) -> tuple[Literal["FOUND", "NOT_FOUND", "ERROR"], dict[str, Any] | None]:
+        """Distinguish definitive CLOB 404/null (NOT_FOUND) from transient HTTP/network failures (ERROR)."""
+        if not order_id_or_hash:
+            return "ERROR", None
         try:
             await self.ensure_api_creds()
-            path = f"/data/order/{clob_order_id}"
+            path = f"/data/order/{order_id_or_hash}"
             headers = self._signer.sign_l2_headers("GET", path, "")
             client = self._http.get("polymarket")
             resp = await client.get(f"{CLOB_BASE_URL}{path}", headers=headers, timeout=8.0)
+            if resp.status_code == 404:
+                return "NOT_FOUND", None
             if resp.status_code == 200:
-                return resp.json()
+                data = resp.json()
+                if data is None:
+                    return "NOT_FOUND", None
+                if isinstance(data, dict) and (data.get("id") or data.get("orderID") or data.get("status")):
+                    return "FOUND", data
+                if isinstance(data, dict) and not data:
+                    return "NOT_FOUND", None
+                return "ERROR", None
+            return "ERROR", None
         except Exception as e:
-            logger.debug(f"[CLOB] get_order({clob_order_id}) error: {e}")
+            logger.debug(f"[CLOB] lookup_order({order_id_or_hash}) error: {e}")
+            return "ERROR", None
+
+    async def get_order(self, clob_order_id: str) -> dict[str, Any] | None:
+        status, data = await self.lookup_order(clob_order_id)
+        return data if status == "FOUND" else None
+
+    async def get_trades(self) -> list[dict[str, Any]] | None:
+        """Query authenticated user trades (/data/trades) to verify instant-filled orphan orders."""
+        try:
+            await self.ensure_api_creds()
+            path = "/data/trades"
+            headers = self._signer.sign_l2_headers("GET", path, "")
+            client = self._http.get("polymarket")
+            resp = await client.get(f"{CLOB_BASE_URL}{path}", headers=headers, timeout=10.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, list):
+                    return [x for x in data if isinstance(x, dict)]
+                if isinstance(data, dict) and isinstance(data.get("data"), list):
+                    return [x for x in data["data"] if isinstance(x, dict)]
+                return []
+        except Exception as e:
+            logger.debug(f"[CLOB] get_trades() error: {e}")
         return None
 
     async def get_open_orders(self) -> list[dict[str, Any]] | None:

@@ -3,13 +3,55 @@
 from __future__ import annotations
 
 import hmac
+import math
 import secrets
 import threading
 import time
+from collections import deque
 
 from fastapi import HTTPException, Request, status
 
 from ..config import EnvSettings
+
+
+class IpAuthRateLimiter:
+    """Thread-safe sliding-window per-IP rate limiter for authentication endpoints."""
+
+    def __init__(self, *, max_attempts: int = 15, window_seconds: float = 60.0):
+        self._max_attempts = max_attempts
+        self._window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def check_and_record(self, client_ip: str, *, now_ts: float | None = None) -> tuple[bool, int]:
+        now = now_ts if now_ts is not None else time.monotonic()
+        cutoff = now - self._window_seconds
+        key = client_ip or "unknown"
+        with self._lock:
+            if len(self._hits) > 512:
+                stale_keys = [
+                    k for k, dq in self._hits.items() if not dq or dq[-1] < cutoff
+                ]
+                for k in stale_keys:
+                    self._hits.pop(k, None)
+            dq = self._hits.setdefault(key, deque())
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= self._max_attempts:
+                retry_after = max(1, math.ceil(self._window_seconds - (now - dq[0])))
+                return False, retry_after
+            dq.append(now)
+            return True, 0
+
+
+def extract_client_ip(request: Request) -> str:
+    """Extract client IP; trust X-Real-IP only when peer is a local reverse proxy (Caddy)."""
+    peer = request.client.host if request.client else ""
+    if peer in ("127.0.0.1", "::1", "localhost"):
+        x_real_ip = (request.headers.get("X-Real-IP") or "").strip()
+        if x_real_ip:
+            return x_real_ip
+    return peer or "unknown"
 
 
 class WsTicketManager:

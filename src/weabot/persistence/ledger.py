@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import aiosqlite
 
+from ..domain.fees import FeeSchedule
 from ..domain.models import OpenPositionView
 from ..domain.orders import (
     OPEN_ORDER_STATES,
@@ -341,6 +342,7 @@ class AsyncLedger:
         city_daily_cap: Decimal,
         target_cap: Decimal,
         allow_multi_strategy_same_side: bool,
+        allow_existing_position_topup: bool = False,
         wallet_cash_usdc: Decimal | None = None,
         now_ts: float | None = None,
     ) -> ReserveResult:
@@ -387,15 +389,16 @@ class AsyncLedger:
 
                     # 3. Same-side deduplication
                     if allow_multi_strategy_same_side:
-                        async with conn.execute(
-                            "SELECT 1 FROM positions WHERE token_id = ? AND strategy_id = ? AND status = 'OPEN' LIMIT 1",
-                            (intent.token_id, intent.strategy_id),
-                        ) as cur:
-                            if await cur.fetchone() is not None:
-                                await conn.execute("ROLLBACK;")
-                                return ReserveResult(
-                                    False, None, "Strategy already holds OPEN position on token"
-                                )
+                        if not allow_existing_position_topup:
+                            async with conn.execute(
+                                "SELECT 1 FROM positions WHERE token_id = ? AND strategy_id = ? AND status = 'OPEN' LIMIT 1",
+                                (intent.token_id, intent.strategy_id),
+                            ) as cur:
+                                if await cur.fetchone() is not None:
+                                    await conn.execute("ROLLBACK;")
+                                    return ReserveResult(
+                                        False, None, "Strategy already holds OPEN position on token"
+                                    )
                         async with conn.execute(
                             f"SELECT 1 FROM orders WHERE token_id = ? AND strategy_id = ? AND side = 'BUY' AND state IN ({open_ph}) LIMIT 1",
                             (intent.token_id, intent.strategy_id, *open_states_list),
@@ -406,15 +409,27 @@ class AsyncLedger:
                                     False, None, "Strategy already has active BUY order on token"
                                 )
                     else:
-                        async with conn.execute(
-                            "SELECT 1 FROM positions WHERE token_id = ? AND status = 'OPEN' LIMIT 1",
-                            (intent.token_id,),
-                        ) as cur:
-                            if await cur.fetchone() is not None:
-                                await conn.execute("ROLLBACK;")
-                                return ReserveResult(
-                                    False, None, "Token already has OPEN position"
-                                )
+                        if allow_existing_position_topup:
+                            # Allow same-strategy partial-fill top-up only; still block other strategies' OPEN positions
+                            async with conn.execute(
+                                "SELECT 1 FROM positions WHERE token_id = ? AND strategy_id != ? AND status = 'OPEN' LIMIT 1",
+                                (intent.token_id, intent.strategy_id),
+                            ) as cur:
+                                if await cur.fetchone() is not None:
+                                    await conn.execute("ROLLBACK;")
+                                    return ReserveResult(
+                                        False, None, "Token already has OPEN position from another strategy"
+                                    )
+                        else:
+                            async with conn.execute(
+                                "SELECT 1 FROM positions WHERE token_id = ? AND status = 'OPEN' LIMIT 1",
+                                (intent.token_id,),
+                            ) as cur:
+                                if await cur.fetchone() is not None:
+                                    await conn.execute("ROLLBACK;")
+                                    return ReserveResult(
+                                        False, None, "Token already has OPEN position"
+                                    )
                         async with conn.execute(
                             f"SELECT 1 FROM orders WHERE token_id = ? AND side = 'BUY' AND state IN ({open_ph}) LIMIT 1",
                             (intent.token_id, *open_states_list),
@@ -673,14 +688,19 @@ class AsyncLedger:
         self,
         *,
         order_id: str,
-        filled_shares: Decimal,
+        cumulative_filled_shares: Decimal,
         fill_price: Decimal,
         fee_usdc: Decimal = _ZERO,
+        fee_schedule: FeeSchedule | None = None,
+        is_maker: bool = False,
         is_final: bool = True,
         clob_order_id: str | None = None,
         now_ts: float | None = None,
-    ) -> None:
-        """Apply execution fill atomically to order, fills, positions, and account state."""
+    ) -> Decimal:
+        """Apply cumulative execution fill atomically & idempotently to order, fills, positions, and account state.
+
+        Returns the actual incremental `delta_shares` booked in this transaction.
+        """
         conn = self._require_conn()
         ts = now_ts if now_ts is not None else time.time()
         async with self._write_lock:
@@ -690,11 +710,11 @@ class AsyncLedger:
                     ord_row = await cur.fetchone()
                 if ord_row is None:
                     await conn.execute("ROLLBACK;")
-                    return
+                    return _ZERO
                 current_state: OrderState = ord_row["state"]
                 if current_state in ("FILLED", "CANCELLED", "FAILED_FINAL"):
                     await conn.execute("ROLLBACK;")
-                    return
+                    return _ZERO
 
                 target_state: OrderState = "FILLED" if is_final else "PARTIALLY_FILLED"
                 assert_valid_transition(current_state, target_state)
@@ -702,18 +722,25 @@ class AsyncLedger:
                 prev_shares = _d(ord_row["shares_filled"])
                 prev_avg = _d(ord_row["avg_fill_price"])
                 prev_fee = _d(ord_row["fee_usdc"])
-                delta_shares = max(_ZERO, filled_shares - prev_shares)
-                if delta_shares <= _ZERO and is_final:
-                    delta_shares = filled_shares
+                delta_shares = max(_ZERO, cumulative_filled_shares - prev_shares)
 
                 fill_usdc = delta_shares * fill_price
+                if delta_shares > _ZERO:
+                    eff_fee = (
+                        fee_schedule.total_fee_usdc(delta_shares, fill_price, is_maker=is_maker)
+                        if fee_schedule is not None
+                        else fee_usdc
+                    )
+                else:
+                    eff_fee = _ZERO
+
                 total_shares = prev_shares + delta_shares
                 new_avg = (
                     ((prev_shares * prev_avg) + fill_usdc) / total_shares
                     if total_shares > _ZERO
-                    else fill_price
+                    else (prev_avg if prev_shares > _ZERO else fill_price)
                 )
-                total_fee = prev_fee + fee_usdc
+                total_fee = prev_fee + eff_fee
 
                 if delta_shares > _ZERO:
                     await conn.execute(
@@ -729,29 +756,30 @@ class AsyncLedger:
                             _s(delta_shares),
                             _s(fill_price),
                             _s(fill_usdc),
-                            _s(fee_usdc),
+                            _s(eff_fee),
                             ts,
                         ),
                     )
 
                 reserved_rem = _d(ord_row["reserved_usdc"])
                 if ord_row["side"] == "BUY":
-                    actual_cost = fill_usdc + fee_usdc
-                    consumed = min(reserved_rem, actual_cost)
+                    actual_cost = fill_usdc + eff_fee
+                    consumed = min(reserved_rem, actual_cost) if delta_shares > _ZERO else _ZERO
                     reserved_after = reserved_rem - consumed
                     refund_unused = reserved_after if is_final else _ZERO
                     if is_final:
                         reserved_after = _ZERO
 
-                    async with conn.execute("SELECT * FROM account_state WHERE id = 1") as cur:
-                        acct = await cur.fetchone()
-                    assert acct is not None
-                    acct_reserved = _d(acct["reserved_usdc"])
-                    new_acct_reserved = max(_ZERO, acct_reserved - consumed - refund_unused)
-                    await conn.execute(
-                        "UPDATE account_state SET reserved_usdc = ?, updated_ts = ? WHERE id = 1",
-                        (_s(new_acct_reserved), ts),
-                    )
+                    if consumed > _ZERO or refund_unused > _ZERO:
+                        async with conn.execute("SELECT * FROM account_state WHERE id = 1") as cur:
+                            acct = await cur.fetchone()
+                        assert acct is not None
+                        acct_reserved = _d(acct["reserved_usdc"])
+                        new_acct_reserved = max(_ZERO, acct_reserved - consumed - refund_unused)
+                        await conn.execute(
+                            "UPDATE account_state SET reserved_usdc = ?, updated_ts = ? WHERE id = 1",
+                            (_s(new_acct_reserved), ts),
+                        )
                     if refund_unused > _ZERO:
                         async with conn.execute(
                             "SELECT spent_usdc FROM daily_city_spend WHERE station_local_date = ? AND city = ?",
@@ -825,65 +853,68 @@ class AsyncLedger:
                 else:
                     # SELL fill: reduce open position(s) & realize PnL
                     reserved_after = _ZERO
-                    rem_to_close = delta_shares
-                    total_realized = _ZERO
-                    pos_id_hint = ord_row["position_id"]
-                    if pos_id_hint:
-                        q_sql = "SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'"
-                        q_params: tuple[Any, ...] = (pos_id_hint,)
-                    else:
-                        q_sql = "SELECT * FROM positions WHERE token_id = ? AND status = 'OPEN' ORDER BY opened_ts ASC"
-                        q_params = (ord_row["token_id"],)
-                    async with conn.execute(q_sql, q_params) as cur:
-                        open_pos = await cur.fetchall()
-                    for p in open_pos:
-                        if rem_to_close <= _ZERO:
-                            break
-                        p_sh = _d(p["shares"])
-                        p_cost = _d(p["cost_basis_usdc"])
-                        take = min(p_sh, rem_to_close)
-                        frac = (take / p_sh) if p_sh > _ZERO else _ONE
-                        cost_slice = p_cost * frac
-                        proceeds_slice = take * fill_price - (fee_usdc * (take / delta_shares) if delta_shares > _ZERO else _ZERO)
-                        pnl_slice = proceeds_slice - cost_slice
-                        total_realized += pnl_slice
-
-                        rem_sh = p_sh - take
-                        rem_cost = max(_ZERO, p_cost - cost_slice)
-                        new_pos_pnl = _d(p["realized_pnl_usdc"]) + pnl_slice
-                        if rem_sh < Decimal("0.01"):
-                            # Fold un-sellable <0.01 share dust remainder cleanly on close
-                            if rem_cost > _ZERO:
-                                total_realized -= rem_cost
-                                new_pos_pnl -= rem_cost
-                            await conn.execute(
-                                """
-                                UPDATE positions
-                                SET shares = '0', cost_basis_usdc = '0', realized_pnl_usdc = ?,
-                                    status = 'CLOSED', closed_ts = ?
-                                WHERE position_id = ?
-                                """,
-                                (_s(new_pos_pnl), ts, p["position_id"]),
-                            )
+                    if delta_shares > _ZERO:
+                        rem_to_close = delta_shares
+                        total_realized = _ZERO
+                        pos_id_hint = ord_row["position_id"]
+                        if pos_id_hint:
+                            q_sql = "SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'"
+                            q_params: tuple[Any, ...] = (pos_id_hint,)
                         else:
-                            await conn.execute(
-                                """
-                                UPDATE positions
-                                SET shares = ?, cost_basis_usdc = ?, realized_pnl_usdc = ?
-                                WHERE position_id = ?
-                                """,
-                                (_s(rem_sh), _s(rem_cost), _s(new_pos_pnl), p["position_id"]),
+                            q_sql = "SELECT * FROM positions WHERE token_id = ? AND status = 'OPEN' ORDER BY opened_ts ASC"
+                            q_params = (ord_row["token_id"],)
+                        async with conn.execute(q_sql, q_params) as cur:
+                            open_pos = await cur.fetchall()
+                        for p in open_pos:
+                            if rem_to_close <= _ZERO:
+                                break
+                            p_sh = _d(p["shares"])
+                            p_cost = _d(p["cost_basis_usdc"])
+                            take = min(p_sh, rem_to_close)
+                            frac = (take / p_sh) if p_sh > _ZERO else _ONE
+                            cost_slice = p_cost * frac
+                            proceeds_slice = take * fill_price - (
+                                eff_fee * (take / delta_shares) if delta_shares > _ZERO else _ZERO
                             )
-                        rem_to_close -= take
+                            pnl_slice = proceeds_slice - cost_slice
+                            total_realized += pnl_slice
 
-                    async with conn.execute("SELECT * FROM account_state WHERE id = 1") as cur:
-                        acct = await cur.fetchone()
-                    assert acct is not None
-                    new_pnl = _d(acct["realized_pnl_usdc"]) + total_realized
-                    await conn.execute(
-                        "UPDATE account_state SET realized_pnl_usdc = ?, updated_ts = ? WHERE id = 1",
-                        (_s(new_pnl), ts),
-                    )
+                            rem_sh = p_sh - take
+                            rem_cost = max(_ZERO, p_cost - cost_slice)
+                            new_pos_pnl = _d(p["realized_pnl_usdc"]) + pnl_slice
+                            if rem_sh < Decimal("0.01"):
+                                # Fold un-sellable <0.01 share dust remainder cleanly on close
+                                if rem_cost > _ZERO:
+                                    total_realized -= rem_cost
+                                    new_pos_pnl -= rem_cost
+                                await conn.execute(
+                                    """
+                                    UPDATE positions
+                                    SET shares = '0', cost_basis_usdc = '0', realized_pnl_usdc = ?,
+                                        status = 'CLOSED', closed_ts = ?
+                                    WHERE position_id = ?
+                                    """,
+                                    (_s(new_pos_pnl), ts, p["position_id"]),
+                                )
+                            else:
+                                await conn.execute(
+                                    """
+                                    UPDATE positions
+                                    SET shares = ?, cost_basis_usdc = ?, realized_pnl_usdc = ?
+                                    WHERE position_id = ?
+                                    """,
+                                    (_s(rem_sh), _s(rem_cost), _s(new_pos_pnl), p["position_id"]),
+                                )
+                            rem_to_close -= take
+
+                        async with conn.execute("SELECT * FROM account_state WHERE id = 1") as cur:
+                            acct = await cur.fetchone()
+                        assert acct is not None
+                        new_pnl = _d(acct["realized_pnl_usdc"]) + total_realized
+                        await conn.execute(
+                            "UPDATE account_state SET realized_pnl_usdc = ?, updated_ts = ? WHERE id = 1",
+                            (_s(new_pnl), ts),
+                        )
 
                 await conn.execute(
                     """
@@ -909,6 +940,7 @@ class AsyncLedger:
                     ),
                 )
                 await conn.execute("COMMIT;")
+                return delta_shares
             except Exception:
                 await conn.execute("ROLLBACK;")
                 raise

@@ -113,7 +113,23 @@ class PriceDropDetector:
     def __init__(self) -> None:
         self._windows: dict[str, deque[tuple[float, Decimal]]] = {}
 
-    def record_and_check(
+    def record(
+        self,
+        token_id: str,
+        *,
+        price: Decimal,
+        now_ts: float,
+        keep_seconds: float = 5.0,
+    ) -> None:
+        """Record a single price tick and prune samples older than max(keep_seconds, 5.0)."""
+        q = self._windows.setdefault(token_id, deque())
+        q.append((now_ts, price))
+
+        prune_cutoff = now_ts - max(keep_seconds, 5.0)
+        while q and q[0][0] < prune_cutoff:
+            q.popleft()
+
+    def check(
         self,
         token_id: str,
         *,
@@ -122,13 +138,10 @@ class PriceDropDetector:
         window_seconds: float,
         drop_threshold: Decimal,
     ) -> tuple[bool, Decimal, Decimal]:
-        """Record price and return (is_triggered, max_price_in_window, drop_amount)."""
-        q = self._windows.setdefault(token_id, deque())
-        q.append((now_ts, price))
-
-        prune_cutoff = now_ts - max(window_seconds * 2.0, 5.0)
-        while q and q[0][0] < prune_cutoff:
-            q.popleft()
+        """Read-only check for price drop within `window_seconds` without mutating history."""
+        q = self._windows.get(token_id)
+        if not q:
+            return False, price, _ZERO
 
         win_cutoff = now_ts - window_seconds
         in_win = [p for ts, p in q if ts >= win_cutoff]
@@ -139,6 +152,30 @@ class PriceDropDetector:
         drop = (max_p - price).quantize(Decimal("0.0001"))
         triggered = drop >= drop_threshold and drop > _ZERO
         return triggered, max_p, drop
+
+    def record_and_check(
+        self,
+        token_id: str,
+        *,
+        price: Decimal,
+        now_ts: float,
+        window_seconds: float,
+        drop_threshold: Decimal,
+    ) -> tuple[bool, Decimal, Decimal]:
+        """Convenience wrapper combining record() and check() for single-strategy callers."""
+        self.record(
+            token_id,
+            price=price,
+            now_ts=now_ts,
+            keep_seconds=max(window_seconds * 2.0, 5.0),
+        )
+        return self.check(
+            token_id,
+            price=price,
+            now_ts=now_ts,
+            window_seconds=window_seconds,
+            drop_threshold=drop_threshold,
+        )
 
     def get_window_max(self, token_id: str, now_ts: float, window_seconds: float) -> Decimal | None:
         q = self._windows.get(token_id)
@@ -195,6 +232,8 @@ class FastReactionEngine:
         self._ws_tick_count: int = 0
         self._last_tick_ts: float = 0.0
         self._triggered_keys: set[str] = set()
+        self._inflight_keys: set[str] = set()
+        self._cooldown_until: dict[str, float] = {}
 
     def set_intent_callback(self, cb: Callable[[OrderIntent], Awaitable[None]]) -> None:
         self._on_intent_cb = cb
@@ -204,7 +243,36 @@ class FastReactionEngine:
         for obs in self._pending_rebounds.values():
             obs["cancelled"] = True
         self._pending_rebounds.clear()
+        self._inflight_keys.clear()
         logger.info("[迅捷下单] WS 重连已清空滑窗价格历史，防止跨断线误触发")
+
+    def complete_trigger(
+        self,
+        intent: OrderIntent,
+        *,
+        accepted: bool,
+        now_ts: float,
+        reject_cooldown_seconds: float = 10.0,
+    ) -> None:
+        """Two-phase trigger completion called after RiskGate + OMS submit finishes.
+
+        Only permanently burns the trigger key & hands over the ladder when OMS accepts the order.
+        Rejected/paused attempts apply a short cooldown without consuming the bucket.
+        """
+        meta = intent.metadata or {}
+        yes_tok = meta.get("fast_yes_token_id") or intent.token_id
+        trig_key = meta.get("fast_trig_key") or f"{intent.strategy_id}:{yes_tok}"
+        self._inflight_keys.discard(trig_key)
+        if accepted:
+            self._triggered_keys.add(trig_key)
+            self._cooldown_until.pop(trig_key, None)
+            event_id = meta.get("fast_event_id") or intent.event_id
+            target = self._targets.get(event_id)
+            if target is not None and target.active_market is not None:
+                if not meta.get("fast_yes_token_id") or target.active_market.yes_token_id == yes_tok:
+                    self._handover(target, reason="TRIGGERED", now_ts=now_ts)
+        else:
+            self._cooldown_until[trig_key] = now_ts + reject_cooldown_seconds
 
     def active_subscribed_tokens(self) -> set[str]:
         tokens: set[str] = set()
@@ -319,11 +387,28 @@ class FastReactionEngine:
                 target.status = "IDLE"
                 target.status_reason = f"等待触发 (YES {yes_p:.3f} < {min_trigger})"
 
-        # Prune vanished events
+        # Prune vanished events and associated token/cooldown state (7x24 memory hygiene)
+        active_tokens: set[str] = set()
         for eid in list(self._targets.keys()):
             if eid not in valid_event_ids:
-                self._targets.pop(eid, None)
+                vanished = self._targets.pop(eid, None)
                 self._events_by_id.pop(eid, None)
+                if vanished is not None:
+                    for m in vanished.ladder:
+                        self._detector.clear_token(m.yes_token_id)
+                        self._token_to_event.pop(m.yes_token_id, None)
+            else:
+                for m in self._targets[eid].ladder:
+                    active_tokens.add(m.yes_token_id)
+
+        if self._triggered_keys:
+            self._triggered_keys = {
+                k for k in self._triggered_keys if k.split(":", 1)[-1] in active_tokens
+            }
+        if self._cooldown_until:
+            self._cooldown_until = {
+                k: exp for k, exp in self._cooldown_until.items() if exp > now_ts
+            }
 
         return self.active_subscribed_tokens()
 
@@ -418,18 +503,32 @@ class FastReactionEngine:
         emitted: list[OrderIntent] = []
         summary = self._summaries_by_event.get(event_id)
 
+        # Record price ONCE per WS tick using the widest window across all enabled strategies
+        # so short-window strategies never truncate long-window history or duplicate samples.
+        max_window = max(s.flash_window_seconds for s in self._strategies)
+        self._detector.record(
+            token_id,
+            price=cur_price,
+            now_ts=now_ts,
+            keep_seconds=max(max_window * 2.0, 5.0),
+        )
+
+        tick_win_max = cur_price
+        tick_max_drop = _ZERO
         for strat in self._strategies:
             if target.city in strat.disabled_cities:
                 continue
-            is_trig, win_max, drop = self._detector.record_and_check(
+            is_trig, win_max, drop = self._detector.check(
                 token_id,
                 price=cur_price,
                 now_ts=now_ts,
                 window_seconds=strat.flash_window_seconds,
                 drop_threshold=strat.flash_drop_threshold,
             )
-            target.window_max_price = max(target.window_max_price, win_max)
-            target.last_drop = drop
+            if win_max > tick_win_max:
+                tick_win_max = win_max
+            if drop > tick_max_drop:
+                tick_max_drop = drop
 
             if not is_trig:
                 continue
@@ -437,7 +536,11 @@ class FastReactionEngine:
                 continue
 
             trig_key = f"{strat.id}:{token_id}"
-            if trig_key in self._triggered_keys:
+            if (
+                trig_key in self._triggered_keys
+                or trig_key in self._inflight_keys
+                or now_ts < self._cooldown_until.get(trig_key, 0.0)
+            ):
                 continue
 
             if strat.flash_target_side in ("BUY_NO", "BOTH"):
@@ -451,9 +554,8 @@ class FastReactionEngine:
                     now_ts=now_ts,
                 )
                 if intent is not None:
-                    self._triggered_keys.add(trig_key)
+                    self._inflight_keys.add(trig_key)
                     emitted.append(intent)
-                    self._handover(target, reason="TRIGGERED", now_ts=now_ts)
                     break
 
             if strat.flash_target_side in ("BUY_YES", "BOTH"):
@@ -480,9 +582,8 @@ class FastReactionEngine:
                         now_ts=now_ts,
                     )
                     if intent is not None:
-                        self._triggered_keys.add(trig_key)
+                        self._inflight_keys.add(trig_key)
                         emitted.append(intent)
-                        self._handover(target, reason="TRIGGERED", now_ts=now_ts)
                         break
                 else:
                     self._schedule_rebound_confirm(
@@ -494,6 +595,8 @@ class FastReactionEngine:
                         now_ts=now_ts,
                     )
 
+        target.window_max_price = tick_win_max
+        target.last_drop = tick_max_drop
         return emitted
 
     def _build_buy_no_intent(
@@ -541,6 +644,11 @@ class FastReactionEngine:
             post_only=False,
             reason=f"[迅捷下单 BUY_NO] {strat.name} 闪崩 -{drop:.3f} 追空NO@{fill_p:.3f}",
             created_ts=now_ts,
+            metadata={
+                "fast_trig_key": f"{strat.id}:{market.yes_token_id}",
+                "fast_event_id": event.event_id,
+                "fast_yes_token_id": market.yes_token_id,
+            },
         )
 
     def _build_buy_yes_intent(
@@ -587,6 +695,11 @@ class FastReactionEngine:
             post_only=False,
             reason=f"[迅捷下单 BUY_YES] {strat.name} 假摔 -{drop:.3f} 抄底YES@{fill_p:.3f}",
             created_ts=now_ts,
+            metadata={
+                "fast_trig_key": f"{strat.id}:{market.yes_token_id}",
+                "fast_event_id": event.event_id,
+                "fast_yes_token_id": market.yes_token_id,
+            },
         )
 
     def _check_buy_yes_safeguards(
@@ -737,6 +850,12 @@ class FastReactionEngine:
             )
             if not ok_safe:
                 return
+            if (
+                key in self._triggered_keys
+                or key in self._inflight_keys
+                or cur_ts < self._cooldown_until.get(key, 0.0)
+            ):
+                return
             intent = self._build_buy_yes_intent(
                 strat=strat,
                 event=event,
@@ -746,9 +865,11 @@ class FastReactionEngine:
                 now_ts=cur_ts,
             )
             if intent is not None and self._on_intent_cb is not None:
-                self._triggered_keys.add(key)
-                self._handover(target, reason="TRIGGERED", now_ts=cur_ts)
-                await self._on_intent_cb(intent)
+                self._inflight_keys.add(key)
+                try:
+                    await self._on_intent_cb(intent)
+                finally:
+                    self._inflight_keys.discard(key)
         finally:
             self._pending_rebounds.pop(key, None)
 

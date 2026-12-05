@@ -124,7 +124,13 @@ class SimulatedBookGateway:
     async def get_order(self, clob_order_id: str) -> dict[str, Any] | None:  # noqa: ARG002
         return None
 
+    async def lookup_order(self, order_id_or_hash: str) -> tuple[str, dict[str, Any] | None]:  # noqa: ARG002
+        return "NOT_FOUND", None
+
     async def get_open_orders(self) -> list[dict[str, Any]] | None:
+        return []
+
+    async def get_trades(self) -> list[dict[str, Any]] | None:
         return []
 
     async def cancel_orders(self, clob_order_ids: list[str]) -> bool:  # noqa: ARG002
@@ -215,9 +221,10 @@ class ReplayHarness:
                 fee = fs.total_fee_usdc(shares, lim_p, is_maker=bool(ord_row["post_only"]))
                 await self.ledger.apply_fill(
                     order_id=ord_row["order_id"],
-                    filled_shares=shares,
+                    cumulative_filled_shares=shares,
                     fill_price=lim_p,
-                    fee_usdc=fee,
+                    fee_schedule=fs,
+                    is_maker=bool(ord_row["post_only"]),
                     is_final=True,
                     now_ts=now_ts,
                 )

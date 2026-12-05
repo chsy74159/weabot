@@ -285,9 +285,13 @@ class _OrphanMockGateway:
 
     def __init__(self) -> None:
         self.remote_open: list[dict[str, Any]] = []
+        self.lookup_result: tuple[str, dict[str, Any] | None] = ("NOT_FOUND", None)
+        self.remote_trades: list[dict[str, Any]] | None = []
+        self.order_hash = "0xorphan_hash"
+        self.cancel_all_ok = True
 
     def prepare_order(self, intent: OrderIntent, *, chain_expiration_ts: int):
-        return intent, "0xorphan_hash"
+        return intent, self.order_hash
 
     async def submit_order(self, prepared: Any, order_hash: str, *, intent: OrderIntent, is_limit: bool) -> ClobSubmitResult:
         return ClobSubmitResult(
@@ -301,16 +305,23 @@ class _OrphanMockGateway:
         )
 
     async def get_order(self, clob_order_id: str) -> dict[str, Any] | None:
-        return None
+        st, data = self.lookup_result
+        return data if st == "FOUND" else None
+
+    async def lookup_order(self, order_id_or_hash: str) -> tuple[str, dict[str, Any] | None]:
+        return self.lookup_result
 
     async def get_open_orders(self) -> list[dict[str, Any]] | None:
         return list(self.remote_open)
+
+    async def get_trades(self) -> list[dict[str, Any]] | None:
+        return list(self.remote_trades) if self.remote_trades is not None else None
 
     async def cancel_orders(self, clob_order_ids: list[str]) -> bool:
         return True
 
     async def cancel_all(self) -> bool:
-        return True
+        return self.cancel_all_ok
 
 
 @pytest.mark.asyncio
@@ -358,10 +369,294 @@ async def test_oms_recovers_orphan_reconciling_order_and_releases_lock(tmp_path:
         acct_before = await ledger.get_account_summary()
         assert Decimal(acct_before["reserved_usdc"]) == Decimal("10")
 
-        # Advance past 90s grace with empty remote open orders -> reconciler safely releases reserved USDC!
+        # Advance past 90s grace with triple-confirmed absence -> reconciler safely releases reserved USDC!
         clock.set_ts(1100.0)
         await oms.reconcile_open_orders()
         acct_after = await ledger.get_account_summary()
         assert Decimal(acct_after["reserved_usdc"]) == Decimal("0")
+    finally:
+        await ledger.close()
+
+
+class _StatefulMockGateway:
+    is_ready = True
+
+    def __init__(self) -> None:
+        self.remote_orders: dict[str, dict[str, Any]] = {}
+        self.cancel_orders_ok = True
+        self.cancel_all_ok = True
+        self._seq = 0
+
+    def prepare_order(self, intent: OrderIntent, *, chain_expiration_ts: int):
+        self._seq += 1
+        return intent, f"0xhash_{self._seq}"
+
+    async def submit_order(
+        self, prepared: Any, order_hash: str, *, intent: OrderIntent, is_limit: bool
+    ) -> ClobSubmitResult:
+        clob_id = f"clob_{self._seq}"
+        self.remote_orders[clob_id] = {
+            "id": clob_id,
+            "status": "live",
+            "size_matched": "0",
+            "price": str(intent.limit_price),
+        }
+        return ClobSubmitResult(
+            mapped_state="LIVE_OPEN",
+            clob_order_id=clob_id,
+            order_hash=order_hash,
+            filled_shares=Decimal("0"),
+            avg_fill_price=Decimal("0"),
+            error_msg="",
+            raw_status="live",
+        )
+
+    async def get_order(self, clob_order_id: str) -> dict[str, Any] | None:
+        return self.remote_orders.get(clob_order_id)
+
+    async def lookup_order(self, order_id_or_hash: str) -> tuple[str, dict[str, Any] | None]:
+        data = self.remote_orders.get(order_id_or_hash)
+        return ("FOUND", data) if data is not None else ("NOT_FOUND", None)
+
+    async def get_open_orders(self) -> list[dict[str, Any]] | None:
+        return [o for o in self.remote_orders.values() if o.get("status") == "live"]
+
+    async def get_trades(self) -> list[dict[str, Any]] | None:
+        return []
+
+    async def cancel_orders(self, clob_order_ids: list[str]) -> bool:
+        return self.cancel_orders_ok
+
+    async def cancel_all(self) -> bool:
+        return self.cancel_all_ok
+
+
+def _make_limit_intent(key: str, *, shares: Decimal = Decimal("100"), price: Decimal = Decimal("0.50"), token_id: str = "y_tok", counter_token_id: str = "n_tok") -> OrderIntent:
+    return OrderIntent(
+        idempotency_key=key,
+        strategy_id="s1",
+        strategy_type="tail_limit_maker",
+        city="London",
+        station_local_date="2026-07-10",
+        event_id="ev1",
+        condition_id="c1",
+        market_id="m1",
+        market_question="30C",
+        bucket_label="30C",
+        token_id=token_id,
+        counter_token_id=counter_token_id,
+        outcome="YES",
+        side="BUY",
+        order_kind="LIMIT_GTD",
+        limit_price=price,
+        amount_usdc=(shares * price).quantize(Decimal("0.01")),
+        shares=shares,
+        tick_size=Decimal("0.01"),
+        min_order_size=Decimal("5"),
+        neg_risk=True,
+        post_only=False,
+        local_timeout_seconds=60,
+        created_ts=1000.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_oms_partial_fill_cumulative_no_drop_no_fee_loop_no_double_fill(tmp_path: Path) -> None:
+    clock = VirtualClock(initial_ts=1000.0)
+    ledger = AsyncLedger(db_path=tmp_path / "fills.db")
+    await ledger.init()
+    try:
+        gw = _StatefulMockGateway()
+        oms = OrderManagementSystem(clock=clock, ledger=ledger, gateway=gw)
+        fs = FeeSchedule(fees_enabled=True, rate=Decimal("0.01"), exponent=1)
+
+        intent = _make_limit_intent("k_multi", shares=Decimal("100"), price=Decimal("0.50"))
+        risk = RiskDecision(True, "OK", intent, Decimal("200"), Decimal("200"))
+        out = await oms.submit_intent(
+            intent=intent, risk=risk, allow_multi_same_side=False, fee_schedule=fs, wallet_cash_usdc=Decimal("500")
+        )
+        assert out.accepted and out.order_id is not None
+
+        # 1. First partial fill: 40 shares
+        gw.remote_orders["clob_1"]["size_matched"] = "40"
+        await oms.reconcile_open_orders(fee_map={"m1": fs})
+        ord_row = await ledger.get_order(out.order_id)
+        assert ord_row is not None
+        assert ord_row["state"] == "PARTIALLY_FILLED"
+        assert Decimal(ord_row["shares_filled"]) == Decimal("40")
+        fee_after_40 = Decimal(ord_row["fee_usdc"])
+        assert fee_after_40 > Decimal("0")
+
+        # 2. Second partial fill: cumulative 60 (+20) -> MUST NOT drop 20 shares!
+        gw.remote_orders["clob_1"]["size_matched"] = "60"
+        await oms.reconcile_open_orders(fee_map={"m1": fs})
+        ord_row = await ledger.get_order(out.order_id)
+        assert ord_row is not None
+        assert Decimal(ord_row["shares_filled"]) == Decimal("60")
+        fee_after_60 = Decimal(ord_row["fee_usdc"])
+        assert fee_after_60 > fee_after_40
+
+        # 3. Repeated poll at same cumulative 60 -> strictly idempotent, NO fee loop!
+        await oms.reconcile_open_orders(fee_map={"m1": fs})
+        await oms.reconcile_open_orders(fee_map={"m1": fs})
+        ord_row = await ledger.get_order(out.order_id)
+        assert ord_row is not None
+        assert Decimal(ord_row["shares_filled"]) == Decimal("60")
+        assert Decimal(ord_row["fee_usdc"]) == fee_after_60
+
+        # 4. Partial fill reaches 100 while status still "live", then remote transitions to "filled" at 100
+        #    -> MUST NOT double position to 200!
+        gw.remote_orders["clob_1"]["size_matched"] = "100"
+        await oms.reconcile_open_orders(fee_map={"m1": fs})
+        gw.remote_orders["clob_1"]["status"] = "filled"
+        await oms.reconcile_open_orders(fee_map={"m1": fs})
+
+        ord_row = await ledger.get_order(out.order_id)
+        assert ord_row is not None
+        assert ord_row["state"] == "FILLED"
+        assert Decimal(ord_row["shares_filled"]) == Decimal("100")
+        positions = await ledger.list_open_positions()
+        assert len(positions) == 1
+        assert positions[0].shares == Decimal("100")
+        fills = await ledger.list_fills()
+        assert sum(Decimal(f["shares"]) for f in fills) == Decimal("100")
+        acct = await ledger.get_account_summary()
+        assert Decimal(acct["reserved_usdc"]) == Decimal("0")
+    finally:
+        await ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_oms_cancel_order_and_cancel_all_respect_remote_failures_and_partial_fills(tmp_path: Path) -> None:
+    clock = VirtualClock(initial_ts=1000.0)
+    ledger = AsyncLedger(db_path=tmp_path / "cancel_guard.db")
+    await ledger.init()
+    try:
+        gw = _StatefulMockGateway()
+        oms = OrderManagementSystem(clock=clock, ledger=ledger, gateway=gw)
+
+        intent1 = _make_limit_intent("k_c1", shares=Decimal("20"), price=Decimal("0.50"), token_id="y1", counter_token_id="n1")
+        out1 = await oms.submit_intent(
+            intent=intent1,
+            risk=RiskDecision(True, "OK", intent1, Decimal("200"), Decimal("200")),
+            allow_multi_same_side=False,
+            wallet_cash_usdc=Decimal("500"),
+        )
+        assert out1.order_id is not None
+
+        # Partial fill 8 shares while remote cancel_orders fails -> must stay PARTIALLY_FILLED and return False
+        gw.remote_orders["clob_1"]["size_matched"] = "8"
+        gw.cancel_orders_ok = False
+        ok = await oms.cancel_order(order_id=out1.order_id)
+        assert ok is False
+        row1 = await ledger.get_order(out1.order_id)
+        assert row1 is not None
+        assert row1["state"] == "PARTIALLY_FILLED"
+        assert Decimal(row1["shares_filled"]) == Decimal("8")
+
+        # Remote cancel_all fails -> local state untouched, reserved_usdc preserved
+        gw.cancel_all_ok = False
+        cnt_fail = await oms.cancel_all_orders()
+        assert cnt_fail == 0
+        assert oms.last_cancel_all_remote_ok is False
+        row1_after_fail = await ledger.get_order(out1.order_id)
+        assert row1_after_fail is not None and row1_after_fail["state"] == "PARTIALLY_FILLED"
+
+        # Add a second unfilled LIVE_OPEN order and an orphan RECONCILING order
+        intent2 = _make_limit_intent("k_c2", shares=Decimal("10"), price=Decimal("0.50"), token_id="y2", counter_token_id="n2")
+        out2 = await oms.submit_intent(
+            intent=intent2,
+            risk=RiskDecision(True, "OK", intent2, Decimal("200"), Decimal("200")),
+            allow_multi_same_side=False,
+            wallet_cash_usdc=Decimal("500"),
+        )
+        assert out2.order_id is not None
+
+        orphan_intent = _make_limit_intent("k_orph", shares=Decimal("10"), price=Decimal("0.50"), token_id="y3", counter_token_id="n3")
+        res_orph = await ledger.reserve_and_create_intent(
+            intent=orphan_intent,
+            order_hash="0xorph_cancel_all",
+            chain_expiration_ts=0,
+            local_deadline_ts=0.0,
+            city_daily_cap=Decimal("200"),
+            target_cap=Decimal("200"),
+            allow_multi_strategy_same_side=False,
+            wallet_cash_usdc=Decimal("500"),
+            now_ts=1000.0,
+        )
+        assert res_orph.order_id is not None
+        await ledger.mark_order_submitted(order_id=res_orph.order_id, new_state="RECONCILING", now_ts=1000.0)
+
+        # Remote cancel_all succeeds while clob_1 picked up 2 more last-second shares (cum=10)
+        gw.remote_orders["clob_1"]["size_matched"] = "10"
+        gw.cancel_all_ok = True
+        cnt_ok = await oms.cancel_all_orders()
+        assert oms.last_cancel_all_remote_ok is True
+        assert cnt_ok == 2
+
+        # Order 1 finalized as FILLED with 10 shares (NOT CANCELLED!), Order 2 CANCELLED, Orphan preserved in RECONCILING
+        r1 = await ledger.get_order(out1.order_id)
+        r2 = await ledger.get_order(out2.order_id)
+        r3 = await ledger.get_order(res_orph.order_id)
+        assert r1 is not None and r1["state"] == "FILLED" and Decimal(r1["shares_filled"]) == Decimal("10")
+        assert r2 is not None and r2["state"] == "CANCELLED"
+        assert r3 is not None and r3["state"] == "RECONCILING"
+    finally:
+        await ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_oms_orphan_recovers_instant_fill_via_lookup_and_trades_and_fail_closed(tmp_path: Path) -> None:
+    clock = VirtualClock(initial_ts=1000.0)
+    ledger = AsyncLedger(db_path=tmp_path / "orphan_triple.db")
+    await ledger.init()
+    try:
+        # Case A: Instant-filled IOC recovered via lookup_order(order_hash) even before 90s
+        gw_a = _OrphanMockGateway()
+        gw_a.order_hash = "0xhash_ioc_lookup"
+        gw_a.lookup_result = ("FOUND", {"id": "0xhash_ioc_lookup", "status": "matched", "size_matched": "10", "price": "0.50"})
+        oms_a = OrderManagementSystem(clock=clock, ledger=ledger, gateway=gw_a)
+        i_a = _make_limit_intent("k_ioc_a", shares=Decimal("10"), price=Decimal("0.50"), token_id="ya", counter_token_id="na")
+        out_a = await oms_a.submit_intent(
+            intent=i_a, risk=RiskDecision(True, "OK", i_a, Decimal("200"), Decimal("200")), allow_multi_same_side=False, wallet_cash_usdc=Decimal("500")
+        )
+        assert out_a.state == "RECONCILING" and out_a.order_id is not None
+        clock.set_ts(1005.0)
+        await oms_a.reconcile_open_orders()
+        row_a = await ledger.get_order(out_a.order_id)
+        assert row_a is not None and row_a["state"] == "FILLED" and Decimal(row_a["shares_filled"]) == Decimal("10")
+
+        # Case B: Instant-filled IOC recovered via /data/trades when lookup_order returns NOT_FOUND
+        gw_b = _OrphanMockGateway()
+        gw_b.order_hash = "0xhash_ioc_trades"
+        gw_b.lookup_result = ("NOT_FOUND", None)
+        gw_b.remote_trades = [{"taker_order_id": "0xhash_ioc_trades", "size": "10", "price": "0.50"}]
+        oms_b = OrderManagementSystem(clock=clock, ledger=ledger, gateway=gw_b)
+        i_b = _make_limit_intent("k_ioc_b", shares=Decimal("10"), price=Decimal("0.50"), token_id="yb", counter_token_id="nb")
+        out_b = await oms_b.submit_intent(
+            intent=i_b, risk=RiskDecision(True, "OK", i_b, Decimal("200"), Decimal("200")), allow_multi_same_side=False, wallet_cash_usdc=Decimal("500")
+        )
+        assert out_b.order_id is not None
+        clock.set_ts(1010.0)
+        await oms_b.reconcile_open_orders()
+        row_b = await ledger.get_order(out_b.order_id)
+        assert row_b is not None and row_b["state"] == "FILLED" and Decimal(row_b["shares_filled"]) == Decimal("10")
+
+        # Case C: Verification returns ERROR after 90s -> Fail-Closed (MUST NOT release reserved funds!)
+        gw_c = _OrphanMockGateway()
+        gw_c.order_hash = "0xhash_fail_closed"
+        gw_c.lookup_result = ("ERROR", None)
+        gw_c.remote_trades = None
+        oms_c = OrderManagementSystem(clock=clock, ledger=ledger, gateway=gw_c)
+        i_c = _make_limit_intent("k_fc", shares=Decimal("10"), price=Decimal("0.50"), token_id="yc", counter_token_id="nc")
+        out_c = await oms_c.submit_intent(
+            intent=i_c, risk=RiskDecision(True, "OK", i_c, Decimal("200"), Decimal("200")), allow_multi_same_side=False, wallet_cash_usdc=Decimal("500")
+        )
+        assert out_c.order_id is not None
+        clock.set_ts(1200.0)
+        await oms_c.reconcile_open_orders()
+        row_c = await ledger.get_order(out_c.order_id)
+        assert row_c is not None and row_c["state"] == "RECONCILING"
+        assert Decimal(row_c["reserved_usdc"]) == Decimal("5.00")
     finally:
         await ledger.close()

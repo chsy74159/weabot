@@ -26,7 +26,13 @@ from ..persistence.ledger import AsyncLedger, LedgerCorruptionError
 from ..persistence.strategy_store import StrategyStore
 from ..strategies.models import StrategyConfig, StrategyUpdate
 from ..updater import SystemUpdater
-from .auth import WsTicketManager, enforce_http_auth, verify_token_value
+from .auth import (
+    IpAuthRateLimiter,
+    WsTicketManager,
+    enforce_http_auth,
+    extract_client_ip,
+    verify_token_value,
+)
 from .schemas import (
     AiTestRequest,
     AuthVerifyRequest,
@@ -80,6 +86,7 @@ def create_app(
         clock=clock,
     )
     ws_tickets = WsTicketManager(ttl_seconds=30.0)
+    auth_rate_limiter = IpAuthRateLimiter(max_attempts=15, window_seconds=60.0)
     eff_updater = updater or SystemUpdater(
         env=eff_env,
         http_factory=coordinator.http_factory,
@@ -114,6 +121,7 @@ def create_app(
     app.state.coordinator = coordinator
     app.state.env = eff_env
     app.state.ws_tickets = ws_tickets
+    app.state.auth_rate_limiter = auth_rate_limiter
     app.state.updater = eff_updater
 
     origins = list(
@@ -156,9 +164,17 @@ def create_app(
         return {"auth_required": eff_env.auth_enabled}
 
     @app.post("/api/auth/verify")
-    async def auth_verify(body: AuthVerifyRequest) -> dict[str, Any]:
+    async def auth_verify(request: Request, body: AuthVerifyRequest) -> dict[str, Any]:
         if not eff_env.auth_enabled:
             return {"valid": True, "auth_required": False}
+        client_ip = extract_client_ip(request)
+        allowed, retry_after = auth_rate_limiter.check_and_record(client_ip)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="认证请求过于频繁，请稍后重试",
+                headers={"Retry-After": str(retry_after)},
+            )
         if not verify_token_value(body.token.strip(), eff_env):
             raise HTTPException(status_code=401, detail="访问令牌无效")
         return {"valid": True, "auth_required": True}
@@ -201,6 +217,7 @@ def create_app(
             "ok": True,
             "emergency_halted": coordinator.emergency_halted,
             "cancelled_orders": cancelled,
+            "remote_cancel_ok": coordinator.oms.last_cancel_all_remote_ok,
         }
 
     @app.post("/api/bot/scan-now", dependencies=[Depends(_auth_dep)])
@@ -400,7 +417,12 @@ def create_app(
 
     @app.post("/api/orders/cancel-all", dependencies=[Depends(_auth_dep)])
     async def cancel_all_orders() -> dict[str, Any]:
-        count = await coordinator.oms.cancel_all_orders()
+        count = await coordinator.oms.cancel_all_orders(fee_map=coordinator._fee_map)
+        if not coordinator.oms.last_cancel_all_remote_ok:
+            raise HTTPException(
+                status_code=502,
+                detail="远端 CLOB 一键撤单失败，已保留本地挂单状态并交由对账循环逐笔核验",
+            )
         return {"ok": True, "cancelled": count}
 
     @app.get("/api/positions", dependencies=[Depends(_auth_dep)])
