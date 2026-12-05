@@ -1,12 +1,19 @@
 import type {
   DashboardSnapshot,
+  FastReactionStatus,
+  FillRecord,
   MarketEventView,
   OrderRecord,
   PositionRecord,
-  FillRecord,
+  ReflowStatus,
   SettingsResponse,
   StationView,
   StrategyConfig,
+  SystemCheckUpdateResponse,
+  SystemRestartResponse,
+  SystemUpdateRequest,
+  SystemUpdateResponse,
+  SystemVersionInfo,
 } from '../types/api';
 
 const TOKEN_STORAGE_KEY = 'weabot_api_token';
@@ -24,7 +31,7 @@ export function setStoredToken(token: string): void {
 }
 
 export class UnauthorizedError extends Error {
-  constructor(message = 'Unauthorized') {
+  constructor(message = '未授权访问') {
     super(message);
     this.name = 'UnauthorizedError';
   }
@@ -42,7 +49,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
   const resp = await fetch(path, { ...init, headers });
   if (resp.status === 401) {
-    throw new UnauthorizedError('Bearer token missing or invalid');
+    throw new UnauthorizedError('访问令牌缺失或无效');
   }
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
@@ -66,9 +73,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ token }),
     }),
-  issueWsTicket: () => request<{ ticket: string; expires_at: number }>('/api/auth/ws-ticket', { method: 'POST' }),
+  issueWsTicket: () =>
+    request<{ ticket: string; expires_at: number }>('/api/auth/ws-ticket', { method: 'POST' }),
 
-  dashboard: () => request<DashboardSnapshot>('/api/dashboard'),
+  dashboard: (refresh = false) =>
+    request<DashboardSnapshot>(refresh ? '/api/dashboard?refresh=true' : '/api/dashboard'),
   startBot: (clearEmergencyHalt = false) =>
     request<{ ok: boolean; message: string; bot_running: boolean; emergency_halted: boolean }>(
       '/api/bot/start',
@@ -89,8 +98,27 @@ export const api = {
       method: 'POST',
     }),
 
+  toggleCity: (city: string, enabled: boolean) =>
+    request<{ ok: boolean; city: string; enabled: boolean }>('/api/cities/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ city, enabled }),
+    }),
+  bulkToggleCities: (cities: string[], enabled: boolean) =>
+    request<{ ok: boolean; count: number; enabled: boolean }>('/api/cities/bulk-toggle', {
+      method: 'POST',
+      body: JSON.stringify({ cities, enabled }),
+    }),
+  updateCityConfig: (
+    city: string,
+    body: { enabled: boolean; daily_cap_usdc: string | null; peak_hour: number | null; trough_hour: number | null },
+  ) =>
+    request<{ ok: boolean }>(`/api/cities/${encodeURIComponent(city)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
   strategies: () => request<{ strategies: StrategyConfig[] }>('/api/strategies'),
-  createStrategy: (s: StrategyConfig) =>
+  createStrategy: (s: Partial<StrategyConfig>) =>
     request<{ strategy: StrategyConfig }>('/api/strategies', {
       method: 'POST',
       body: JSON.stringify(s),
@@ -106,11 +134,36 @@ export const api = {
     request<{ strategy: StrategyConfig }>(`/api/strategies/${encodeURIComponent(id)}/toggle`, {
       method: 'POST',
     }),
+  cloneStrategy: (id: string) =>
+    request<{ strategy: StrategyConfig }>(`/api/strategies/${encodeURIComponent(id)}/clone`, {
+      method: 'POST',
+    }),
 
-  orders: () => request<{ orders: OrderRecord[] }>('/api/orders'),
+  fastReactionStatus: () => request<FastReactionStatus>('/api/fast-reaction/status'),
+  toggleFastReaction: (enabled: boolean) =>
+    request<{ ok: boolean; enabled: boolean; status: FastReactionStatus }>('/api/fast-reaction/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    }),
+
+  reflowStatus: () => request<ReflowStatus>('/api/reflow/status'),
+  runReflowNow: () =>
+    request<{ ok: boolean; executed: number; accepted: number; summary: string; status: ReflowStatus }>(
+      '/api/reflow/run',
+      { method: 'POST' },
+    ),
+
+  manualBuy: (body: { event_id: string; market_id: string; outcome: 'YES' | 'NO'; amount_usdc: string }) =>
+    request<{ ok: boolean; order_id: string; state: string; message: string }>('/api/trades/manual-buy', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  orders: (limit = 150) => request<{ orders: OrderRecord[] }>(`/api/orders?limit=${limit}`),
   cancelOrder: (orderId: string) =>
     request<{ ok: boolean }>(`/api/orders/${encodeURIComponent(orderId)}/cancel`, { method: 'POST' }),
-  cancelAllOrders: () => request<{ ok: boolean; cancelled: number }>('/api/orders/cancel-all', { method: 'POST' }),
+  cancelAllOrders: () =>
+    request<{ ok: boolean; cancelled: number }>('/api/orders/cancel-all', { method: 'POST' }),
 
   positions: () =>
     request<{ positions: PositionRecord[]; fills: FillRecord[] }>('/api/positions'),
@@ -127,8 +180,42 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   proxyTest: (target: 'gamma' | 'clob' | 'noaa' | 'open_meteo') =>
-    request<{ ok: boolean; status_code?: number; error?: string; target: string }>(
+    request<{ ok: boolean; status_code?: number; latency_ms?: number; error?: string; target: string }>(
       '/api/system/proxy-test',
       { method: 'POST', body: JSON.stringify({ target }) },
     ),
+  aiTest: (body: { base_url?: string; api_key?: string; model?: string; timeout_seconds?: number }) =>
+    request<{ ok: boolean; status_code?: number; latency_ms?: number; model?: string; preview?: string; error?: string }>(
+      '/api/ai/test',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  systemVersion: () => request<SystemVersionInfo>('/api/system/version'),
+  systemCheckUpdate: () =>
+    request<SystemCheckUpdateResponse>('/api/system/check-update', { method: 'POST' }),
+  systemUpdate: (body: SystemUpdateRequest) =>
+    request<SystemUpdateResponse>('/api/system/update', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  systemRestart: (delay = 1.5) =>
+    request<SystemRestartResponse>('/api/system/restart', {
+      method: 'POST',
+      body: JSON.stringify({ delay }),
+    }),
+  downloadLogs: async () => {
+    const token = getStoredToken();
+    const headers = new Headers();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const resp = await fetch('/api/logs/export', { headers });
+    if (!resp.ok) throw new Error(`下载日志失败: HTTP ${resp.status}`);
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `weabot_logs_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.log`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
 };

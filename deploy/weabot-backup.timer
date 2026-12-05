@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Weabot SQLite Backup Timer
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+Persistent=true
+RandomizedDelaySec=5m
+
+[Install]
+WantedBy=timers.target

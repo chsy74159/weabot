@@ -32,6 +32,7 @@ class BinaryTopOfBook:
     spread: Decimal | None
     mid_price: Decimal | None
     updated_ts: float
+    bids_count: int = 0
 
 
 class L2OrderBook:
@@ -82,13 +83,15 @@ def _merge_levels(
     direct: dict[Decimal, Decimal],
     complement: dict[Decimal, Decimal],
 ) -> dict[Decimal, Decimal]:
+    """Merge direct book with complement mirror using max() to prevent CLOB mirror double-counting."""
     merged: dict[Decimal, Decimal] = dict(direct)
     for comp_price, size in complement.items():
         if size <= _ZERO:
             continue
         mirror_price = _ONE - comp_price
         if _ZERO < mirror_price < _ONE:
-            merged[mirror_price] = merged.get(mirror_price, _ZERO) + size
+            prev = merged.get(mirror_price, _ZERO)
+            merged[mirror_price] = max(prev, size)
     return merged
 
 
@@ -158,6 +161,7 @@ def compute_top_of_book(
         spread=spread,
         mid_price=mid,
         updated_ts=updated_ts,
+        bids_count=len(bids),
     )
 
 

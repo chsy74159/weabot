@@ -20,35 +20,35 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated }) => {
       setStoredToken(token.trim());
       onAuthenticated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed');
+      setError(err instanceof Error ? err.message : '身份验证失败');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/90 p-6 shadow-2xl">
-        <div className="flex items-center gap-3 mb-4">
+    <div className="min-h-screen bg-[#0b0f19] flex items-center justify-center p-4">
+      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-[#131b2b] p-6 shadow-2xl">
+        <div className="flex items-center gap-3 mb-5">
           <div className="h-10 w-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
             <KeyRound className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="text-lg font-semibold text-slate-100">Weabot 2.0 Console</h1>
-            <p className="text-xs text-slate-400">API_AUTH_TOKEN required for remote VPS access</p>
+            <h1 className="text-lg font-semibold text-slate-100">Weabot 2.0 控制台鉴权</h1>
+            <p className="text-xs text-slate-400">远程访问受 API_AUTH_TOKEN 保护，请输入访问令牌</p>
           </div>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1.5">
-              Bearer API Token
+              Bearer API 访问令牌
             </label>
             <input
               type="password"
               value={token}
               onChange={(e) => setToken(e.target.value)}
-              placeholder="Enter API_AUTH_TOKEN from .env"
+              placeholder="输入 .env 中配置的 API_AUTH_TOKEN"
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-emerald-500 focus:outline-none font-mono"
               autoFocus
             />
@@ -66,7 +66,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onAuthenticated }) => {
             disabled={loading || !token.trim()}
             className="w-full rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-2 text-sm font-medium text-white transition"
           >
-            {loading ? 'Verifying...' : 'Unlock Terminal'}
+            {loading ? '正在验证...' : '解锁控制台'}
           </button>
         </form>
       </div>

@@ -3,35 +3,47 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
-from ..config import EnvSettings, RuntimeConfigStore, load_env_settings
+from ..adapters.ai_sentinel import AI_PRESETS
+from ..config import CityOverride, EnvSettings, RuntimeConfigStore, load_env_settings
 from ..domain.clock import Clock
 from ..engine.coordinator import TradingCoordinator
 from ..logging_utils import close_file_handlers, setup_logging
 from ..persistence.ledger import AsyncLedger, LedgerCorruptionError
 from ..persistence.strategy_store import StrategyStore
 from ..strategies.models import StrategyConfig, StrategyUpdate
+from ..updater import SystemUpdater
 from .auth import WsTicketManager, enforce_http_auth, verify_token_value
 from .schemas import (
+    AiTestRequest,
     AuthVerifyRequest,
     BotStartRequest,
+    CityBulkToggleRequest,
+    CityConfigUpdateRequest,
+    CityToggleRequest,
+    FastReactionToggleRequest,
+    ManualBuyRequest,
     ProxyTestRequest,
     RuntimeSettingsUpdate,
+    SystemRestartRequest,
+    SystemUpdateRequest,
 )
 
 
 def resolve_web_dist_dir() -> Path:
-    # Support editable source checkout (repo/web/dist) or packaged path
     candidates = [
         Path.cwd() / "web" / "dist",
         Path(__file__).resolve().parents[3] / "web" / "dist",
@@ -48,6 +60,7 @@ def create_app(
     start_coordinator: bool = True,
     clock: Clock | None = None,
     web_dist_dir: Path | None = None,
+    updater: SystemUpdater | None = None,
 ) -> FastAPI:
     eff_env = env or load_env_settings()
     setup_logging(eff_env.weabot_log_dir)
@@ -67,6 +80,12 @@ def create_app(
         clock=clock,
     )
     ws_tickets = WsTicketManager(ttl_seconds=30.0)
+    eff_updater = updater or SystemUpdater(
+        env=eff_env,
+        http_factory=coordinator.http_factory,
+        log_dir=eff_env.weabot_log_dir,
+        on_before_restart=coordinator.stop_bot,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -95,6 +114,7 @@ def create_app(
     app.state.coordinator = coordinator
     app.state.env = eff_env
     app.state.ws_tickets = ws_tickets
+    app.state.updater = eff_updater
 
     origins = list(
         dict.fromkeys(
@@ -125,7 +145,9 @@ def create_app(
         return {
             "status": "ok",
             "version": __version__,
+            "pid": os.getpid(),
             "signer_ready": coordinator.signer.is_ready,
+            "bot_running": coordinator.bot_running,
             "emergency_halted": coordinator.emergency_halted,
         }
 
@@ -138,7 +160,7 @@ def create_app(
         if not eff_env.auth_enabled:
             return {"valid": True, "auth_required": False}
         if not verify_token_value(body.token.strip(), eff_env):
-            raise HTTPException(status_code=401, detail="Invalid token")
+            raise HTTPException(status_code=401, detail="访问令牌无效")
         return {"valid": True, "auth_required": True}
 
     @app.post("/api/auth/ws-ticket", dependencies=[Depends(_auth_dep)])
@@ -148,7 +170,9 @@ def create_app(
 
     # --- Dashboard & Bot Control ---
     @app.get("/api/dashboard", dependencies=[Depends(_auth_dep)])
-    async def get_dashboard() -> dict[str, Any]:
+    async def get_dashboard(refresh: bool = False) -> dict[str, Any]:
+        if refresh:
+            await coordinator.refresh_account_balances()
         return await coordinator.get_dashboard_snapshot()
 
     @app.post("/api/bot/start", dependencies=[Depends(_auth_dep)])
@@ -172,7 +196,7 @@ def create_app(
 
     @app.post("/api/bot/emergency-halt", dependencies=[Depends(_auth_dep)])
     async def emergency_halt() -> dict[str, Any]:
-        cancelled = await coordinator.trigger_emergency_halt("Operator triggered emergency halt")
+        cancelled = await coordinator.trigger_emergency_halt("操作员手动触发紧急熔断")
         return {
             "ok": True,
             "emergency_halted": coordinator.emergency_halted,
@@ -199,7 +223,7 @@ def create_app(
     async def get_station(city: str) -> dict[str, Any]:
         items = coordinator.get_stations_view(city=city)
         if not items:
-            raise HTTPException(status_code=404, detail=f"Station for city '{city}' not found")
+            raise HTTPException(status_code=404, detail=f"未找到城市 '{city}' 对应观测站")
         return {"station": items[0]}
 
     @app.post("/api/weather/stations/{city}/refresh", dependencies=[Depends(_auth_dep)])
@@ -208,7 +232,7 @@ def create_app(
 
         st = resolve_station(city)
         if st is None:
-            raise HTTPException(status_code=404, detail=f"Unknown city '{city}'")
+            raise HTTPException(status_code=404, detail=f"未知城市 '{city}'")
         now_ts = coordinator.clock.now_ts()
         if st.source_type == "HKO":
             await coordinator.hko.refresh(now_ts=now_ts, force=True)
@@ -218,7 +242,45 @@ def create_app(
         items = coordinator.get_stations_view(city=st.city)
         return {"station": items[0]}
 
-    # --- Strategies CRUD ---
+    # --- City Quick Controls & Per-City Config Modal ---
+    @app.post("/api/cities/toggle", dependencies=[Depends(_auth_dep)])
+    async def toggle_city(body: CityToggleRequest) -> dict[str, Any]:
+        cur = runtime_store.settings
+        overrides = dict(cur.city_overrides)
+        existing = overrides.get(body.city) or CityOverride()
+        overrides[body.city] = existing.model_copy(update={"enabled": body.enabled})
+        updated = runtime_store.update({"city_overrides": overrides})
+        return {"ok": True, "city": body.city, "enabled": body.enabled, "runtime": updated.safe_dump_json()}
+
+    @app.post("/api/cities/bulk-toggle", dependencies=[Depends(_auth_dep)])
+    async def bulk_toggle_cities(body: CityBulkToggleRequest) -> dict[str, Any]:
+        from ..domain.stations import list_all_stations
+
+        cur = runtime_store.settings
+        overrides = dict(cur.city_overrides)
+        target_cities = body.cities or [s.city for s in list_all_stations()]
+        for c in target_cities:
+            existing = overrides.get(c) or CityOverride()
+            overrides[c] = existing.model_copy(update={"enabled": body.enabled})
+        updated = runtime_store.update({"city_overrides": overrides})
+        return {"ok": True, "count": len(target_cities), "enabled": body.enabled, "runtime": updated.safe_dump_json()}
+
+    @app.put("/api/cities/{city}", dependencies=[Depends(_auth_dep)])
+    async def update_city_config(city: str, body: CityConfigUpdateRequest) -> dict[str, Any]:
+        cur = runtime_store.settings
+        overrides = dict(cur.city_overrides)
+        overrides[city] = CityOverride(
+            enabled=body.enabled,
+            daily_cap_usdc=body.daily_cap_usdc,
+            peak_hour=body.peak_hour,
+            trough_hour=body.trough_hour,
+            hard_min_peak_minute=body.peak_hour * 60 if body.peak_hour is not None else None,
+            hard_min_trough_minute=body.trough_hour * 60 if body.trough_hour is not None else None,
+        )
+        updated = runtime_store.update({"city_overrides": overrides})
+        return {"ok": True, "city": city, "override": overrides[city].model_dump(mode="json"), "runtime": updated.safe_dump_json()}
+
+    # --- Strategies CRUD + Clone ---
     @app.get("/api/strategies", dependencies=[Depends(_auth_dep)])
     async def list_strategies() -> dict[str, Any]:
         items = await strategy_store.list_all()
@@ -233,7 +295,7 @@ def create_app(
     async def update_strategy(strategy_id: str, body: StrategyUpdate) -> dict[str, Any]:
         existing = await strategy_store.get(strategy_id)
         if existing is None:
-            raise HTTPException(status_code=404, detail="Strategy not found")
+            raise HTTPException(status_code=404, detail="策略不存在")
         merged = existing.model_dump(mode="python")
         merged.update(body.model_dump(exclude_none=True, mode="python"))
         merged["id"] = strategy_id
@@ -245,21 +307,87 @@ def create_app(
     async def delete_strategy(strategy_id: str) -> dict[str, Any]:
         deleted = await strategy_store.delete(strategy_id)
         if not deleted:
-            raise HTTPException(status_code=404, detail="Strategy not found")
+            raise HTTPException(status_code=404, detail="策略不存在")
         return {"ok": True}
 
     @app.post("/api/strategies/{strategy_id}/toggle", dependencies=[Depends(_auth_dep)])
     async def toggle_strategy(strategy_id: str) -> dict[str, Any]:
         existing = await strategy_store.get(strategy_id)
         if existing is None:
-            raise HTTPException(status_code=404, detail="Strategy not found")
+            raise HTTPException(status_code=404, detail="策略不存在")
         updated = existing.model_copy(update={"enabled": not existing.enabled})
         saved = await strategy_store.upsert(updated)
         return {"strategy": saved.model_dump(mode="json")}
 
-    # --- Orders & Positions ---
+    @app.post("/api/strategies/{strategy_id}/clone", dependencies=[Depends(_auth_dep)])
+    async def clone_strategy(strategy_id: str) -> dict[str, Any]:
+        existing = await strategy_store.get(strategy_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="策略不存在")
+        cloned = existing.model_copy(
+            update={
+                "id": f"strat_{uuid4().hex[:10]}",
+                "name": f"{existing.name[:68]} (副本)",
+                "enabled": False,
+            }
+        )
+        saved = await strategy_store.upsert(cloned)
+        return {"strategy": saved.model_dump(mode="json")}
+
+    # --- Fast Reaction ---
+    @app.get("/api/fast-reaction/status", dependencies=[Depends(_auth_dep)])
+    async def get_fast_reaction_status() -> dict[str, Any]:
+        return coordinator.fast_engine.get_status_snapshot(coordinator.clob_ws.status)
+
+    @app.post("/api/fast-reaction/toggle", dependencies=[Depends(_auth_dep)])
+    async def toggle_fast_reaction(body: FastReactionToggleRequest) -> dict[str, Any]:
+        updated = runtime_store.update({"fast_reaction_enabled": body.enabled})
+        return {
+            "ok": True,
+            "enabled": updated.fast_reaction_enabled,
+            "status": coordinator.fast_engine.get_status_snapshot(coordinator.clob_ws.status),
+        }
+
+    # --- Capital Reflow ---
+    @app.get("/api/reflow/status", dependencies=[Depends(_auth_dep)])
+    async def get_reflow_status() -> dict[str, Any]:
+        return coordinator.reflow_engine.get_status(
+            runtime_store.settings, coordinator.clock.now_ts()
+        )
+
+    @app.post("/api/reflow/run", dependencies=[Depends(_auth_dep)])
+    async def run_reflow_now() -> dict[str, Any]:
+        outcomes, summary = await coordinator.run_reflow(force=True)
+        return {
+            "ok": True,
+            "executed": len(outcomes),
+            "accepted": sum(1 for o in outcomes if o.accepted),
+            "summary": summary,
+            "status": coordinator.reflow_engine.get_status(
+                runtime_store.settings, coordinator.clock.now_ts()
+            ),
+        }
+
+    # --- Orders, Positions & Manual Buy ---
+    @app.post("/api/trades/manual-buy", dependencies=[Depends(_auth_dep)])
+    async def manual_buy(body: ManualBuyRequest) -> dict[str, Any]:
+        outcome = await coordinator.manual_buy_bucket(
+            event_id=body.event_id,
+            market_id=body.market_id,
+            outcome=body.outcome,
+            amount_usdc=body.amount_usdc,
+        )
+        if not outcome.accepted:
+            raise HTTPException(status_code=400, detail=outcome.message)
+        return {
+            "ok": True,
+            "order_id": outcome.order_id,
+            "state": outcome.state,
+            "message": outcome.message,
+        }
+
     @app.get("/api/orders", dependencies=[Depends(_auth_dep)])
-    async def list_orders(limit: int = 100) -> dict[str, Any]:
+    async def list_orders(limit: int = 150) -> dict[str, Any]:
         orders = await coordinator.ledger.list_orders(limit=min(limit, 500))
         return {"orders": orders}
 
@@ -267,7 +395,7 @@ def create_app(
     async def cancel_order(order_id: str) -> dict[str, Any]:
         ok = await coordinator.oms.cancel_order(order_id=order_id)
         if not ok:
-            raise HTTPException(status_code=404, detail="Order not open or cancellation failed")
+            raise HTTPException(status_code=404, detail="挂单不存在或撤单失败")
         return {"ok": True}
 
     @app.post("/api/orders/cancel-all", dependencies=[Depends(_auth_dep)])
@@ -288,19 +416,34 @@ def create_app(
             raise HTTPException(status_code=400, detail=outcome.message)
         return {"ok": True, "order_id": outcome.order_id, "message": outcome.message}
 
-    # --- Settings & System Diagnostics ---
+    # --- Settings, AI & System Diagnostics ---
     @app.get("/api/settings", dependencies=[Depends(_auth_dep)])
     async def get_settings() -> dict[str, Any]:
+        ai_cfg = coordinator.ai_sentinel.effective_config()
         return {
-            "runtime": runtime_store.settings.model_dump(mode="json"),
+            "runtime": runtime_store.settings.safe_dump_json(),
             "env": eff_env.env_diagnostics(),
             "proxy": coordinator.http_factory.effective_proxy_dict(),
+            "ai": {
+                "enabled": ai_cfg["enabled"],
+                "base_url": ai_cfg["base_url"],
+                "model": ai_cfg["model"],
+                "timeout_seconds": ai_cfg["timeout_seconds"],
+                "has_api_key": ai_cfg["has_api_key"],
+                "presets": AI_PRESETS,
+            },
         }
 
     @app.put("/api/settings", dependencies=[Depends(_auth_dep)])
     async def update_settings(body: RuntimeSettingsUpdate) -> dict[str, Any]:
         patch = body.model_dump(exclude_none=True, mode="python")
         reset_proxy = bool(patch.pop("reset_proxy_to_env", False))
+        # Sync reflow_target_price / reflow_min_bid aliases
+        if "reflow_target_price" in patch:
+            patch["reflow_min_bid"] = patch["reflow_target_price"]
+        elif "reflow_min_bid" in patch:
+            patch["reflow_target_price"] = patch["reflow_min_bid"]
+
         proxy_fields = (
             "proxy_enabled",
             "proxy_url",
@@ -315,11 +458,30 @@ def create_app(
         updated = runtime_store.update(patch)
         if proxy_changed:
             await coordinator.http_factory.reset()
+            await coordinator.clob_ws.reconnect()
+        ai_cfg = coordinator.ai_sentinel.effective_config()
         return {
-            "runtime": updated.model_dump(mode="json"),
+            "runtime": updated.safe_dump_json(),
             "env": eff_env.env_diagnostics(),
             "proxy": coordinator.http_factory.effective_proxy_dict(),
+            "ai": {
+                "enabled": ai_cfg["enabled"],
+                "base_url": ai_cfg["base_url"],
+                "model": ai_cfg["model"],
+                "timeout_seconds": ai_cfg["timeout_seconds"],
+                "has_api_key": ai_cfg["has_api_key"],
+                "presets": AI_PRESETS,
+            },
         }
+
+    @app.post("/api/ai/test", dependencies=[Depends(_auth_dep)])
+    async def test_ai(body: AiTestRequest) -> dict[str, Any]:
+        return await coordinator.ai_sentinel.test_connection(
+            base_url=body.base_url,
+            api_key=body.api_key,
+            model=body.model,
+            timeout_seconds=body.timeout_seconds,
+        )
 
     @app.post("/api/system/proxy-test", dependencies=[Depends(_auth_dep)])
     async def test_proxy(body: ProxyTestRequest) -> dict[str, Any]:
@@ -327,16 +489,71 @@ def create_app(
             "gamma": ("polymarket", "https://gamma-api.polymarket.com/events?limit=1"),
             "clob": ("polymarket", "https://clob.polymarket.com/time"),
             "noaa": ("weather", "https://aviationweather.gov/api/data/metar?ids=KLGA&format=json"),
-            "open_meteo": ("weather", "https://api.open-meteo.com/v1/forecast?latitude=40.7769&longitude=-73.8740&hourly=temperature_2m&forecast_days=1"),
+            "open_meteo": (
+                "weather",
+                "https://api.open-meteo.com/v1/forecast?latitude=40.7769&longitude=-73.8740&hourly=temperature_2m&forecast_days=1",
+            ),
         }
         route, url = target_map[body.target]
         client = coordinator.http_factory.get(route)  # type: ignore[arg-type]
+        t0 = time.perf_counter()
         try:
             resp = await client.get(url, timeout=8.0)
-            return {"ok": resp.status_code == 200, "status_code": resp.status_code, "target": body.target}
+            latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            return {
+                "ok": resp.status_code == 200,
+                "status_code": resp.status_code,
+                "latency_ms": latency_ms,
+                "target": body.target,
+            }
         except Exception as e:
+            latency_ms = round((time.perf_counter() - t0) * 1000, 1)
             cause = f" ({e.__cause__!r})" if getattr(e, "__cause__", None) else ""
-            return {"ok": False, "error": f"{type(e).__name__}: {e!r}{cause}", "target": body.target}
+            return {
+                "ok": False,
+                "latency_ms": latency_ms,
+                "error": f"{type(e).__name__}: {e!r}{cause}",
+                "target": body.target,
+            }
+
+    # --- System Version, One-Click Update & Graceful Restart ---
+    @app.get("/api/system/version", dependencies=[Depends(_auth_dep)])
+    async def get_system_version() -> dict[str, Any]:
+        return await asyncio.to_thread(eff_updater.get_version_info)
+
+    @app.post("/api/system/check-update", dependencies=[Depends(_auth_dep)])
+    async def check_system_update() -> dict[str, Any]:
+        return await asyncio.to_thread(eff_updater.check_for_updates)
+
+    @app.post("/api/system/update", dependencies=[Depends(_auth_dep)])
+    async def execute_system_update(body: SystemUpdateRequest | None = None) -> dict[str, Any]:
+        req = body or SystemUpdateRequest()
+        return await asyncio.to_thread(
+            eff_updater.execute_update,
+            restart=req.restart,
+            install_deps=req.install_deps,
+            build_frontend=req.build_frontend,
+            force=req.force,
+            stash_local=req.stash_local,
+        )
+
+    @app.post("/api/system/restart", dependencies=[Depends(_auth_dep)])
+    async def restart_system_service(body: SystemRestartRequest | None = None) -> dict[str, Any]:
+        req = body or SystemRestartRequest()
+        eff_updater.schedule_restart(delay=req.delay)
+        return {
+            "success": True,
+            "restarted": True,
+            "message": f"服务平滑重启信号已下发，将在 {req.delay:.1f} 秒后生效...",
+        }
+
+    @app.get("/api/logs/export", dependencies=[Depends(_auth_dep)])
+    async def export_logs() -> PlainTextResponse:
+        text = await coordinator.export_logs_text()
+        return PlainTextResponse(
+            content=text,
+            headers={"Content-Disposition": 'attachment; filename="weabot_logs.log"'},
+        )
 
     # --- WebSocket Stream ---
     @app.websocket("/ws")

@@ -1,0 +1,9 @@
+[Unit]
+Description=Weabot SQLite Online Backup (WAL-safe)
+
+[Service]
+Type=oneshot
+User=weabot
+Group=weabot
+WorkingDirectory=/opt/weabot
+ExecStart=/bin/bash /opt/weabot/deploy/backup-sqlite.sh

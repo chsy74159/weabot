@@ -1,27 +1,37 @@
 [Unit]
-Description=Weabot 2.0 Polymarket METAR/NOAA Quant Engine
-After=network-online.target
-Wants=network-online.target
+Description=Weabot 2.0 Polymarket Weather Quant Engine & Console
+Documentation=https://github.com/
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
 
 [Service]
 Type=simple
 User=weabot
 Group=weabot
 WorkingDirectory=/opt/weabot
-EnvironmentFile=/opt/weabot/.env
+Environment="PATH=/opt/weabot/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+Environment="HOME=/opt/weabot"
 ExecStart=/opt/weabot/.venv/bin/weabot
+
+# updater.py exits with code 0 on web one-click restart in systemd mode,
+# so Restart=always (not on-failure) is required to bring it back up.
 Restart=always
-RestartSec=5
+RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=30
-StandardOutput=journal
-StandardError=journal
 
-# Hardening
+# Security hardening while keeping /opt/weabot writable for one-click git/npm updates
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/opt/weabot/data /opt/weabot/logs
+ProtectHome=true
+ReadWritePaths=/opt/weabot
+
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=weabot
 
 [Install]
 WantedBy=multi-user.target

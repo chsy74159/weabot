@@ -1,7 +1,16 @@
-# Replace weabot.example.com with your VPS domain for automatic HTTPS via Caddy
-weabot.example.com {
-    encode gzip zstd
-    reverse_proxy 127.0.0.1:8001 {
+{$WEABOT_DOMAIN} {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    reverse_proxy {$WEABOT_UPSTREAM:127.0.0.1:8001} {
         flush_interval -1
+        header_up X-Real-IP {remote_host}
     }
 }

@@ -11,7 +11,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, SecretStr, field_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
@@ -46,6 +46,7 @@ class EnvSettings(BaseSettings):
     api_auth_token: SecretStr = Field(default=SecretStr(""), alias="API_AUTH_TOKEN")
     allow_insecure_remote: bool = Field(default=False, alias="ALLOW_INSECURE_REMOTE")
     api_allowed_origins: str = Field(default="", alias="API_ALLOWED_ORIGINS")
+    restart_mode: Literal["auto", "exit"] = Field(default="auto", alias="RESTART_MODE")
 
     weabot_data_dir: Path = Field(default=Path("./data"), alias="WEABOT_DATA_DIR")
     weabot_log_dir: Path = Field(default=Path("./logs"), alias="WEABOT_LOG_DIR")
@@ -54,7 +55,7 @@ class EnvSettings(BaseSettings):
     polymarket_funder_address: str = Field(default="", alias="POLYMARKET_FUNDER_ADDRESS")
     polymarket_signature_type: int = Field(default=2, alias="POLYMARKET_SIGNATURE_TYPE")
     polygon_rpc_urls: str = Field(
-        default="https://polygon-rpc.com,https://rpc.ankr.com/polygon",
+        default="https://polygon-bor-rpc.publicnode.com,https://polygon.drpc.org,https://rpc-mainnet.matic.quiknode.pro",
         alias="POLYGON_RPC_URLS",
     )
 
@@ -149,29 +150,102 @@ class CityOverride(BaseModel):
     daily_cap_usdc: Decimal | None = Field(default=None, ge=Decimal("0"))
     hard_min_peak_minute: int | None = Field(default=None, ge=0, le=1439)
     hard_min_trough_minute: int | None = Field(default=None, ge=0, le=1439)
+    peak_hour: int | None = Field(default=None, ge=0, le=23)
+    trough_hour: int | None = Field(default=None, ge=0, le=23)
+
+    @model_validator(mode="after")
+    def _sync_hours_and_minutes(self) -> CityOverride:
+        if self.peak_hour is not None and self.hard_min_peak_minute is None:
+            self.hard_min_peak_minute = self.peak_hour * 60
+        elif self.hard_min_peak_minute is not None and self.peak_hour is None:
+            self.peak_hour = self.hard_min_peak_minute // 60
+        if self.trough_hour is not None and self.hard_min_trough_minute is None:
+            self.hard_min_trough_minute = self.trough_hour * 60
+        elif self.hard_min_trough_minute is not None and self.trough_hour is None:
+            self.trough_hour = self.hard_min_trough_minute // 60
+        return self
+
+
+PeakCheckMode = Literal["time_or_weather", "time_and_weather", "weather_only", "time_only"]
+WeatherRiskAction = Literal["prohibit", "limit_amount"]
+ReflowTriggerMode = Literal["both", "interval", "low_balance"]
+SustainTimerMode = Literal["debounce_8s", "duty_cycle"]
 
 
 class RuntimeSettings(BaseModel):
-    """Non-secret operator settings persisted in data/runtime_config.json."""
+    """Operator runtime settings persisted in data/runtime_config.json."""
 
+    # General trading & caps (aligned with original Weatherbot defaults)
     allow_multi_strategy_same_side: bool = False
-    default_city_daily_cap_usdc: Decimal = Field(default=Decimal("30"), ge=Decimal("1"))
-    default_target_cap_usdc: Decimal = Field(default=Decimal("15"), ge=Decimal("1"))
+    default_city_daily_cap_usdc: Decimal = Field(default=Decimal("50"), ge=Decimal("1"))
+    default_target_cap_usdc: Decimal = Field(default=Decimal("50"), ge=Decimal("1"))
+    low_default_target_cap_usdc: Decimal = Field(default=Decimal("50"), ge=Decimal("1"))
+    max_slippage: Decimal = Field(default=Decimal("0.01"), ge=Decimal("0"), le=Decimal("0.1"))
     scan_interval_seconds: float = Field(default=5.0, ge=1.0, le=60.0)
     catalog_sync_seconds: float = Field(default=120.0, ge=30.0, le=900.0)
     forecast_sync_seconds: float = Field(default=900.0, ge=120.0, le=3600.0)
 
-    guardian_enabled: bool = True
+    # High-temp peak & weather/timing risk controls (original Weatherbot baseline)
+    peak_default_hour: int = Field(default=16, ge=0, le=23)
+    peak_check_mode: PeakCheckMode = "time_or_weather"
+    peak_tolerance_deg: Decimal = Field(default=Decimal("0.4"), ge=Decimal("0"), le=Decimal("5"))
+    weather_risk_enabled: bool = False
+    weather_risk_action: WeatherRiskAction = "prohibit"
+    weather_risk_max_amount: Decimal = Field(default=Decimal("2.0"), ge=Decimal("1"))
+    weather_risk_trigger_rain: bool = True
+    weather_risk_trigger_unstable: bool = True
+    weather_risk_prob_threshold: int = Field(default=50, ge=0, le=100)
+    weather_risk_restrict_no: bool = False
+    weather_timing_risk_enabled: bool = False
+    weather_timing_delay_minutes: int = Field(default=60, ge=0, le=360)
+    weather_timing_buffer_minutes: int = Field(default=60, ge=0, le=360)
+
+    # Low-temp trough, cold-front & weather/timing risk controls
+    trough_default_hour: int = Field(default=8, ge=0, le=23)
+    trough_check_mode: PeakCheckMode = "time_or_weather"
+    trough_tolerance_deg: Decimal = Field(default=Decimal("0.4"), ge=Decimal("0"), le=Decimal("5"))
+    low_temp_cold_front_guard: bool = True
+    low_temp_cold_front_margin_deg: Decimal = Field(
+        default=Decimal("0.5"), ge=Decimal("0"), le=Decimal("5")
+    )
+    low_weather_risk_enabled: bool = False
+    low_weather_risk_action: WeatherRiskAction = "prohibit"
+    low_weather_risk_max_amount: Decimal = Field(default=Decimal("2.0"), ge=Decimal("1"))
+    low_weather_risk_trigger_rain: bool = True
+    low_weather_risk_trigger_unstable: bool = True
+    low_weather_risk_prob_threshold: int = Field(default=50, ge=0, le=100)
+    low_weather_risk_restrict_no: bool = False
+    low_weather_timing_risk_enabled: bool = False
+    low_weather_timing_sunset_delay_minutes: int = Field(default=0, ge=0, le=360)
+
+    # Fast reaction global switch
+    fast_reaction_enabled: bool = False
+
+    # Capital reflow (original Weatherbot state machine, default OFF)
+    reflow_enabled: bool = False
+    reflow_target_price: Decimal = Field(
+        default=Decimal("0.999"), ge=Decimal("0.50"), le=Decimal("1.0")
+    )
+    reflow_min_bid: Decimal = Field(
+        default=Decimal("0.999"), ge=Decimal("0.50"), le=Decimal("1.0")
+    )
+    reflow_trigger_mode: ReflowTriggerMode = "both"
+    reflow_interval_hours: float = Field(default=1.0, ge=0.1, le=24.0)
+    reflow_low_balance_threshold: Decimal = Field(default=Decimal("10.0"), ge=Decimal("0"))
+    reflow_cooldown_seconds: int = Field(default=1800, ge=60, le=86400)
+    reflow_order_type: Literal["IOC", "FOK"] = "IOC"
+
+    # Optional advanced enhancements from Weabot 2.0 (default OFF to match original behavior)
+    metar_hard_gate_enabled: bool = False
+    metar_breach_guard_enabled: bool = False
+    sustain_timer_mode: SustainTimerMode = "debounce_8s"
+    guardian_enabled: bool = False
     stop_loss_temp_buffer_c: Decimal = Field(default=Decimal("0.3"), ge=Decimal("0"))
     stop_loss_higher_bid_trigger: Decimal = Field(
         default=Decimal("0.45"), gt=Decimal("0.05"), lt=Decimal("0.99")
     )
     stop_loss_price_ratio: Decimal = Field(
         default=Decimal("0.82"), gt=Decimal("0.1"), lt=Decimal("0.99")
-    )
-    reflow_enabled: bool = True
-    reflow_min_bid: Decimal = Field(
-        default=Decimal("0.998"), ge=Decimal("0.95"), le=Decimal("0.999")
     )
 
     # Optional runtime proxy overrides (None = inherit from .env)
@@ -181,12 +255,45 @@ class RuntimeSettings(BaseModel):
     proxy_weather: bool | None = None
     proxy_ai: bool | None = None
 
+    # Optional runtime AI advisor overrides (None = inherit from .env)
+    ai_weather_eval_enabled: bool | None = None
+    ai_base_url: str | None = None
+    ai_model: str | None = None
+    ai_timeout_seconds: float | None = Field(default=None, ge=1.0, le=30.0)
+    ai_api_key: str | None = None
+
     city_overrides: dict[str, CityOverride] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sync_reflow_aliases(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            d = dict(data)
+            if "reflow_target_price" in d and "reflow_min_bid" not in d:
+                d["reflow_min_bid"] = d["reflow_target_price"]
+            elif "reflow_min_bid" in d and "reflow_target_price" not in d:
+                d["reflow_target_price"] = d["reflow_min_bid"]
+            return d
+        return data
 
     @field_validator("proxy_url")
     @classmethod
     def _validate_proxy_url(cls, v: str | None) -> str | None:
         return validate_proxy_url(v)
+
+    def safe_dump_json(self) -> dict[str, Any]:
+        """Serialize runtime settings for API responses with AI API key masked."""
+        data = self.model_dump(mode="json")
+        raw_key = (self.ai_api_key or "").strip()
+        data["has_runtime_ai_api_key"] = bool(raw_key)
+        if len(raw_key) >= 8:
+            data["ai_api_key_masked"] = f"{raw_key[:4]}...{raw_key[-4:]}"
+        elif raw_key:
+            data["ai_api_key_masked"] = "****"
+        else:
+            data["ai_api_key_masked"] = ""
+        data.pop("ai_api_key", None)
+        return data
 
 
 class RuntimeConfigStore:

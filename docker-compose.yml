@@ -5,14 +5,60 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      # .env is shared with the bare-metal layout and keeps HOST=127.0.0.1 on purpose.
+      # Inside the container that would bind loopback and break the port mapping,
+      # so the container always overrides it. API_AUTH_TOKEN still gates every request.
+      HOST: "0.0.0.0"
+      PORT: "8001"
+      WEABOT_DATA_DIR: /app/data
+      WEABOT_LOG_DIR: /app/logs
     ports:
-      - "127.0.0.1:8001:8001"
+      - "127.0.0.1:8001:8001"   # only reachable through Caddy on the same host
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
     stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     logging:
       driver: json-file
       options:
         max-size: "20m"
         max-file: "5"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: weabot-caddy
+    restart: unless-stopped
+    depends_on:
+      weabot:
+        condition: service_healthy
+    environment:
+      WEABOT_DOMAIN: ${WEABOT_DOMAIN:?set WEABOT_DOMAIN in .env}
+      WEABOT_UPSTREAM: weabot:8001
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data:
+  caddy_config:

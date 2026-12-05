@@ -10,11 +10,13 @@ import logging
 import secrets
 import time
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import Any
 
+from eth_abi import encode as abi_encode
 from eth_account import Account
 from eth_account.messages import encode_typed_data
+from eth_utils import keccak as eth_keccak
 
 from ..config import EnvSettings
 from ..domain.orders import OrderIntent, OrderState
@@ -23,16 +25,45 @@ from .http_factory import HttpClientFactory
 logger = logging.getLogger("PolymarketClobAdapter")
 
 CLOB_BASE_URL = "https://clob.polymarket.com"
+DATA_API_V2_URL = "https://data-api.polymarket.com/v2"
 CHAIN_ID = 137
 
-CTF_EXCHANGE_ADDR = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
-NEGRISK_CTF_EXCHANGE_ADDR = "0xC5d563A36AE78145C45a50134d48A1215220f80a"
+CTF_EXCHANGE_ADDR = "0xE111180000d2663C0091e4f400237545B87B996B"
+NEGRISK_CTF_EXCHANGE_ADDR = "0xe2222d279d744050d28e00520010520000310F59"
+EXCHANGE_V3_ADDR = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+CTF_EXCHANGE_V1_ADDR = "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"
+NEGRISK_CTF_EXCHANGE_V1_ADDR = "0xC5d563A36AE78145C45a50134d48A1215220f80a"
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+BYTES32_ZERO = "0x0000000000000000000000000000000000000000000000000000000000000000"
 
+PUSD_ADDRESS = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 USDC_E_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 USDC_NATIVE_ADDRESS = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
 
 _USDC_DECIMALS = Decimal("1000000")
+_CTF_V2_DOMAIN_NAME = "Polymarket CTF Exchange"
+_CTF_V2_DOMAIN_VERSION = "2"
+_ORDER_V2_TYPE_STRING = (
+    "Order(uint256 salt,address maker,address signer,uint256 tokenId,"
+    "uint256 makerAmount,uint256 takerAmount,uint8 side,uint8 signatureType,"
+    "uint256 timestamp,bytes32 metadata,bytes32 builder)"
+)
+_SOLADY_V2_TYPE_STRING = (
+    "TypedDataSign(Order contents,string name,string version,uint256 chainId,"
+    "address verifyingContract,bytes32 salt)"
+    f"{_ORDER_V2_TYPE_STRING}"
+)
+_EIP712_DOMAIN_TYPE_STRING = (
+    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+)
+_ROUNDING_CONFIG: dict[Decimal, tuple[int, int, int]] = {
+    Decimal("0.1"): (1, 2, 3),
+    Decimal("0.01"): (2, 2, 4),
+    Decimal("0.005"): (3, 2, 5),
+    Decimal("0.0025"): (4, 2, 6),
+    Decimal("0.001"): (3, 2, 5),
+    Decimal("0.0001"): (4, 2, 6),
+}
 
 
 @dataclass(frozen=True)
@@ -82,7 +113,59 @@ def map_clob_status_to_order_state(
 
 
 def _to_base_units(val: Decimal) -> int:
-    return int((val * _USDC_DECIMALS).to_integral_value(rounding=ROUND_DOWN))
+    return int((val * _USDC_DECIMALS).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _quant_down(val: Decimal, places: int) -> Decimal:
+    return val.quantize(Decimal(10) ** -places, rounding=ROUND_DOWN)
+
+
+def _quant_round(val: Decimal, places: int) -> Decimal:
+    return val.quantize(Decimal(10) ** -places, rounding=ROUND_HALF_UP)
+
+
+def _rounding_for_tick(tick_size: Decimal) -> tuple[int, int, int]:
+    norm = tick_size.normalize()
+    for k, cfg in _ROUNDING_CONFIG.items():
+        if k.normalize() == norm:
+            return cfg
+    return (3, 2, 5)
+
+
+def _compute_order_base_amounts(intent: OrderIntent) -> tuple[int, int, int]:
+    """Compute CLOB V2 compliant (side_int, maker_amount, taker_amount) in 6-decimal base units."""
+    price_dec, size_dec, amt_dec = _rounding_for_tick(intent.tick_size)
+    is_market = intent.order_kind in ("MARKET_IOC", "MARKET_FOK")
+
+    if is_market:
+        raw_price = _quant_down(intent.limit_price, price_dec)
+        if raw_price <= Decimal("0"):
+            raw_price = intent.tick_size
+        if intent.side == "BUY":
+            raw_maker = _quant_down(intent.amount_usdc, size_dec)
+            raw_taker = _quant_down(raw_maker / raw_price, amt_dec)
+            side_int, maker_amt, taker_amt = 0, _to_base_units(raw_maker), _to_base_units(raw_taker)
+        else:
+            raw_maker = _quant_down(intent.shares, size_dec)
+            raw_taker = _quant_down(raw_maker * raw_price, amt_dec)
+            side_int, maker_amt, taker_amt = 1, _to_base_units(raw_maker), _to_base_units(raw_taker)
+    else:
+        raw_price = _quant_round(intent.limit_price, price_dec)
+        if intent.side == "BUY":
+            raw_taker = _quant_down(intent.shares, size_dec)
+            raw_maker = _quant_down(raw_taker * raw_price, amt_dec)
+            side_int, maker_amt, taker_amt = 0, _to_base_units(raw_maker), _to_base_units(raw_taker)
+        else:
+            raw_maker = _quant_down(intent.shares, size_dec)
+            raw_taker = _quant_down(raw_maker * raw_price, amt_dec)
+            side_int, maker_amt, taker_amt = 1, _to_base_units(raw_maker), _to_base_units(raw_taker)
+
+    if maker_amt <= 0 or taker_amt <= 0:
+        raise ValueError(
+            f"量化后订单金额/份额无效 (side={intent.side}, shares={intent.shares}, "
+            f"makerAmount={maker_amt}, takerAmount={taker_amt})"
+        )
+    return side_int, maker_amt, taker_amt
 
 
 def _build_l2_hmac_signature(
@@ -117,6 +200,26 @@ class OrderSigner:
             if env.has_preconfigured_clob_creds
             else None
         )
+        self._token_exchange_version: dict[str, int] = {}
+
+    def register_token_exchange_version(self, token_id: str, exchange_version: int) -> None:
+        """Cache signing exchange version (3 for Protocol V2 / positionIds, 2 for legacy V1)."""
+        if token_id and exchange_version in (2, 3):
+            self._token_exchange_version[str(token_id)] = exchange_version
+
+    def _resolve_exchange_version(self, intent: OrderIntent) -> int:
+        cached = self._token_exchange_version.get(str(intent.token_id))
+        if cached in (2, 3):
+            return cached
+        meta_ver = str((intent.metadata or {}).get("exchange_version") or "").strip()
+        if meta_ver in ("2", "3"):
+            return int(meta_ver)
+        # Protocol V2 markets allocate sequential YES/NO positionIds (diff == 1) and trade on Exchange V3
+        tok = str(intent.token_id).strip()
+        ctok = str(intent.counter_token_id).strip()
+        if tok.isdigit() and ctok.isdigit() and abs(int(tok) - int(ctok)) == 1:
+            return 3
+        return 2
 
     @property
     def is_ready(self) -> bool:
@@ -192,42 +295,136 @@ class OrderSigner:
             "POLY_PASSPHRASE": self._creds.api_passphrase,
         }
 
+    def _sign_poly_1271_v2(
+        self,
+        order_msg: dict[str, Any],
+        verifying_contract: str,
+        *,
+        domain_version: str = _CTF_V2_DOMAIN_VERSION,
+    ) -> str:
+        """Solady ERC-7739 nested EIP-712 signature for signatureType=3 (POLY_1271)."""
+        assert self._account is not None
+        app_domain_sep = eth_keccak(
+            abi_encode(
+                ["bytes32", "bytes32", "bytes32", "uint256", "address"],
+                [
+                    eth_keccak(text=_EIP712_DOMAIN_TYPE_STRING),
+                    eth_keccak(text=_CTF_V2_DOMAIN_NAME),
+                    eth_keccak(text=domain_version),
+                    CHAIN_ID,
+                    verifying_contract,
+                ],
+            )
+        )
+        contents_hash = eth_keccak(
+            abi_encode(
+                [
+                    "bytes32",
+                    "uint256",
+                    "address",
+                    "address",
+                    "uint256",
+                    "uint256",
+                    "uint256",
+                    "uint8",
+                    "uint8",
+                    "uint256",
+                    "bytes32",
+                    "bytes32",
+                ],
+                [
+                    eth_keccak(text=_ORDER_V2_TYPE_STRING),
+                    int(order_msg["salt"]),
+                    order_msg["maker"],
+                    order_msg["signer"],
+                    int(order_msg["tokenId"]),
+                    int(order_msg["makerAmount"]),
+                    int(order_msg["takerAmount"]),
+                    int(order_msg["side"]),
+                    int(order_msg["signatureType"]),
+                    int(order_msg["timestamp"]),
+                    order_msg["metadata"],
+                    order_msg["builder"],
+                ],
+            )
+        )
+        typed_data_sign_hash = eth_keccak(
+            abi_encode(
+                [
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "bytes32",
+                    "uint256",
+                    "address",
+                    "bytes32",
+                ],
+                [
+                    eth_keccak(text=_SOLADY_V2_TYPE_STRING),
+                    contents_hash,
+                    eth_keccak(text="DepositWallet"),
+                    eth_keccak(text="1"),
+                    CHAIN_ID,
+                    order_msg["signer"],
+                    b"\x00" * 32,
+                ],
+            )
+        )
+        digest = eth_keccak(b"\x19\x01" + app_domain_sep + typed_data_sign_hash)
+        signed = self._account.unsafe_sign_hash(digest)
+        inner_sig = signed.signature.hex()
+        if inner_sig.startswith("0x"):
+            inner_sig = inner_sig[2:]
+        contents_type = _ORDER_V2_TYPE_STRING.encode("utf-8").hex()
+        contents_type_len = len(_ORDER_V2_TYPE_STRING).to_bytes(2, "big").hex()
+        return (
+            "0x"
+            + inner_sig
+            + app_domain_sep.hex()
+            + contents_hash.hex()
+            + contents_type
+            + contents_type_len
+        )
+
     def build_and_sign_order(
         self,
         intent: OrderIntent,
         *,
         chain_expiration_ts: int,
-        fee_rate_bps: int = 0,
-        nonce: int = 0,
+        fee_rate_bps: int = 0,  # noqa: ARG002  (removed from CLOB V2 signed Order struct)
+        nonce: int = 0,  # noqa: ARG002  (removed from CLOB V2 signed Order struct)
+        salt: int | None = None,
+        timestamp_ms: int | None = None,
     ) -> tuple[dict[str, Any], str]:
-        """Build deterministic EIP-712 order payload and return (signed_payload, order_hash)."""
+        """Build deterministic CLOB V2 EIP-712 order payload and return (signed_payload, order_hash)."""
         if self._account is None:
             raise RuntimeError("Signer private key not configured")
 
-        salt = secrets.randbits(48)
-        if intent.side == "BUY":
-            maker_amount = _to_base_units(intent.shares * intent.limit_price)
-            taker_amount = _to_base_units(intent.shares)
-            side_int = 0
-        else:
-            maker_amount = _to_base_units(intent.shares)
-            taker_amount = _to_base_units(intent.shares * intent.limit_price)
-            side_int = 1
+        eff_salt = salt if salt is not None else (secrets.randbits(40) or 1)
+        ts_ms = timestamp_ms if timestamp_ms is not None else (time.time_ns() // 1_000_000)
+        side_int, maker_amount, taker_amount = _compute_order_base_amounts(intent)
 
-        verifying_contract = NEGRISK_CTF_EXCHANGE_ADDR if intent.neg_risk else CTF_EXCHANGE_ADDR
+        exchange_version = self._resolve_exchange_version(intent)
+        domain_version = str(exchange_version)
+        verifying_contract = (
+            EXCHANGE_V3_ADDR
+            if exchange_version == 3
+            else (NEGRISK_CTF_EXCHANGE_ADDR if intent.neg_risk else CTF_EXCHANGE_ADDR)
+        )
+        order_signer = self.maker_address if self._sig_type == 3 else self._account.address
+        zero_bytes32 = b"\x00" * 32
         order_msg = {
-            "salt": salt,
+            "salt": eff_salt,
             "maker": self.maker_address,
-            "signer": self._account.address,
-            "taker": ZERO_ADDRESS,
+            "signer": order_signer,
             "tokenId": int(intent.token_id),
             "makerAmount": maker_amount,
             "takerAmount": taker_amount,
-            "expiration": int(chain_expiration_ts),
-            "nonce": nonce,
-            "feeRateBps": fee_rate_bps,
             "side": side_int,
             "signatureType": self._sig_type,
+            "timestamp": ts_ms,
+            "metadata": zero_bytes32,
+            "builder": zero_bytes32,
         }
         typed = {
             "types": {
@@ -241,54 +438,66 @@ class OrderSigner:
                     {"name": "salt", "type": "uint256"},
                     {"name": "maker", "type": "address"},
                     {"name": "signer", "type": "address"},
-                    {"name": "taker", "type": "address"},
                     {"name": "tokenId", "type": "uint256"},
                     {"name": "makerAmount", "type": "uint256"},
                     {"name": "takerAmount", "type": "uint256"},
-                    {"name": "expiration", "type": "uint256"},
-                    {"name": "nonce", "type": "uint256"},
-                    {"name": "feeRateBps", "type": "uint256"},
                     {"name": "side", "type": "uint8"},
                     {"name": "signatureType", "type": "uint8"},
+                    {"name": "timestamp", "type": "uint256"},
+                    {"name": "metadata", "type": "bytes32"},
+                    {"name": "builder", "type": "bytes32"},
                 ],
             },
             "primaryType": "Order",
             "domain": {
-                "name": "Polymarket CTF Exchange",
-                "version": "1",
+                "name": _CTF_V2_DOMAIN_NAME,
+                "version": domain_version,
                 "chainId": CHAIN_ID,
                 "verifyingContract": verifying_contract,
             },
             "message": order_msg,
         }
         signable = encode_typed_data(full_message=typed)
-        signed = self._account.sign_message(signable)
-        order_hash = "0x" + signable.body.hex()
+        order_hash = "0x" + eth_keccak(
+            b"\x19" + signable.version + signable.header + signable.body
+        ).hex()
+
+        if self._sig_type == 3:
+            signature_hex = self._sign_poly_1271_v2(
+                order_msg, verifying_contract, domain_version=domain_version
+            )
+        else:
+            signed = self._account.sign_message(signable)
+            signature_hex = signed.signature.to_0x_hex()
+
+        order_type = {
+            "MARKET_IOC": "FAK",
+            "MARKET_FOK": "FOK",
+            "LIMIT_GTC": "GTC",
+            "LIMIT_GTD": "GTD",
+        }[intent.order_kind]
+        is_market = order_type in ("FAK", "FOK")
 
         payload = {
             "order": {
-                "salt": salt,
+                "salt": eff_salt,
                 "maker": order_msg["maker"],
                 "signer": order_msg["signer"],
-                "taker": order_msg["taker"],
                 "tokenId": str(intent.token_id),
                 "makerAmount": str(maker_amount),
                 "takerAmount": str(taker_amount),
-                "expiration": str(order_msg["expiration"]),
-                "nonce": str(nonce),
-                "feeRateBps": str(fee_rate_bps),
                 "side": intent.side,
+                "expiration": str(int(chain_expiration_ts)),
                 "signatureType": self._sig_type,
-                "signature": signed.signature.to_0x_hex(),
+                "timestamp": str(ts_ms),
+                "metadata": BYTES32_ZERO,
+                "builder": BYTES32_ZERO,
+                "signature": signature_hex,
             },
             "owner": self._creds.api_key if self._creds else "",
-            "orderType": {
-                "MARKET_IOC": "FAK",
-                "MARKET_FOK": "FOK",
-                "LIMIT_GTC": "GTC",
-                "LIMIT_GTD": "GTD",
-            }[intent.order_kind],
-            "postOnly": intent.post_only,
+            "orderType": order_type,
+            "deferExec": False,
+            "postOnly": False if is_market else bool(intent.post_only),
         }
         return payload, order_hash
 
@@ -379,7 +588,12 @@ class PolymarketClobAdapter:
                     error_msg=f"HTTP {resp.status_code}",
                     raw_status="server_error",
                 )
-            data = resp.json()
+            try:
+                data = resp.json()
+            except Exception:
+                data = {"error": (resp.text or f"HTTP {resp.status_code}")[:240]}
+            if not isinstance(data, dict):
+                data = {"error": str(data)[:240]}
             if resp.status_code != 200:
                 return ClobSubmitResult(
                     mapped_state="FAILED_FINAL",
@@ -439,6 +653,25 @@ class PolymarketClobAdapter:
             logger.debug(f"[CLOB] get_order({clob_order_id}) error: {e}")
         return None
 
+    async def get_open_orders(self) -> list[dict[str, Any]] | None:
+        """Query authenticated live open orders from CLOB to recover orphaned RECONCILING orders."""
+        try:
+            await self.ensure_api_creds()
+            path = "/data/orders"
+            headers = self._signer.sign_l2_headers("GET", path, "")
+            client = self._http.get("polymarket")
+            resp = await client.get(f"{CLOB_BASE_URL}{path}", headers=headers, timeout=10.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, list):
+                    return [x for x in data if isinstance(x, dict)]
+                if isinstance(data, dict) and isinstance(data.get("data"), list):
+                    return [x for x in data["data"] if isinstance(x, dict)]
+                return []
+        except Exception as e:
+            logger.debug(f"[CLOB] get_open_orders() error: {e}")
+        return None
+
     async def cancel_orders(self, clob_order_ids: list[str]) -> bool:
         if not clob_order_ids:
             return True
@@ -466,7 +699,10 @@ class PolymarketClobAdapter:
             return False
 
     async def get_onchain_balances(self, wallet_address: str | None = None) -> dict[str, Any]:
-        """Fail-closed Polygon RPC balance check (returns query_success=False on RPC failure)."""
+        """Fail-closed Polygon RPC balance check (pUSD + USDC.e + USDC + POL).
+
+        Returns query_success=False if all RPC endpoints fail or return malformed/error payloads.
+        """
         addr = (wallet_address or self._signer.maker_address or "").strip()
         if not addr.startswith("0x") or len(addr) != 42:
             return {"query_success": False, "usdc_total": Decimal("0"), "pol": Decimal("0")}
@@ -478,25 +714,81 @@ class PolymarketClobAdapter:
         for rpc in self._env.rpc_urls:
             try:
                 batch = [
-                    {"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": USDC_E_ADDRESS, "data": erc20_data}, "latest"]},
-                    {"jsonrpc": "2.0", "id": 2, "method": "eth_call", "params": [{"to": USDC_NATIVE_ADDRESS, "data": erc20_data}, "latest"]},
-                    {"jsonrpc": "2.0", "id": 3, "method": "eth_getBalance", "params": [addr, "latest"]},
+                    {"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{"to": PUSD_ADDRESS, "data": erc20_data}, "latest"]},
+                    {"jsonrpc": "2.0", "id": 2, "method": "eth_call", "params": [{"to": USDC_E_ADDRESS, "data": erc20_data}, "latest"]},
+                    {"jsonrpc": "2.0", "id": 3, "method": "eth_call", "params": [{"to": USDC_NATIVE_ADDRESS, "data": erc20_data}, "latest"]},
+                    {"jsonrpc": "2.0", "id": 4, "method": "eth_getBalance", "params": [addr, "latest"]},
                 ]
                 resp = await client.post(rpc, json=batch, timeout=6.0)
                 if resp.status_code != 200:
                     continue
-                res = {item["id"]: item.get("result") for item in resp.json() if isinstance(item, dict)}
-                usdc_e = Decimal(int(res.get(1) or "0x0", 16)) / _USDC_DECIMALS
-                usdc_n = Decimal(int(res.get(2) or "0x0", 16)) / _USDC_DECIMALS
-                pol = Decimal(int(res.get(3) or "0x0", 16)) / Decimal("1000000000000000000")
+                payload = resp.json()
+                if not isinstance(payload, list):
+                    logger.debug(f"[PolygonRPC] Non-batch response from {rpc}: {str(payload)[:160]}")
+                    continue
+                res: dict[int, str] = {}
+                has_error = False
+                for item in payload:
+                    if not isinstance(item, dict) or "error" in item:
+                        has_error = True
+                        break
+                    item_id = item.get("id")
+                    result_val = item.get("result")
+                    if isinstance(item_id, int) and isinstance(result_val, str) and result_val.startswith("0x"):
+                        res[item_id] = result_val
+                if has_error or not all(k in res for k in (1, 2, 3, 4)):
+                    logger.debug(f"[PolygonRPC] Incomplete/error batch from {rpc}: keys={list(res.keys())}")
+                    continue
+
+                pusd = Decimal(int(res[1], 16)) / _USDC_DECIMALS
+                usdc_e = Decimal(int(res[2], 16)) / _USDC_DECIMALS
+                usdc_n = Decimal(int(res[3], 16)) / _USDC_DECIMALS
+                pol = Decimal(int(res[4], 16)) / Decimal("1000000000000000000")
                 return {
                     "query_success": True,
+                    "pusd": pusd,
                     "usdc_e": usdc_e,
                     "usdc_native": usdc_n,
-                    "usdc_total": usdc_e + usdc_n,
+                    "usdc_total": pusd + usdc_e + usdc_n,
                     "pol": pol,
                 }
             except Exception as e:
                 logger.debug(f"[PolygonRPC] Balance query failed on {rpc}: {e}")
                 continue
         return {"query_success": False, "usdc_total": Decimal("0"), "pol": Decimal("0")}
+
+    async def get_remote_position_value(self, wallet_address: str | None = None) -> dict[str, Any]:
+        """Fetch live Polymarket account position value via Data API v2."""
+        addr = (wallet_address or self._signer.maker_address or "").strip()
+        if not addr.startswith("0x") or len(addr) != 42:
+            return {"query_success": False, "position_value_usdc": Decimal("0")}
+
+        client = self._http.get("polymarket")
+        try:
+            resp = await client.get(
+                f"{DATA_API_V2_URL}/value",
+                params={"user": addr},
+                timeout=6.0,
+            )
+            if resp.status_code != 200:
+                logger.debug(f"[DataAPI] /v2/value HTTP {resp.status_code} for {addr[:10]}...")
+                return {"query_success": False, "position_value_usdc": Decimal("0")}
+            payload = resp.json()
+            raw_val: Any = None
+            if isinstance(payload, dict):
+                inner = payload.get("data")
+                if isinstance(inner, dict) and "value" in inner:
+                    raw_val = inner["value"]
+                elif "value" in payload:
+                    raw_val = payload["value"]
+            elif isinstance(payload, list) and payload and isinstance(payload[0], dict):
+                raw_val = payload[0].get("value")
+            if raw_val is None:
+                return {"query_success": False, "position_value_usdc": Decimal("0")}
+            val = Decimal(str(raw_val))
+            if val < Decimal("0"):
+                val = Decimal("0")
+            return {"query_success": True, "position_value_usdc": val}
+        except Exception as e:
+            logger.debug(f"[DataAPI] /v2/value query failed: {e}")
+            return {"query_success": False, "position_value_usdc": Decimal("0")}

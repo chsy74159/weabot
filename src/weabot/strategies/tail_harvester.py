@@ -1,11 +1,14 @@
-"""Tail Harvester strategy (market_taker & limit_maker) with physical peak gates and duty timer."""
+"""Tail Harvester strategy (market_taker & limit_maker) aligned with original Weatherbot."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
-from typing import Sequence
+from typing import Literal, Sequence
+from zoneinfo import ZoneInfo
 
+from ..config import RuntimeSettings
 from ..domain.models import MarketOutcomeSpec, WeatherEventSpec
 from ..domain.oracle import (
     HourlyForecastPoint,
@@ -14,15 +17,24 @@ from ..domain.oracle import (
     evaluate_bucket_settlement_state,
     evaluate_peak_pass,
 )
-from ..domain.orderbook import OrderBookHub
+from ..domain.orderbook import BinaryTopOfBook, OrderBookHub
 from ..domain.orders import OrderIntent, quantize_price_to_tick, quantize_shares
-from .duty_timer import RollingDutyCycleTimer, TimerSnapshot
+from ..domain.weather_risk import (
+    CityWeatherSummary,
+    build_city_weather_summary,
+    check_peak_condition,
+    check_trough_condition,
+    evaluate_high_temp_yes_breach,
+    evaluate_low_temp_yes_breach,
+    evaluate_weather_risk_gate,
+)
+from .duty_timer import DebounceSustainTimer, RollingDutyCycleTimer, TimerSnapshot
 from .models import StrategyConfig
 
 
 @dataclass(frozen=True)
 class CandidateEvaluation:
-    """Rich diagnostic snapshot for dashboard spotlight & strategy telemetry."""
+    """Rich diagnostic snapshot for dashboard spotlight, markets table, and strategy telemetry."""
 
     strategy_id: str
     strategy_name: str
@@ -44,6 +56,92 @@ class CandidateEvaluation:
     peak_reasons: tuple[str, ...]
     timer: TimerSnapshot
     intent: OrderIntent | None = None
+    conditions: dict[str, bool] = field(default_factory=dict)
+
+
+def resolve_tick_step(strategy: StrategyConfig, market: MarketOutcomeSpec, top: BinaryTopOfBook) -> Decimal:
+    """Match original Weatherbot tick_step_mode ('auto' | '0.001' | '0.01')."""
+    if strategy.tick_step_mode == "0.001":
+        return Decimal("0.001")
+    if strategy.tick_step_mode == "0.01":
+        return Decimal("0.01")
+    # auto: inspect market tick_size & orderbook decimal precision
+    if market.tick_size > Decimal("0"):
+        return market.tick_size
+    for px in (top.best_bid, top.best_ask):
+        if px is not None:
+            norm = px.normalize()
+            exp = -norm.as_tuple().exponent if isinstance(norm.as_tuple().exponent, int) else 0
+            if exp >= 3:
+                return Decimal("0.001")
+    return Decimal("0.001")
+
+
+def compute_order_sizing(
+    strategy: StrategyConfig,
+    fill_price: Decimal,
+    *,
+    max_usdc_cap: Decimal | None = None,
+) -> tuple[Decimal, Decimal]:
+    """Compute (amount_usdc, shares) honoring usdc vs shares mode and optional cap."""
+    if strategy.order_size_mode == "shares":
+        shares = strategy.order_shares.quantize(Decimal("0.01"))
+        amount = (shares * fill_price).quantize(Decimal("0.01"))
+        if max_usdc_cap is not None and amount > max_usdc_cap:
+            amount = max_usdc_cap.quantize(Decimal("0.01"))
+            shares = quantize_shares(amount, fill_price)
+        return amount, shares
+    amount = strategy.order_amount_usdc
+    if max_usdc_cap is not None and amount > max_usdc_cap:
+        amount = max_usdc_cap.quantize(Decimal("0.01"))
+    shares = quantize_shares(amount, fill_price)
+    return amount, shares
+
+
+def check_bid_solidity(strategy: StrategyConfig, top: BinaryTopOfBook) -> tuple[bool, str]:
+    """Original Weatherbot 4-check optional Bid Solidity pre-check."""
+    if not strategy.bid_solidity_enabled:
+        return True, ""
+    if top.best_bid is None or top.best_bid2 is None:
+        return False, "买盘深度档位不足(缺少买二价)"
+    bid_gap = top.best_bid - top.best_bid2
+    if bid_gap > strategy.max_bid_gap:
+        return False, f"买一买二价差 {bid_gap:.3f} > {strategy.max_bid_gap}"
+    if top.best_bid2 < strategy.min_bid2_entry_price:
+        return False, f"买二价 {top.best_bid2:.3f} < {strategy.min_bid2_entry_price}"
+    total_depth = top.bid_depth_usdc + top.bid2_depth_usdc
+    if total_depth < strategy.min_bid_total_depth_usdc:
+        return False, f"买盘总深度 ${total_depth:.1f} < ${strategy.min_bid_total_depth_usdc}"
+    if top.bids_count < strategy.min_bids_count:
+        return False, f"买盘档位数 {top.bids_count} < {strategy.min_bids_count}"
+    return True, ""
+
+
+def compute_maker_limit_price(
+    strategy: StrategyConfig,
+    market: MarketOutcomeSpec,
+    top: BinaryTopOfBook,
+) -> tuple[Decimal | None, str]:
+    """Original Weatherbot limit_maker penny-jump pricing with Strict Maker protection."""
+    if top.best_bid is None or top.best_ask is None:
+        return None, "缺少买卖一报价"
+    tick = resolve_tick_step(strategy, market, top)
+    calc_price = quantize_price_to_tick(top.best_bid + tick, tick)
+
+    if strategy.strict_maker and calc_price >= top.best_ask:
+        safe_price = quantize_price_to_tick(top.best_ask - tick, tick)
+        if safe_price > top.best_bid:
+            calc_price = safe_price
+        else:
+            return None, "点差仅 1 tick，严格挂单模式放弃防吃单"
+
+    final_price = min(calc_price, strategy.max_limit_price)
+    if final_price <= top.best_bid and not strategy.strict_maker:
+        final_price = min(quantize_price_to_tick(top.best_bid + tick, tick), Decimal("0.999"))
+
+    if final_price >= Decimal("1") or final_price <= Decimal("0.01"):
+        return None, f"计算挂单价 {final_price} 超出有效范围"
+    return final_price, ""
 
 
 def evaluate_tail_harvester(
@@ -53,12 +151,15 @@ def evaluate_tail_harvester(
     truth: StationDailyTruth,
     forecast: Sequence[HourlyForecastPoint],
     book_hub: OrderBookHub,
-    timer: RollingDutyCycleTimer,
+    timer: DebounceSustainTimer | RollingDutyCycleTimer,
     now_ts: float,
+    settings: RuntimeSettings | None = None,
+    weather_summary: CityWeatherSummary | None = None,
+    ai_decision: Literal["PASS", "MELTDOWN"] | None = None,
     hard_min_peak_minute_override: int | None = None,
     hard_min_trough_minute_override: int | None = None,
 ) -> list[CandidateEvaluation]:
-    """Evaluate tradable buckets for tail_market_taker / tail_limit_maker."""
+    """Evaluate tradable buckets for tail_market_taker / tail_limit_maker (original Weatherbot baseline)."""
     if strategy.strategy_type not in ("tail_market_taker", "tail_limit_maker"):
         return []
     if not strategy.enabled or not event.is_tradable or event.verification.station is None:
@@ -67,13 +168,67 @@ def evaluate_tail_harvester(
         return []
 
     station = event.verification.station
-    is_maker = strategy.strategy_type == "tail_limit_maker"
+    eff_settings = settings or RuntimeSettings()
 
-    # Gather real L2 tops for all buckets to detect any rival bucket breakout >= 0.80
-    tops: dict[str, tuple[MarketOutcomeSpec, Decimal | None]] = {}
+    # City check
+    city_ov = eff_settings.city_overrides.get(station.city)
+    if (city_ov is not None and not city_ov.enabled) or (station.city in strategy.disabled_cities):
+        return []
+
+    is_maker = strategy.strategy_type == "tail_limit_maker"
+    tz = ZoneInfo(station.tz_name)
+    local_dt = datetime.fromtimestamp(now_ts, tz=tz)
+
+    summary = weather_summary or build_city_weather_summary(
+        station=station,
+        forecast=forecast,
+        target_date=event.target_date,
+        now_ts=now_ts,
+        peak_tolerance_deg=eff_settings.peak_tolerance_deg,
+        trough_tolerance_deg=eff_settings.trough_tolerance_deg,
+        prob_threshold=(
+            eff_settings.weather_risk_prob_threshold
+            if event.category == "highest"
+            else eff_settings.low_weather_risk_prob_threshold
+        ),
+    )
+
+    peak_hour_cfg = (
+        city_ov.peak_hour
+        if (city_ov is not None and city_ov.peak_hour is not None)
+        else (
+            hard_min_peak_minute_override // 60
+            if hard_min_peak_minute_override is not None
+            else eff_settings.peak_default_hour
+        )
+    )
+    trough_hour_cfg = (
+        city_ov.trough_hour
+        if (city_ov is not None and city_ov.trough_hour is not None)
+        else (
+            hard_min_trough_minute_override // 60
+            if hard_min_trough_minute_override is not None
+            else eff_settings.trough_default_hour
+        )
+    )
+
+    # Best bid map for rival breakout detection
+    best_bid_by_yes: dict[str, Decimal | None] = {}
     for m in event.markets:
-        top = book_hub.top_of_book(m.yes_token_id)
-        tops[m.market_id] = (m, top.best_bid if top else None)
+        t_m = book_hub.top_of_book(m.yes_token_id)
+        best_bid_by_yes[m.yes_token_id] = t_m.best_bid if t_m else None
+
+    # Pre-evaluate weather risk gate (shared across buckets of same event)
+    weather_gate = evaluate_weather_risk_gate(
+        summary=summary,
+        category=event.category,
+        settings=eff_settings,
+        strategy_weather_risk_enabled=strategy.weather_risk_enabled,
+        is_no=False,
+        peak_hour_override=peak_hour_cfg,
+        trough_hour_override=trough_hour_cfg,
+        ai_decision=ai_decision,
+    )
 
     results: list[CandidateEvaluation] = []
     for m in event.markets:
@@ -84,93 +239,174 @@ def evaluate_tail_harvester(
         if top is None or top.best_ask is None or top.best_bid is None or top.spread is None:
             continue
 
-        # Fast-path skip buckets completely outside price vicinity to keep spotlight focused
+        # Keep spotlight focused on relevant candidates
         ref_price = top.best_bid if is_maker else top.best_ask
-        if ref_price < strategy.min_price - Decimal("0.08"):
+        if ref_price < min(strategy.min_price, Decimal("0.85")) - Decimal("0.08"):
             continue
 
         s_state = evaluate_bucket_settlement_state(m.bound, truth, event.category)
-        peak: PeakGateDecision = evaluate_peak_pass(
-            station=station,
-            truth=truth,
-            forecast=forecast,
-            now_ts=now_ts,
-            category=event.category,
-            target_bound=m.bound,
-            hard_min_peak_minute_override=hard_min_peak_minute_override,
-            hard_min_trough_minute_override=hard_min_trough_minute_override,
-        )
+        reasons: list[str] = []
 
-        # Rival breakout check: if a higher (for highest) or lower (for lowest) bucket trades >= 0.80, block
-        rival_breakout = False
-        if s_state != "LOCKED_WIN":
-            for other_m, other_bid in tops.values():
-                if other_m.market_id == m.market_id or other_bid is None:
-                    continue
-                if event.category == "highest" and other_m.bound.sort_key > m.bound.sort_key:
-                    if other_bid >= Decimal("0.80"):
-                        rival_breakout = True
-                        break
-                elif event.category == "lowest" and other_m.bound.sort_key < m.bound.sort_key:
-                    if other_bid >= Decimal("0.80"):
-                        rival_breakout = True
-                        break
-
-        peak_reasons = list(peak.reasons)
-        effective_peak_ok = peak.passed and not rival_breakout
-        if rival_breakout:
-            peak_reasons.append("Rival extreme bucket YES best_bid >= 0.80")
-
-        # Book & EV checks
-        if is_maker:
-            fill_price = quantize_price_to_tick(top.best_bid, m.tick_size)
-            if strategy.post_only and fill_price >= top.best_ask:
-                fill_price = quantize_price_to_tick(top.best_ask - m.tick_size, m.tick_size)
-            price_ok = strategy.min_price <= fill_price <= strategy.max_price
-            bid2_ok = (
-                top.best_bid2 is not None
-                and top.best_bid2 >= strategy.min_bid2_support
-                and top.bid2_depth_usdc >= strategy.min_bid2_depth_usdc
+        # 1. Peak / Trough check (original 4-mode check by default)
+        if event.category == "highest":
+            cond_peak, peak_msg = check_peak_condition(
+                summary=summary,
+                local_date=local_dt.date(),
+                mode=eff_settings.peak_check_mode,
+                peak_hour=peak_hour_cfg,
             )
-            depth_ok = top.bid_depth_usdc >= strategy.min_bid_depth_usdc and bid2_ok
+        else:
+            cond_peak, peak_msg = check_trough_condition(
+                summary=summary,
+                local_date=local_dt.date(),
+                mode=eff_settings.trough_check_mode,
+                trough_hour=trough_hour_cfg,
+            )
+        if not cond_peak:
+            reasons.append(peak_msg)
+
+        # Optional Weabot 2.0 METAR Hard Gate (default OFF)
+        if eff_settings.metar_hard_gate_enabled:
+            metar_peak: PeakGateDecision = evaluate_peak_pass(
+                station=station,
+                truth=truth,
+                forecast=forecast,
+                now_ts=now_ts,
+                category=event.category,
+                target_bound=m.bound,
+                hard_min_peak_minute_override=hard_min_peak_minute_override,
+                hard_min_trough_minute_override=hard_min_trough_minute_override,
+            )
+            if not metar_peak.passed:
+                cond_peak = False
+                reasons.extend(metar_peak.reasons)
+        elif eff_settings.metar_breach_guard_enabled:
+            if s_state in ("ELIMINATED", "QUANTIZATION_AMBIGUOUS"):
+                cond_peak = False
+                reasons.append(f"METAR 实测防突破拦截 ({s_state})")
+
+        # 2. Temperature breakthrough guard (original Weatherbot)
+        if s_state != "LOCKED_WIN":
+            if event.category == "highest":
+                breached, breach_msg = evaluate_high_temp_yes_breach(
+                    target_market=m,
+                    all_markets=event.markets,
+                    best_bid_by_yes_token=best_bid_by_yes,
+                    summary=summary,
+                )
+            else:
+                breached, breach_msg = evaluate_low_temp_yes_breach(
+                    target_market=m,
+                    all_markets=event.markets,
+                    best_bid_by_yes_token=best_bid_by_yes,
+                    summary=summary,
+                    cold_front_guard=eff_settings.low_temp_cold_front_guard,
+                    cold_front_margin_c=eff_settings.low_temp_cold_front_margin_deg,
+                )
+        else:
+            breached, breach_msg = False, ""
+
+        cond_temp_ok = not breached
+        if breached:
+            reasons.append(breach_msg)
+
+        # 3. Weather risk gate
+        cond_weather_ok = weather_gate.can_trade
+        if not cond_weather_ok:
+            reasons.append(weather_gate.reason)
+
+        # 4. Bid solidity pre-check (optional)
+        cond_solidity, solid_msg = check_bid_solidity(strategy, top)
+        if not cond_solidity:
+            reasons.append(solid_msg)
+
+        # 5. Price, spread & liquidity checks
+        if is_maker:
+            fill_price, maker_err = compute_maker_limit_price(strategy, m, top)
+            bid_min_ok = (
+                (top.best_bid >= strategy.min_bid_price)
+                if strategy.min_bid_price_enabled
+                else (top.best_bid > Decimal("0"))
+            )
+            cond_price = (
+                fill_price is not None
+                and top.best_bid <= strategy.max_limit_price
+                and bid_min_ok
+            )
+            if not cond_price:
+                reasons.append(
+                    maker_err
+                    or f"买一价 {top.best_bid:.3f} 不满足限价条件 (上限 {strategy.max_limit_price})"
+                )
+            cond_spread = strategy.min_spread <= top.spread <= strategy.max_spread
+            if not cond_spread:
+                reasons.append(
+                    f"点差 {top.spread:.4f} 超出 [{strategy.min_spread}, {strategy.max_spread}]"
+                )
+            cond_liquidity = cond_solidity
+            if fill_price is None:
+                fill_price = quantize_price_to_tick(top.best_bid, m.tick_size)
         else:
             fill_price = quantize_price_to_tick(top.best_ask, m.tick_size)
-            price_ok = strategy.min_price <= fill_price <= strategy.max_price
-            depth_ok = top.ask_depth_usdc >= strategy.min_ask_depth_usdc
+            bid_min_ok = (
+                (top.best_bid >= strategy.min_bid_price)
+                if strategy.min_bid_price_enabled
+                else True
+            )
+            cond_price = strategy.min_price <= fill_price <= strategy.max_price and bid_min_ok
+            if not cond_price:
+                reasons.append(
+                    f"卖一价 {fill_price:.3f} 超出 [{strategy.min_price}, {strategy.max_price}]"
+                )
+            cond_spread = top.spread <= strategy.max_spread
+            if not cond_spread:
+                reasons.append(f"点差 {top.spread:.4f} > {strategy.max_spread}")
+            # Original market_taker checks bid_depth >= min_liquidity_usdc (fallback ask_depth)
+            eff_depth = max(top.bid_depth_usdc, top.ask_depth_usdc)
+            cond_liquidity = eff_depth >= strategy.min_ask_depth_usdc and cond_solidity
+            if eff_depth < strategy.min_ask_depth_usdc:
+                reasons.append(
+                    f"盘口深度 ${eff_depth:.1f} < 最低要求 ${strategy.min_ask_depth_usdc}"
+                )
 
-        spread_ok = top.spread <= strategy.max_spread
+        # 6. Optional Net EV gate (disabled by default when min_net_ev_per_usdc <= 0)
         win_prob = Decimal("0.998") if s_state == "LOCKED_WIN" else Decimal("0.992")
         net_ev = m.fee_schedule.net_ev_per_usdc(
             win_prob=win_prob,
             fill_price=fill_price,
             is_maker=is_maker,
         )
-        ev_ok = net_ev >= strategy.min_net_ev_per_usdc
+        cond_ev = (
+            True
+            if strategy.min_net_ev_per_usdc <= Decimal("0")
+            else (net_ev >= strategy.min_net_ev_per_usdc)
+        )
+        if not cond_ev:
+            reasons.append(f"费后净 EV {net_ev:.4f} < {strategy.min_net_ev_per_usdc}")
 
-        shares = quantize_shares(strategy.order_amount_usdc, fill_price)
-        min_shares_ok = shares >= m.min_order_size
+        # 7. Sizing (apply weather limit cap if applicable)
+        weather_cap = weather_gate.max_amount_usdc if weather_gate.should_limit else None
+        order_amount, shares = compute_order_sizing(strategy, fill_price, max_usdc_cap=weather_cap)
+        cond_min_shares = shares >= m.min_order_size and order_amount >= Decimal("1")
+        if not cond_min_shares:
+            reasons.append(f"下单份额 {shares} < 最小要求 {m.min_order_size}")
 
         cond_passed = (
-            effective_peak_ok
-            and price_ok
-            and spread_ok
-            and depth_ok
-            and ev_ok
-            and min_shares_ok
+            cond_peak
+            and cond_temp_ok
+            and cond_weather_ok
+            and cond_price
+            and cond_spread
+            and cond_liquidity
+            and cond_ev
+            and cond_min_shares
         )
 
-        if not price_ok:
-            peak_reasons.append(f"Price {fill_price} outside [{strategy.min_price}, {strategy.max_price}]")
-        if not spread_ok:
-            peak_reasons.append(f"Spread {top.spread} > {strategy.max_spread}")
-        if not depth_ok:
-            peak_reasons.append("Insufficient orderbook depth / bid2 support")
-        if not ev_ok:
-            peak_reasons.append(f"Fee-adjusted Net EV {net_ev:.4f} < {strategy.min_net_ev_per_usdc}")
-        if not min_shares_ok:
-            peak_reasons.append(f"Shares {shares} < market min_order_size {m.min_order_size}")
-
-        eff_sustain = 0 if s_state == "LOCKED_WIN" else strategy.sustain_seconds
+        eff_sustain = (
+            0
+            if (eff_settings.metar_hard_gate_enabled and s_state == "LOCKED_WIN")
+            else strategy.sustain_seconds
+        )
         timer_key = f"{strategy.id}:{m.yes_token_id}"
         t_snap = timer.record(
             timer_key,
@@ -187,13 +423,21 @@ def evaluate_tail_harvester(
                 if is_maker
                 else ("MARKET_FOK" if strategy.taker_order_type == "FOK" else "MARKET_IOC")
             )
+            submit_price = (
+                fill_price
+                if is_maker
+                else min(
+                    quantize_price_to_tick(fill_price + eff_settings.max_slippage, m.tick_size),
+                    Decimal("0.999"),
+                )
+            )
             bucket_slot = int(now_ts // max(60, strategy.sustain_seconds or 60))
             intent = OrderIntent(
                 idempotency_key=f"{strategy.id}:{m.yes_token_id}:BUY:{bucket_slot}",
                 strategy_id=strategy.id,
                 strategy_type=strategy.strategy_type,
                 city=station.city,
-                station_local_date=truth.target_date.isoformat(),
+                station_local_date=event.target_date.isoformat(),
                 event_id=event.event_id,
                 condition_id=m.condition_id,
                 market_id=m.market_id,
@@ -204,15 +448,15 @@ def evaluate_tail_harvester(
                 outcome="YES",
                 side="BUY",
                 order_kind=order_kind,
-                limit_price=fill_price,
-                amount_usdc=strategy.order_amount_usdc,
+                limit_price=submit_price,
+                amount_usdc=order_amount,
                 shares=shares,
                 tick_size=m.tick_size,
                 min_order_size=m.min_order_size,
                 neg_risk=event.neg_risk,
-                post_only=strategy.post_only if is_maker else False,
+                post_only=strategy.strict_maker if is_maker else False,
                 local_timeout_seconds=strategy.limit_timeout_seconds if is_maker else 0,
-                reason=f"{strategy.name} ({s_state}, NetEV={net_ev:.4f})",
+                reason=f"{strategy.name} ({weather_gate.scenario}, 挂单价={fill_price:.3f})",
                 created_ts=now_ts,
             )
 
@@ -232,12 +476,21 @@ def evaluate_tail_harvester(
                 best_bid=top.best_bid,
                 best_ask=top.best_ask,
                 spread=top.spread,
-                ask_depth_usdc=top.ask_depth_usdc,
+                ask_depth_usdc=max(top.bid_depth_usdc, top.ask_depth_usdc),
                 net_ev_per_usdc=net_ev,
-                peak_passed=effective_peak_ok,
-                peak_reasons=tuple(peak_reasons),
+                peak_passed=cond_peak and cond_temp_ok and cond_weather_ok,
+                peak_reasons=tuple(reasons) if reasons else ("所有入场条件满足",),
                 timer=t_snap,
                 intent=intent,
+                conditions={
+                    "city": True,
+                    "peak": cond_peak,
+                    "price": cond_price,
+                    "spread": cond_spread,
+                    "liquidity": cond_liquidity,
+                    "weather_risk": cond_weather_ok,
+                    "temp_ok": cond_temp_ok,
+                },
             )
         )
 

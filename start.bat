@@ -1,9 +1,8 @@
 @echo off
-chcp 65001 >nul
 setlocal EnableExtensions
 
 cd /d "%~dp0"
-title Weabot 2.0 - Live Console
+title Weabot 2.0 - Live Weather Trading Console
 
 set "OPEN_BROWSER=1"
 set "FORCE_REBUILD=0"
@@ -18,21 +17,19 @@ goto parse_args
 
 set "PY_EXE=%~dp0.venv\Scripts\python.exe"
 if not exist "%PY_EXE%" (
-    echo [ERROR] Python virtual environment not found: "%PY_EXE%"
+    echo [ERROR] Python virtualenv not found: "%PY_EXE%"
     echo Please run: python -m venv .venv ^&^& .venv\Scripts\pip install -e ".[dev]"
     pause
     exit /b 1
 )
 
 if not exist "%~dp0.env" (
-    echo [ERROR] Missing .env file in "%~dp0"
-    echo Please copy .env.example to .env and configure your credentials.
-    pause
-    exit /b 1
+    echo [INFO] .env not found - starting in Read-Only Observation Mode.
+    echo        Configure POLYMARKET_PRIVATE_KEY in .env to enable live trading.
 )
 
 if "%FORCE_REBUILD%"=="1" (
-    echo [Weabot] Rebuilding frontend ^(web\dist^)...
+    echo [Weabot] Rebuilding frontend web\dist ...
     pushd "%~dp0web"
     call npm.cmd run build
     set "BUILD_RC=%ERRORLEVEL%"
@@ -43,7 +40,7 @@ if "%FORCE_REBUILD%"=="1" (
         exit /b %BUILD_RC%
     )
 ) else if not exist "%~dp0web\dist\index.html" (
-    echo [Weabot] Frontend bundle not found, building web\dist...
+    echo [Weabot] Frontend bundle missing, building web\dist ...
     pushd "%~dp0web"
     call npm.cmd run build
     set "BUILD_RC=%ERRORLEVEL%"
@@ -55,16 +52,17 @@ if "%FORCE_REBUILD%"=="1" (
     )
 )
 
-rem Read PORT from .env (default 8001)
 set "APP_PORT=8001"
-for /f "usebackq tokens=1,* delims==" %%A in ("%~dp0.env") do (
-    if /I "%%A"=="PORT" if not "%%B"=="" set "APP_PORT=%%B"
+if exist "%~dp0.env" (
+    for /f "usebackq tokens=1,* delims==" %%A in ("%~dp0.env") do (
+        if /I "%%A"=="PORT" if not "%%B"=="" set "APP_PORT=%%B"
+    )
 )
 set "APP_URL=http://127.0.0.1:%APP_PORT%"
 
 echo ============================================================
-echo   Weabot 2.0 ^(Pure Live METAR/NOAA Engine^)
-echo   Console: %APP_URL%
+echo   Weabot 2.0 - Polymarket Weather Trading Console
+echo   Console URL: %APP_URL%
 echo   Press Ctrl+C to stop cleanly.
 echo ============================================================
 echo.

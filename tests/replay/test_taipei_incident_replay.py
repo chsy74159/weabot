@@ -10,6 +10,7 @@ import pytest
 
 from weabot.adapters.noaa_metar import parse_awc_metar_items
 from weabot.adapters.polymarket_gamma import parse_gamma_event
+from weabot.config import RuntimeSettings
 from weabot.domain.models import OpenPositionView, WeatherEventSpec
 from weabot.domain.oracle import HourlyForecastPoint
 from weabot.domain.stations import StationSpec, VerificationResult
@@ -74,7 +75,10 @@ async def test_taipei_wu_event_tradable_but_blocked_before_peak_floor(tmp_path: 
         min_price=Decimal("0.96"),
         max_price=Decimal("0.99"),
     )
-    harness = ReplayHarness(db_path=tmp_path / "replay_wu_floor.db")
+    harness = ReplayHarness(
+        db_path=tmp_path / "replay_wu_floor.db",
+        settings=RuntimeSettings(metar_hard_gate_enabled=True, guardian_enabled=True),
+    )
     report = await harness.run(
         event=event,
         all_readings=readings,
@@ -163,7 +167,10 @@ async def test_taipei_curve_blocks_1300_false_peak_and_triggers_guardian_stoplos
             },
         ),
     ]
-    h_entry = ReplayHarness(db_path=tmp_path / "replay_entry.db")
+    h_entry = ReplayHarness(
+        db_path=tmp_path / "replay_entry.db",
+        settings=RuntimeSettings(metar_hard_gate_enabled=True, guardian_enabled=True),
+    )
     rep_entry = await h_entry.run(
         event=sim_event,
         all_readings=readings,
@@ -211,7 +218,10 @@ async def test_taipei_curve_blocks_1300_false_peak_and_triggers_guardian_stoplos
             },
         ),
     ]
-    h_sl = ReplayHarness(db_path=tmp_path / "replay_sl.db")
+    h_sl = ReplayHarness(
+        db_path=tmp_path / "replay_sl.db",
+        settings=RuntimeSettings(metar_hard_gate_enabled=True, guardian_enabled=True),
+    )
     rep_sl = await h_sl.run(
         event=sim_event,
         all_readings=readings,

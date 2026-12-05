@@ -1,11 +1,12 @@
-"""Open-Meteo batched hourly forecast adapter anchored to exact settlement station coordinates."""
+"""Open-Meteo batched hourly forecast + sunset + daily observed min/max tracker."""
 
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from ..domain.oracle import HourlyForecastPoint
 from ..domain.stations import StationSpec
@@ -31,18 +32,30 @@ def parse_open_meteo_hourly(payload: dict[str, Any]) -> list[HourlyForecastPoint
         if idx >= len(temps) or temps[idx] is None:
             continue
         try:
-            ts = int(t_raw) if isinstance(t_raw, (int, float)) else int(
-                datetime.fromisoformat(str(t_raw).replace("Z", "+00:00")).timestamp()
+            ts = (
+                int(t_raw)
+                if isinstance(t_raw, (int, float))
+                else int(datetime.fromisoformat(str(t_raw).replace("Z", "+00:00")).timestamp())
             )
             points.append(
                 HourlyForecastPoint(
                     ts=ts,
                     temp_c=Decimal(str(temps[idx])),
-                    precip_prob=Decimal(str(p_probs[idx] if idx < len(p_probs) and p_probs[idx] is not None else 0)),
-                    precip_mm=Decimal(str(p_mms[idx] if idx < len(p_mms) and p_mms[idx] is not None else 0)),
-                    weather_code=int(codes[idx] if idx < len(codes) and codes[idx] is not None else 0),
-                    wind_speed_kmh=Decimal(str(winds[idx] if idx < len(winds) and winds[idx] is not None else 0)),
-                    shortwave_radiation=Decimal(str(rads[idx] if idx < len(rads) and rads[idx] is not None else 0)),
+                    precip_prob=Decimal(
+                        str(p_probs[idx] if idx < len(p_probs) and p_probs[idx] is not None else 0)
+                    ),
+                    precip_mm=Decimal(
+                        str(p_mms[idx] if idx < len(p_mms) and p_mms[idx] is not None else 0)
+                    ),
+                    weather_code=int(
+                        codes[idx] if idx < len(codes) and codes[idx] is not None else 0
+                    ),
+                    wind_speed_kmh=Decimal(
+                        str(winds[idx] if idx < len(winds) and winds[idx] is not None else 0)
+                    ),
+                    shortwave_radiation=Decimal(
+                        str(rads[idx] if idx < len(rads) and rads[idx] is not None else 0)
+                    ),
                 )
             )
         except Exception:
@@ -50,17 +63,83 @@ def parse_open_meteo_hourly(payload: dict[str, Any]) -> list[HourlyForecastPoint
     return points
 
 
+def parse_open_meteo_sunsets(payload: dict[str, Any], tz_name: str) -> dict[date, int]:
+    """Extract local integer sunset hour per calendar date."""
+    daily = payload.get("daily") or {}
+    sunsets = daily.get("sunset") or []
+    tz = ZoneInfo(tz_name)
+    out: dict[date, int] = {}
+    for raw in sunsets:
+        if raw is None:
+            continue
+        try:
+            if isinstance(raw, (int, float)):
+                dt = datetime.fromtimestamp(int(raw), tz=tz)
+            else:
+                dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(tz)
+            out[dt.date()] = dt.hour
+        except Exception:
+            continue
+    return out
+
+
 class OpenMeteoAdapter:
-    """Batch-fetches hourly NWP forecasts at exact airport station lat/lon/elevation."""
+    """Batch-fetches hourly NWP forecasts & sunsets at exact station lat/lon/elevation."""
 
     def __init__(self, http_factory: HttpClientFactory, cache_ttl_seconds: float = 900.0):
         self._http = http_factory
         self._cache_ttl = cache_ttl_seconds
         self._cache: dict[str, tuple[float, list[HourlyForecastPoint]]] = {}
+        self._sunsets: dict[str, dict[date, int]] = {}
+        self._failed_ts: dict[str, float] = {}
+        # Per-city daily observed tracker: city -> (local_date, min_c, max_c)
+        self._observed_tracker: dict[str, tuple[date, Decimal, Decimal]] = {}
 
     def get_cached(self, city: str) -> list[HourlyForecastPoint]:
         item = self._cache.get(city)
         return list(item[1]) if item else []
+
+    def get_cache_meta(self, city: str, now_ts: float) -> tuple[float, bool, bool]:
+        """Return (updated_ts, is_stale, is_fallback)."""
+        item = self._cache.get(city)
+        if not item:
+            return 0.0, True, True
+        updated_ts = item[0]
+        stale_limit = max(3600.0, self._cache_ttl * 3.0)
+        is_stale = (now_ts - updated_ts) > stale_limit
+        return updated_ts, is_stale, False
+
+    def get_sunset_hour(self, city: str, target_date: date) -> int:
+        return self._sunsets.get(city, {}).get(target_date, 18)
+
+    def get_tracked_extremes(self, city: str, target_date: date) -> tuple[Decimal | None, Decimal | None]:
+        """Return (tracked_min_c, tracked_max_c) for city on target_date."""
+        rec = self._observed_tracker.get(city)
+        if rec is None or rec[0] != target_date:
+            return None, None
+        return rec[1], rec[2]
+
+    def _update_observed_tracker(
+        self, station: StationSpec, pts: list[HourlyForecastPoint], now_ts: float
+    ) -> None:
+        if not pts:
+            return
+        tz = ZoneInfo(station.tz_name)
+        local_today = datetime.fromtimestamp(now_ts, tz=tz).date()
+        today_pts = [p for p in pts if datetime.fromtimestamp(p.ts, tz=tz).date() == local_today]
+        if not today_pts:
+            return
+        nearest = min(today_pts, key=lambda p: abs(p.ts - now_ts))
+        cur_c = nearest.temp_c
+        prev = self._observed_tracker.get(station.city)
+        if prev is None or prev[0] != local_today:
+            self._observed_tracker[station.city] = (local_today, cur_c, cur_c)
+        else:
+            self._observed_tracker[station.city] = (
+                local_today,
+                min(prev[1], cur_c),
+                max(prev[2], cur_c),
+            )
 
     async def refresh_stations(
         self,
@@ -69,11 +148,19 @@ class OpenMeteoAdapter:
         now_ts: float,
         force: bool = False,
     ) -> dict[str, list[HourlyForecastPoint]]:
-        due = [
-            s
-            for s in stations
-            if force or s.city not in self._cache or (now_ts - self._cache[s.city][0]) >= self._cache_ttl
-        ]
+        due: list[StationSpec] = []
+        for s in stations:
+            if force:
+                due.append(s)
+                continue
+            cached = self._cache.get(s.city)
+            if cached is None:
+                last_fail = self._failed_ts.get(s.city, 0.0)
+                if (now_ts - last_fail) >= 90.0:
+                    due.append(s)
+            elif (now_ts - cached[0]) >= self._cache_ttl:
+                due.append(s)
+
         if not due:
             return {s.city: self.get_cached(s.city) for s in stations}
 
@@ -85,6 +172,7 @@ class OpenMeteoAdapter:
                 "longitude": ",".join(str(s.lon) for s in batch),
                 "elevation": ",".join(str(s.elevation_m) for s in batch),
                 "hourly": "temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,shortwave_radiation",
+                "daily": "sunset",
                 "timeformat": "unixtime",
                 "timezone": "UTC",
                 "forecast_days": "3",
@@ -99,8 +187,16 @@ class OpenMeteoAdapter:
                     pts = parse_open_meteo_hourly(item)
                     if pts:
                         self._cache[station.city] = (now_ts, pts)
+                        self._sunsets[station.city] = parse_open_meteo_sunsets(item, station.tz_name)
+                        self._update_observed_tracker(station, pts, now_ts)
+                        self._failed_ts.pop(station.city, None)
             except Exception as e:
-                logger.warning(f"[OpenMeteo] Batch forecast fetch failed: {e}")
+                for station in batch:
+                    self._failed_ts[station.city] = now_ts
+                cause = f" (cause={e.__cause__!r})" if getattr(e, "__cause__", None) else ""
+                logger.warning(
+                    f"[OpenMeteo] Batch forecast fetch failed: {type(e).__name__}: {e!r}{cause}"
+                )
 
         return {s.city: self.get_cached(s.city) for s in stations}
 
@@ -124,5 +220,7 @@ class OpenMeteoAdapter:
             tz_name = str((resp.json() or {}).get("timezone") or "").strip()
             return tz_name or None
         except Exception as e:
-            logger.debug(f"[OpenMeteo] Timezone lookup failed ({lat},{lon}): {e}")
+            logger.debug(
+                f"[OpenMeteo] Timezone lookup failed ({lat},{lon}): {type(e).__name__}: {e!r}"
+            )
             return None

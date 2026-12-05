@@ -851,7 +851,11 @@ class AsyncLedger:
                         rem_sh = p_sh - take
                         rem_cost = max(_ZERO, p_cost - cost_slice)
                         new_pos_pnl = _d(p["realized_pnl_usdc"]) + pnl_slice
-                        if rem_sh <= Decimal("0.0001"):
+                        if rem_sh < Decimal("0.01"):
+                            # Fold un-sellable <0.01 share dust remainder cleanly on close
+                            if rem_cost > _ZERO:
+                                total_realized -= rem_cost
+                                new_pos_pnl -= rem_cost
                             await conn.execute(
                                 """
                                 UPDATE positions
@@ -1004,6 +1008,39 @@ class AsyncLedger:
                 )
                 await conn.execute("COMMIT;")
                 return True
+            except Exception:
+                await conn.execute("ROLLBACK;")
+                raise
+
+    async def close_dust_positions(
+        self,
+        *,
+        threshold: Decimal = Decimal("0.01"),
+        now_ts: float | None = None,
+    ) -> int:
+        """Close pre-existing OPEN dust positions (<0.01 shares) that cannot be quantized on CLOB."""
+        conn = self._require_conn()
+        ts = now_ts if now_ts is not None else time.time()
+        async with self._write_lock:
+            await conn.execute("BEGIN IMMEDIATE;")
+            try:
+                async with conn.execute("SELECT * FROM positions WHERE status = 'OPEN'") as cur:
+                    rows = await cur.fetchall()
+                closed_count = 0
+                for row in rows:
+                    shares = _d(row["shares"])
+                    if shares < threshold:
+                        await conn.execute(
+                            """
+                            UPDATE positions
+                            SET shares = '0', cost_basis_usdc = '0', status = 'CLOSED', closed_ts = ?
+                            WHERE position_id = ?
+                            """,
+                            (ts, row["position_id"]),
+                        )
+                        closed_count += 1
+                await conn.execute("COMMIT;")
+                return closed_count
             except Exception:
                 await conn.execute("ROLLBACK;")
                 raise

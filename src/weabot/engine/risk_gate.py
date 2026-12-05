@@ -1,4 +1,4 @@
-"""Centralized Pre-Trade Risk Gate enforcing oracle alignment, limits, and Fail-Closed guards."""
+"""Centralized Pre-Trade Risk Gate aligned with original Weatherbot + optional METAR guard."""
 
 from __future__ import annotations
 
@@ -42,37 +42,67 @@ class PreTradeRiskGate:
             if (city_override and city_override.daily_cap_usdc is not None)
             else settings.default_city_daily_cap_usdc
         )
-        target_cap = settings.default_target_cap_usdc
+        is_lowest = event is not None and event.category == "lowest"
+        target_cap = (
+            settings.low_default_target_cap_usdc
+            if is_lowest
+            else settings.default_target_cap_usdc
+        )
 
         if emergency_halted and not (is_manual and intent.side == "SELL"):
-            return RiskDecision(False, "Emergency halt active (Fail-Closed)", None, city_cap, target_cap)
+            return RiskDecision(False, "紧急熔断已激活 (Fail-Closed)", None, city_cap, target_cap)
 
-        # Allow Guardian stop-loss/reflow SELLs and manual closes even when automated entry loop is paused
+        # Allow Guardian stop-loss, Reflow SELLs, and manual closes even when automated entry loop is paused
         if intent.side == "BUY":
             if not bot_running and not is_manual:
-                return RiskDecision(False, "Bot is paused", None, city_cap, target_cap)
+                return RiskDecision(False, "策略机器人处于暂停状态", None, city_cap, target_cap)
 
-            if event is None or not event.is_tradable:
-                reason = event.observe_only_reason if event else "Unknown event"
+            if event is None or (not event.is_tradable and not is_manual):
+                reason = event.observe_only_reason if event else "未知盘口事件"
                 return RiskDecision(
                     False,
-                    f"Non-tradable event ({reason})",
+                    f"盘口不可交易 ({reason})",
                     None,
                     city_cap,
                     target_cap,
                 )
 
-            if city_override is not None and not city_override.enabled:
-                return RiskDecision(False, f"City {intent.city} is disabled", None, city_cap, target_cap)
+            if not is_manual and city_override is not None and not city_override.enabled:
+                return RiskDecision(
+                    False, f"城市 {intent.city} 已被禁用", None, city_cap, target_cap
+                )
 
-            if truth is None or not truth.is_fresh:
-                return RiskDecision(False, "Station weather observation missing or stale", None, city_cap, target_cap)
+            # Fast reaction BUY_NO is intentionally decoupled from weather/METAR gates (original behavior)
+            is_fast_buy_no = (
+                intent.strategy_type == "flash_dislocation" and intent.outcome == "NO"
+            )
 
-            if ai_assessment is not None:
-                if ai_assessment.verdict == "VETO_BLOCK":
+            # Optional Weabot 2.0 strict METAR freshness gate (default OFF to match original Weatherbot)
+            if (
+                not is_manual
+                and not is_fast_buy_no
+                and settings.metar_hard_gate_enabled
+                and (truth is None or not truth.is_fresh)
+            ):
+                return RiskDecision(
+                    False,
+                    "METAR 实测硬门控已开启，但站点实测缺失或过期",
+                    None,
+                    city_cap,
+                    target_cap,
+                )
+
+            # AI storm assessment veto (only applies to non-manual high-temp non-fast-NO entries)
+            if (
+                not is_manual
+                and not is_fast_buy_no
+                and not is_lowest
+                and ai_assessment is not None
+            ):
+                if ai_assessment.verdict == "VETO_BLOCK" and settings.weather_risk_enabled:
                     return RiskDecision(
                         False,
-                        f"AI Sentinel VETO: {ai_assessment.reason}",
+                        f"AI 暴风雨风控熔断: {ai_assessment.reason}",
                         None,
                         city_cap,
                         target_cap,
@@ -83,7 +113,7 @@ class PreTradeRiskGate:
                     if new_shares < intent.min_order_size:
                         return RiskDecision(
                             False,
-                            "AI Sentinel CAUTION reduced size below min_order_size",
+                            "AI 谨慎减仓后份额低于最小下单要求",
                             None,
                             city_cap,
                             target_cap,
@@ -93,14 +123,31 @@ class PreTradeRiskGate:
                             **intent.__dict__,
                             "amount_usdc": half_usdc,
                             "shares": new_shares,
-                            "reason": f"{intent.reason} [AI CAUTION 50%]",
+                            "reason": f"{intent.reason} [AI 减半仓]",
                         }
                     )
 
             if intent.shares < intent.min_order_size:
                 return RiskDecision(
                     False,
-                    f"Order shares {intent.shares} < min_order_size {intent.min_order_size}",
+                    f"下单份额 {intent.shares} < 最小份额要求 {intent.min_order_size}",
+                    None,
+                    city_cap,
+                    target_cap,
+                )
+        else:
+            if intent.shares < Decimal("0.01"):
+                return RiskDecision(
+                    False,
+                    f"卖出份额 {intent.shares} 低于最小量化单位 0.01（粉尘残仓无法下单）",
+                    None,
+                    city_cap,
+                    target_cap,
+                )
+            if intent.shares < intent.min_order_size:
+                return RiskDecision(
+                    False,
+                    f"卖出份额 {intent.shares} < 最小份额要求 {intent.min_order_size}",
                     None,
                     city_cap,
                     target_cap,

@@ -185,3 +185,170 @@ async def test_api_auth_emergency_halt_recovery_and_spa(tmp_path: Path) -> None:
             )
             assert r_reset_proxy.status_code == 200
             assert r_reset_proxy.json()["proxy"]["source"] == "env"
+
+            # 8. New Weatherbot-parity endpoints: reflow, fast-reaction, clone, cities, AI masking, logs export
+            r_ref = await client.get("/api/reflow/status", headers=auth_headers)
+            assert r_ref.status_code == 200
+            assert r_ref.json()["enabled"] is False
+
+            r_ref_run = await client.post("/api/reflow/run", headers=auth_headers)
+            assert r_ref_run.status_code == 200
+            assert r_ref_run.json()["ok"] is True
+
+            r_fast = await client.get("/api/fast-reaction/status", headers=auth_headers)
+            assert r_fast.status_code == 200
+            assert len(r_fast.json()["templates"]) == 4
+
+            r_fast_tog = await client.post(
+                "/api/fast-reaction/toggle", json={"enabled": True}, headers=auth_headers
+            )
+            assert r_fast_tog.status_code == 200
+            assert r_fast_tog.json()["enabled"] is True
+
+            r_strats = await client.get("/api/strategies", headers=auth_headers)
+            first_id = r_strats.json()["strategies"][0]["id"]
+            r_clone = await client.post(f"/api/strategies/{first_id}/clone", headers=auth_headers)
+            assert r_clone.status_code == 200
+            assert r_clone.json()["strategy"]["id"] != first_id
+            assert r_clone.json()["strategy"]["enabled"] is False
+
+            r_city = await client.put(
+                "/api/cities/London",
+                json={"enabled": True, "daily_cap_usdc": "80", "peak_hour": 17, "trough_hour": 7},
+                headers=auth_headers,
+            )
+            assert r_city.status_code == 200
+            assert r_city.json()["override"]["peak_hour"] == 17
+
+            r_ai_upd = await client.put(
+                "/api/settings",
+                json={"ai_weather_eval_enabled": True, "ai_api_key": "sk-secret-test-key-9999"},
+                headers=auth_headers,
+            )
+            assert r_ai_upd.status_code == 200
+            assert "sk-secret-test-key-9999" not in r_ai_upd.text
+            assert r_ai_upd.json()["ai"]["has_api_key"] is True
+
+            r_logs = await client.get("/api/logs/export", headers=auth_headers)
+            assert r_logs.status_code == 200
+            assert "Weabot 2.0" in r_logs.text
+
+
+class _StubUpdater:
+    def __init__(self) -> None:
+        self.scheduled_delays: list[float] = []
+        self.update_calls: list[dict[str, object]] = []
+
+    def get_version_info(self) -> dict[str, object]:
+        return {
+            "success": True,
+            "is_git": True,
+            "app_version": "2.0.0",
+            "branch": "master",
+            "current_commit": "abc1234",
+            "current_commit_full": "abc1234000",
+            "commit_author": "Tester",
+            "commit_message": "stub commit",
+            "commit_date": "2026-12-05",
+            "remote_url": "https://example.com/weabot.git",
+            "has_local_changes": False,
+            "tracked_changes": [],
+            "untracked_files": [],
+            "is_updating": False,
+            "pid": 9999,
+            "restart_mode": "standalone",
+        }
+
+    def check_for_updates(self) -> dict[str, object]:
+        return {
+            **self.get_version_info(),
+            "remote_commit": "def5678",
+            "has_update": True,
+            "commits_behind": 1,
+            "changelog": [
+                {
+                    "hash": "def5678",
+                    "author": "Tester",
+                    "message": "feat: update",
+                    "date": "2026-12-05",
+                }
+            ],
+        }
+
+    def execute_update(self, **kwargs: object) -> dict[str, object]:
+        self.update_calls.append(dict(kwargs))
+        return {
+            "success": True,
+            "updated": True,
+            "restarted": bool(kwargs.get("restart", True)),
+            "previous_commit": "abc1234",
+            "new_commit": "def5678",
+            "logs": ["[03:00:00] ok"],
+            "message": "updated",
+        }
+
+    def schedule_restart(self, delay: float = 1.5) -> None:
+        self.scheduled_delays.append(delay)
+
+
+@pytest.mark.asyncio
+async def test_system_update_endpoints_auth_and_validation(tmp_path: Path) -> None:
+    stub = _StubUpdater()
+    env = EnvSettings(
+        _env_file=None,
+        HOST="127.0.0.1",
+        API_AUTH_TOKEN=SecretStr("tok_upd_999"),
+        WEABOT_DATA_DIR=tmp_path / "data",
+        WEABOT_LOG_DIR=tmp_path / "logs",
+    )
+    app = create_app(env=env, start_coordinator=False, updater=stub)  # type: ignore[arg-type]
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            r_health = await client.get("/api/health")
+            assert r_health.status_code == 200
+            assert isinstance(r_health.json()["pid"], int)
+
+            # Reject unauthenticated requests on all 4 system endpoints
+            assert (await client.get("/api/system/version")).status_code == 401
+            assert (await client.post("/api/system/check-update")).status_code == 401
+            assert (await client.post("/api/system/update", json={})).status_code == 401
+            assert (await client.post("/api/system/restart", json={})).status_code == 401
+
+            headers = {"Authorization": "Bearer tok_upd_999"}
+
+            r_ver = await client.get("/api/system/version", headers=headers)
+            assert r_ver.status_code == 200
+            assert r_ver.json()["current_commit"] == "abc1234"
+
+            r_chk = await client.post("/api/system/check-update", headers=headers)
+            assert r_chk.status_code == 200
+            assert r_chk.json()["has_update"] is True
+            assert r_chk.json()["commits_behind"] == 1
+
+            r_upd = await client.post(
+                "/api/system/update",
+                json={"restart": False, "install_deps": True, "build_frontend": False, "force": False, "stash_local": True},
+                headers=headers,
+            )
+            assert r_upd.status_code == 200
+            assert r_upd.json()["new_commit"] == "def5678"
+            assert stub.update_calls == [
+                {
+                    "restart": False,
+                    "install_deps": True,
+                    "build_frontend": False,
+                    "force": False,
+                    "stash_local": True,
+                }
+            ]
+
+            # Invalid restart delay rejected with 422
+            r_bad_rst = await client.post("/api/system/restart", json={"delay": 0.1}, headers=headers)
+            assert r_bad_rst.status_code == 422
+
+            r_rst = await client.post("/api/system/restart", json={"delay": 1.5}, headers=headers)
+            assert r_rst.status_code == 200
+            assert r_rst.json()["restarted"] is True
+            assert stub.scheduled_delays == [1.5]

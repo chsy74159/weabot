@@ -34,6 +34,7 @@ class MarketOutcomeSpec:
     accepting_orders: bool = True
     resolved: bool = False
     winning_outcome: Literal["YES", "NO"] | None = None
+    protocol_version: str = "v1"
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class WeatherEventSpec:
     closed: bool = False
     liquidity: Decimal = Decimal("0")
     volume: Decimal = Decimal("0")
+    protocol_version: str = "v1"
 
     @property
     def is_tradable(self) -> bool:

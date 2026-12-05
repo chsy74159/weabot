@@ -18,6 +18,9 @@ data/*.db-*
 data/*.sqlite*
 data/runtime_config.json
 logs/
+backups/
+.cache/
+.npm/
 *.log
 
 # Secrets & local overrides
@@ -35,6 +38,9 @@ secrets.json
 .mypy_cache/
 .coverage
 htmlcov/
+
+# Agent workspace metadata
+.workbuddy/
 
 # OS / IDE
 .DS_Store

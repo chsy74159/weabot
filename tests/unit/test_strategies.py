@@ -206,12 +206,23 @@ def test_position_guardian_triggers_stoploss_and_reflow() -> None:
         obs_ts=int(t0), reported_temp_c=Decimal("30"), settlement_unit="C", raw_metar="METAR EGLC 30/15"
     )
     truth_ok = build_station_daily_truth(st, [reading_ok], target_date=date(2026, 7, 10), now_ts=t0)
+    # Verify original Weatherbot safe defaults: guardian & reflow are OFF by default
+    default_cfg = RuntimeSettings()
+    assert default_cfg.guardian_enabled is False
+    assert default_cfg.reflow_enabled is False
+    assert default_cfg.metar_hard_gate_enabled is False
+
+    opt_in_cfg = RuntimeSettings(
+        guardian_enabled=True,
+        reflow_enabled=True,
+        reflow_target_price=Decimal("0.998"),
+    )
     reflow_intents = evaluate_position_guardian(
         positions=[pos],
         events_by_id={"ev_lon": ev},
         truths_by_event={"ev_lon": truth_ok},
         book_hub=hub,
-        settings=RuntimeSettings(),
+        settings=opt_in_cfg,
         now_ts=t0,
     )
     assert len(reflow_intents) == 1
@@ -229,7 +240,7 @@ def test_position_guardian_triggers_stoploss_and_reflow() -> None:
         events_by_id={"ev_lon": ev},
         truths_by_event={"ev_lon": truth_31},
         book_hub=hub,
-        settings=RuntimeSettings(),
+        settings=opt_in_cfg,
         now_ts=t0 + 15,
     )
     assert len(sl_intents) == 1

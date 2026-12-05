@@ -10,6 +10,8 @@ from ..domain.oracle import StationDailyTruth, evaluate_bucket_settlement_state
 from ..domain.orderbook import OrderBookHub
 from ..domain.orders import OrderIntent, quantize_price_to_tick
 
+_MIN_SELLABLE_SHARES = Decimal("0.01")
+
 
 def evaluate_position_guardian(
     *,
@@ -26,7 +28,7 @@ def evaluate_position_guardian(
 
     intents: list[OrderIntent] = []
     for pos in positions:
-        if pos.shares <= Decimal("0"):
+        if pos.shares < _MIN_SELLABLE_SHARES:
             continue
         event = events_by_id.get(pos.event_id)
         if event is None:
@@ -35,6 +37,8 @@ def evaluate_position_guardian(
             (m for m in event.markets if m.market_id == pos.market_id), None
         )
         if market is None or market.resolved or market.closed:
+            continue
+        if pos.shares < max(market.min_order_size, _MIN_SELLABLE_SHARES):
             continue
 
         top = book_hub.top_of_book(pos.token_id)
@@ -108,16 +112,19 @@ def evaluate_position_guardian(
                     )
                     is_stop_loss = True
 
-        # Capital reflow take-profit (uses binary-mirrored best_bid!)
+        # Capital reflow take-profit (used in offline replay / unit tests; live runtime uses ReflowEngine)
         if exit_reason is None and settings.reflow_enabled:
-            if top.best_bid >= settings.reflow_min_bid:
-                exit_reason = f"Reflow take-profit: mirrored best_bid {top.best_bid} >= {settings.reflow_min_bid}"
+            target_bid = settings.reflow_target_price
+            if top.best_bid >= target_bid:
+                exit_reason = f"Reflow take-profit: mirrored best_bid {top.best_bid} >= {target_bid}"
 
         if exit_reason is None:
             continue
 
         min_sell_p = quantize_price_to_tick(
-            max(market.tick_size, top.best_bid * Decimal("0.92")) if is_stop_loss else settings.reflow_min_bid,
+            max(market.tick_size, top.best_bid * Decimal("0.92"))
+            if is_stop_loss
+            else settings.reflow_target_price,
             market.tick_size,
         )
         slot = int(now_ts // 15)

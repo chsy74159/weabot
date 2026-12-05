@@ -124,6 +124,9 @@ class SimulatedBookGateway:
     async def get_order(self, clob_order_id: str) -> dict[str, Any] | None:  # noqa: ARG002
         return None
 
+    async def get_open_orders(self) -> list[dict[str, Any]] | None:
+        return []
+
     async def cancel_orders(self, clob_order_ids: list[str]) -> bool:  # noqa: ARG002
         return True
 
@@ -302,6 +305,7 @@ class ReplayHarness:
                                 book_hub=self.book_hub,
                                 timer=self.timer,
                                 now_ts=frame.ts,
+                                settings=self.settings,
                             )
                             for c in evals:
                                 if c.intent is not None:

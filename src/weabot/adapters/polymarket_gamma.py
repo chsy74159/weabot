@@ -101,7 +101,8 @@ def parse_gamma_event(event_raw: dict[str, Any]) -> WeatherEventSpec | None:
 
     for m in raw_markets:
         m_id = str(m.get("id") or "")
-        clob_ids = _parse_json_list(m.get("clobTokenIds"))
+        pos_ids = _parse_json_list(m.get("positionIds"))
+        clob_ids = pos_ids if len(pos_ids) >= 2 else _parse_json_list(m.get("clobTokenIds"))
         if len(clob_ids) < 2 or not m_id:
             continue
         yes_tok = str(clob_ids[0])
@@ -140,6 +141,14 @@ def parse_gamma_event(event_raw: dict[str, Any]) -> WeatherEventSpec | None:
         elif resolved and n_price >= Decimal("0.99"):
             win_out = "NO"
 
+        m_proto_ver = (
+            "v2"
+            if (
+                str(m.get("version") or event_raw.get("version") or "").strip().lower() == "v2"
+                or len(_parse_json_list(m.get("positionIds"))) >= 2
+            )
+            else "v1"
+        )
         outcomes.append(
             MarketOutcomeSpec(
                 market_id=b.market_id,
@@ -159,9 +168,18 @@ def parse_gamma_event(event_raw: dict[str, Any]) -> WeatherEventSpec | None:
                 accepting_orders=bool(m.get("acceptingOrders", True)),
                 resolved=resolved,
                 winning_outcome=win_out,
+                protocol_version=m_proto_ver,
             )
         )
 
+    ev_proto_ver = (
+        "v2"
+        if (
+            str(event_raw.get("version") or "").strip().lower() == "v2"
+            or any(o.protocol_version == "v2" for o in outcomes)
+        )
+        else "v1"
+    )
     target_date = parse_target_date(event_raw, raw_markets)
     return WeatherEventSpec(
         event_id=str(event_raw.get("id") or slug),
@@ -179,6 +197,7 @@ def parse_gamma_event(event_raw: dict[str, Any]) -> WeatherEventSpec | None:
         closed=bool(event_raw.get("closed", False)),
         liquidity=Decimal(str(event_raw.get("liquidity") or "0")),
         volume=Decimal(str(event_raw.get("volume") or "0")),
+        protocol_version=ev_proto_ver,
     )
 
 
@@ -223,3 +242,18 @@ class PolymarketGammaAdapter:
                 cause = f" (cause={e.__cause__!r})" if getattr(e, "__cause__", None) else ""
                 logger.warning(f"[Gamma] Fetch failed ({url}): {type(e).__name__}: {e!r}{cause}")
         return specs
+
+    async def fetch_event_by_id(self, event_id: str) -> WeatherEventSpec | None:
+        """Fetch a single event (including closed/resolved ones) to settle open positions."""
+        if not event_id:
+            return None
+        client = self._http.get("polymarket")
+        try:
+            resp = await client.get(f"{GAMMA_BASE_URL}/events/{event_id}", timeout=10.0)
+            if resp.status_code == 200:
+                raw = resp.json()
+                if isinstance(raw, dict):
+                    return parse_gamma_event(raw)
+        except Exception as e:
+            logger.debug(f"[Gamma] fetch_event_by_id({event_id}) failed: {e}")
+        return None
