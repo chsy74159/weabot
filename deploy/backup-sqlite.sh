@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 WEABOT_DIR="${WEABOT_DIR:-/opt/weabot}"
 BACKUP_DIR="${WEABOT_DIR}/backups"
 mkdir -p "${BACKUP_DIR}"
+chmod 700 "${BACKUP_DIR}"
 
 TS=$(date -u +%Y%m%d-%H%M%S)
 for db in live.db strategies.db; do
@@ -12,4 +14,8 @@ for db in live.db strategies.db; do
   fi
 done
 
-find "${BACKUP_DIR}" -type f -name "*.db" -mtime +14 -delete
+if [[ -f "${WEABOT_DIR}/data/runtime_config.json" ]]; then
+  cp "${WEABOT_DIR}/data/runtime_config.json" "${BACKUP_DIR}/runtime_config_${TS}.json"
+fi
+
+find "${BACKUP_DIR}" -type f \( -name "*.db" -o -name "runtime_config_*.json" \) -mtime +14 -delete

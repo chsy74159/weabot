@@ -8,7 +8,7 @@ from typing import Any, Literal
 import certifi
 import httpx
 
-from ..config import EnvSettings, RuntimeConfigStore
+from ..config import EnvSettings, RuntimeConfigStore, redact_url_credentials
 
 ProxyRoute = Literal["polymarket", "weather", "ai"]
 
@@ -27,7 +27,7 @@ class HttpClientFactory:
         self._clients: dict[ProxyRoute, httpx.AsyncClient] = {}
         self._ssl_ctx = build_ssl_context()
 
-    def effective_proxy_dict(self) -> dict[str, Any]:
+    def _effective_proxy_raw(self) -> dict[str, Any]:
         rt = self._runtime_store.settings if self._runtime_store is not None else None
         has_override = bool(
             rt is not None
@@ -76,8 +76,20 @@ class HttpClientFactory:
             "source": "runtime" if has_override else "env",
         }
 
+    def effective_proxy_dict(self) -> dict[str, Any]:
+        cfg = self._effective_proxy_raw()
+        cfg["url"] = redact_url_credentials(str(cfg.get("url") or ""))
+        return cfg
+
+    def raw_proxy_url(self) -> str | None:
+        cfg = self._effective_proxy_raw()
+        if not cfg.get("enabled"):
+            return None
+        url = str(cfg.get("url") or "").strip()
+        return url or None
+
     def proxy_for(self, route: ProxyRoute) -> tuple[bool, str | None]:
-        cfg = self.effective_proxy_dict()
+        cfg = self._effective_proxy_raw()
         enabled = bool(cfg["enabled"])
         url = str(cfg["url"] or "").strip()
         if not enabled or not url:

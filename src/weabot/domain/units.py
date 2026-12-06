@@ -16,8 +16,21 @@ _THIRTY_TWO = Decimal("32")
 _HALF = Decimal("0.5")
 
 _T_GROUP_RE = re.compile(r"\bT([01])(\d{3})(?:([01])(\d{3}))?\b")
-_MAX6_RE = re.compile(r"\b1([01])(\d{3})\b")
-_MIN6_RE = re.compile(r"\b2([01])(\d{3})\b")
+_MAX6_RE = re.compile(r"(?:^|\s)1([01])(\d{3})(?=\s|$)")
+_MIN6_RE = re.compile(r"(?:^|\s)2([01])(\d{3})(?=\s|$)")
+_RMK_NON_6H_TEMP_RE = re.compile(
+    r"\bPK WND \S+"
+    r"|\bWSHFT \S+"
+    r"|\bSLP\S+"
+    r"|\bVIS \S+"
+    r"|\bPRES\S+"
+    r"|\bT[01]\d{3}(?:[01]\d{3})?\b"
+    r"|\b[67]\d{4}\b"
+    r"|\b4[01]\d{3}[01]\d{3}\b"
+)
+_MIN_VALID_TEMP_C = Decimal("-80")
+_MAX_VALID_TEMP_C = Decimal("70")
+_TEMP_6H_TOLERANCE_C = Decimal("0.2")
 
 
 @dataclass(frozen=True)
@@ -55,14 +68,34 @@ def _decode_signed_tenths(sign_digit: str, digits: str) -> Decimal:
     return -val if sign_digit == "1" else val
 
 
+def _extract_valid_6h_temp(
+    pattern: re.Pattern[str],
+    cleaned_rmk: str,
+    *,
+    exact_temp_c: Decimal | None,
+    is_max: bool,
+) -> Decimal | None:
+    """Extract and physically validate a 6-hour max/min temperature group from cleaned RMK text."""
+    for match in pattern.finditer(cleaned_rmk):
+        val = _decode_signed_tenths(match.group(1), match.group(2))
+        if val < _MIN_VALID_TEMP_C or val > _MAX_VALID_TEMP_C:
+            continue
+        if exact_temp_c is not None:
+            if is_max and val < exact_temp_c - _TEMP_6H_TOLERANCE_C:
+                continue
+            if not is_max and val > exact_temp_c + _TEMP_6H_TOLERANCE_C:
+                continue
+        return val
+    return None
+
+
 def parse_metar_remarks(raw_metar: str) -> MetarRemarks:
     """Parse METAR RMK T-group (0.1°C) and 6-hour max/min temperature groups."""
     raw = (raw_metar or "").strip().upper()
     is_speci = raw.startswith("SPECI")
 
-    rmk_section = raw
-    if " RMK " in raw:
-        rmk_section = raw.split(" RMK ", 1)[1]
+    has_rmk = " RMK " in raw
+    rmk_section = raw.split(" RMK ", 1)[1] if has_rmk else raw
 
     exact_temp_c: Decimal | None = None
     exact_dew_c: Decimal | None = None
@@ -74,13 +107,14 @@ def parse_metar_remarks(raw_metar: str) -> MetarRemarks:
 
     max6_c: Decimal | None = None
     min6_c: Decimal | None = None
-    if " RMK " in raw:
-        m6 = _MAX6_RE.search(rmk_section)
-        if m6:
-            max6_c = _decode_signed_tenths(m6.group(1), m6.group(2))
-        n6 = _MIN6_RE.search(rmk_section)
-        if n6:
-            min6_c = _decode_signed_tenths(n6.group(1), n6.group(2))
+    if has_rmk:
+        cleaned_rmk = _RMK_NON_6H_TEMP_RE.sub(" ", rmk_section)
+        max6_c = _extract_valid_6h_temp(
+            _MAX6_RE, cleaned_rmk, exact_temp_c=exact_temp_c, is_max=True
+        )
+        min6_c = _extract_valid_6h_temp(
+            _MIN6_RE, cleaned_rmk, exact_temp_c=exact_temp_c, is_max=False
+        )
 
     return MetarRemarks(
         is_speci=is_speci,
@@ -158,18 +192,18 @@ def build_observation_reading(
         )
 
     # Fahrenheit (US ASOS)
+    max6_f = (
+        round_half_up_int(c_to_f_exact(remarks.six_hour_max_c))
+        if remarks.six_hour_max_c is not None
+        else None
+    )
+    min6_f = (
+        round_half_up_int(c_to_f_exact(remarks.six_hour_min_c))
+        if remarks.six_hour_min_c is not None
+        else None
+    )
     if precise_c is not None:
         whole_f = round_half_up_int(c_to_f_exact(precise_c))
-        max6_f = (
-            round_half_up_int(c_to_f_exact(remarks.six_hour_max_c))
-            if remarks.six_hour_max_c is not None
-            else None
-        )
-        min6_f = (
-            round_half_up_int(c_to_f_exact(remarks.six_hour_min_c))
-            if remarks.six_hour_min_c is not None
-            else None
-        )
         return ObservationReading(
             obs_ts=obs_ts,
             temp_c=precise_c,
@@ -200,6 +234,8 @@ def build_observation_reading(
         precision_grade="QUANTIZED_F",
         is_speci=remarks.is_speci,
         raw_metar=raw_metar,
+        six_hour_max_settlement=max6_f,
+        six_hour_min_settlement=min6_f,
         daily_max_settlement=daily_max_settlement,
         daily_min_settlement=daily_min_settlement,
     )

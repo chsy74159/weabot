@@ -152,6 +152,7 @@ class HkoWeatherAdapter:
         client = self._http.get("weather")
         obs_ts: int | None = None
         temp_c: Decimal | None = None
+        mm_ts: int | None = None
         max_c: Decimal | None = None
         min_c: Decimal | None = None
         last_error = ""
@@ -201,6 +202,13 @@ class HkoWeatherAdapter:
                 last_error=last_error or "No HK Observatory reading found",
             )
             return list(prev_readings)
+
+        if mm_ts is None or (
+            datetime.fromtimestamp(mm_ts, tz=_HKO_TZ).date()
+            != datetime.fromtimestamp(obs_ts, tz=_HKO_TZ).date()
+        ):
+            max_c = None
+            min_c = None
 
         daily_max_int = round_half_up_int(max_c) if max_c is not None else None
         daily_min_int = round_half_up_int(min_c) if min_c is not None else None

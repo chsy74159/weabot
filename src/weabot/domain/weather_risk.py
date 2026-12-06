@@ -39,15 +39,28 @@ def temp_c_to_unit(temp_c: Decimal, unit: TempUnit) -> Decimal:
     return temp_c if unit == "C" else c_to_f_exact(temp_c)
 
 
-def bucket_continuous_bounds(bound: BucketBound) -> tuple[Decimal | None, Decimal | None]:
-    """Map integer bucket bounds to continuous half-open [lo, hi) rounding intervals.
+_BOUND_EPS = Decimal("1e-9")
 
-    Single 10 -> [9.5, 10.5); Range 75-76 -> [74.5, 76.5);
-    Below 8 -> (None, 8.5); Above 18 -> [17.5, None).
+
+def bucket_continuous_bounds(bound: BucketBound) -> tuple[Decimal | None, Decimal | None]:
+    """Map integer bucket bounds to half-open [lo, hi) intervals aligned with ROUND_HALF_UP.
+
+    ROUND_HALF_UP rounds half-integers away from zero:
+    - n > 0 covers [n - 0.5, n + 0.5)
+    - n == 0 covers (-0.5, 0.5)
+    - n < 0 covers (n - 0.5, n + 0.5]
     """
     half = Decimal("0.5")
-    lo = (Decimal(bound.lo_int) - half) if bound.lo_int is not None else None
-    hi = (Decimal(bound.hi_int) + half) if bound.hi_int is not None else None
+    lo: Decimal | None = None
+    if bound.lo_int is not None:
+        lo = Decimal(bound.lo_int) - half
+        if bound.lo_int <= 0:
+            lo += _BOUND_EPS
+    hi: Decimal | None = None
+    if bound.hi_int is not None:
+        hi = Decimal(bound.hi_int) + half
+        if bound.hi_int < 0:
+            hi += _BOUND_EPS
     return lo, hi
 
 
@@ -122,6 +135,7 @@ class CityWeatherSummary:
     is_fallback: bool
     updated_ts: float
     day_points: tuple[HourlyForecastPoint, ...]
+    local_date: date | None = None
 
 
 def build_city_weather_summary(
@@ -184,6 +198,7 @@ def build_city_weather_summary(
             is_fallback=True,
             updated_ts=updated_ts,
             day_points=(),
+            local_date=local_dt.date(),
         )
 
     hourly_pairs: list[tuple[int, Decimal]] = []
@@ -228,14 +243,22 @@ def build_city_weather_summary(
     )
 
     obs_max_candidates = list(past_temps)
-    if current_temp_c is not None and local_dt.date() >= target_date:
+    if (
+        current_temp_c is not None
+        and nearest_pt.ts <= int(now_ts)
+        and local_dt.date() >= target_date
+    ):
         obs_max_candidates.append(current_temp_c)
     if tracked_observed_max_c is not None:
         obs_max_candidates.append(tracked_observed_max_c)
     observed_max = max(obs_max_candidates) if obs_max_candidates else None
 
     obs_min_candidates = list(past_temps)
-    if current_temp_c is not None and local_dt.date() >= target_date:
+    if (
+        current_temp_c is not None
+        and nearest_pt.ts <= int(now_ts)
+        and local_dt.date() >= target_date
+    ):
         obs_min_candidates.append(current_temp_c)
     if tracked_observed_min_c is not None:
         obs_min_candidates.append(tracked_observed_min_c)
@@ -289,6 +312,7 @@ def build_city_weather_summary(
         is_fallback=is_fallback,
         updated_ts=updated_ts,
         day_points=tuple(day_pts),
+        local_date=local_dt.date(),
     )
 
 
@@ -306,6 +330,9 @@ def check_peak_condition(
         return False, "尚未进入盘口目标日期"
     if local_date > summary.target_date:
         return True, "目标日期已结束"
+
+    if mode == "time_or_weather" and is_lowest_temp_tier and is_high_temp_period:
+        return True, "高温活跃时段排除档放行"
 
     # Core redline: unless time_only, local_hour must be strictly past forecast peak hour
     if mode != "time_only" and summary.max_temp_hour is not None:
@@ -329,8 +356,6 @@ def check_peak_condition(
         return (ok, "时间与气象均已达峰" if ok else f"需同时满足时间(>={peak_hour:02d}h)与气象达峰")
 
     # Default: time_or_weather
-    if is_lowest_temp_tier and is_high_temp_period:
-        return True, "高温活跃时段排除档放行"
     ok = time_ok or weather_ok
     return (ok, "已达峰(时间或气象满足)" if ok else f"未达峰(当前{summary.local_hour:02d}h，目标{peak_hour:02d}h)")
 
@@ -433,6 +458,16 @@ def evaluate_weather_risk_gate(
     )
 
 
+def _effective_local_hour(summary: CityWeatherSummary) -> float:
+    """Resolve effective local hour across calendar date boundaries relative to target_date."""
+    if summary.local_date is not None:
+        if summary.local_date > summary.target_date:
+            return 24.0
+        if summary.local_date < summary.target_date:
+            return -1.0
+    return summary.local_float_hour
+
+
 def _eval_high_temp_weather_gate(
     *,
     summary: CityWeatherSummary,
@@ -440,6 +475,7 @@ def _eval_high_temp_weather_gate(
     peak_hour: int,
     ai_decision: Literal["PASS", "MELTDOWN"] | None,
 ) -> WeatherRiskGateResult:
+    eff_local_hour = _effective_local_hour(summary)
     ai_exempted = False
     ai_meltdown = False
     effective_severe = summary.is_severe_storm
@@ -483,7 +519,7 @@ def _eval_high_temp_weather_gate(
             # Scenario A: rain before peak -> delay + limit_amount
             delay_peak = float(peak_hour) + float(settings.weather_timing_delay_minutes) / 60.0
             eff_peak = max(delay_peak, float(summary.max_temp_hour or peak_hour))
-            if summary.local_float_hour < eff_peak:
+            if eff_local_hour < eff_peak:
                 return WeatherRiskGateResult(
                     False,
                     True,
@@ -501,7 +537,7 @@ def _eval_high_temp_weather_gate(
                 ai_exempted=ai_exempted,
             )
         # Scenario B: rain after peak -> wait until default peak hour then full allowance
-        if summary.local_float_hour < float(peak_hour):
+        if eff_local_hour < float(peak_hour):
             return WeatherRiskGateResult(
                 False,
                 False,
@@ -545,6 +581,7 @@ def _eval_low_temp_weather_gate(
     settings: RuntimeSettings,
     trough_hour: int,
 ) -> WeatherRiskGateResult:
+    eff_local_hour = _effective_local_hour(summary)
     if summary.is_severe_storm and settings.low_weather_risk_trigger_unstable:
         return WeatherRiskGateResult(
             False,
@@ -570,7 +607,7 @@ def _eval_low_temp_weather_gate(
         sunset_h = summary.sunset_hour
         if any(hr >= sunset_h for hr in summary.rain_hours):
             eff_sunset = float(sunset_h) + float(settings.low_weather_timing_sunset_delay_minutes) / 60.0
-            if summary.local_float_hour < eff_sunset:
+            if eff_local_hour < eff_sunset:
                 return WeatherRiskGateResult(
                     False,
                     True,
@@ -586,7 +623,7 @@ def _eval_low_temp_weather_gate(
                 f"低温日落降雨场景: 限额 {settings.low_weather_risk_max_amount} USDC",
             )
         if all(hr < trough_hour for hr in summary.rain_hours):
-            if summary.local_float_hour < float(trough_hour):
+            if eff_local_hour < float(trough_hour):
                 return WeatherRiskGateResult(
                     False,
                     False,
@@ -601,7 +638,7 @@ def _eval_low_temp_weather_gate(
                 "SCENARIO_L_MORNING_EXEMPT",
                 "低温晨间降雨已锁入日最低温，全额豁免放行",
             )
-        if summary.local_float_hour < float(trough_hour):
+        if eff_local_hour < float(trough_hour):
             return WeatherRiskGateResult(
                 False,
                 True,
@@ -644,8 +681,9 @@ def evaluate_high_temp_yes_breach(
     """Return (breached, reason) for High-Temp YES buy protection (original Weatherbot)."""
     bound = target_market.bound
     # 1. Observed/current temperature exceeded upper bound + margin (0.5C / 0.9F)
-    if bound.hi_int is not None and summary.current_temp_c is not None:
-        cur_u = temp_c_to_unit(summary.current_temp_c, summary.unit)
+    temp_candidates = [x for x in (summary.observed_max_c, summary.current_temp_c) if x is not None]
+    if bound.hi_int is not None and temp_candidates:
+        cur_u = temp_c_to_unit(max(temp_candidates), summary.unit)
         margin_u = margin_c_to_unit(HIGH_TEMP_BREACH_MARGIN_C, summary.unit)
         if cur_u >= Decimal(bound.hi_int) + margin_u:
             return (

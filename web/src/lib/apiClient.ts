@@ -19,15 +19,38 @@ import type {
 const TOKEN_STORAGE_KEY = 'weabot_api_token';
 
 export function getStoredToken(): string {
-  return localStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+  const sessionToken = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  if (sessionToken) {
+    if (localStorage.getItem(TOKEN_STORAGE_KEY) !== null) {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+    return sessionToken;
+  }
+  const legacyToken = localStorage.getItem(TOKEN_STORAGE_KEY);
+  if (legacyToken !== null) {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    const trimmed = legacyToken.trim();
+    if (trimmed) {
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
+      return trimmed;
+    }
+  }
+  return '';
 }
 
 export function setStoredToken(token: string): void {
-  if (token.trim()) {
-    localStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
+  const trimmed = token.trim();
+  localStorage.removeItem(TOKEN_STORAGE_KEY);
+  if (trimmed) {
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
   } else {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
   }
+}
+
+export function clearStoredToken(): void {
+  sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  localStorage.removeItem(TOKEN_STORAGE_KEY);
 }
 
 export class UnauthorizedError extends Error {
@@ -85,7 +108,7 @@ export const api = {
     ),
   stopBot: () => request<{ ok: boolean; bot_running: boolean }>('/api/bot/stop', { method: 'POST' }),
   emergencyHalt: () =>
-    request<{ ok: boolean; emergency_halted: boolean; cancelled_orders: number }>(
+    request<{ ok: boolean; emergency_halted: boolean; cancelled_orders: number; remote_cancel_ok: boolean }>(
       '/api/bot/emergency-halt',
       { method: 'POST' },
     ),
@@ -207,6 +230,9 @@ export const api = {
     const headers = new Headers();
     if (token) headers.set('Authorization', `Bearer ${token}`);
     const resp = await fetch('/api/logs/export', { headers });
+    if (resp.status === 401) {
+      throw new UnauthorizedError('访问令牌缺失或无效');
+    }
     if (!resp.ok) throw new Error(`下载日志失败: HTTP ${resp.status}`);
     const blob = await resp.blob();
     const url = URL.createObjectURL(blob);

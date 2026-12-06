@@ -153,12 +153,11 @@ class OpenMeteoAdapter:
             if force:
                 due.append(s)
                 continue
+            last_fail = self._failed_ts.get(s.city)
+            if last_fail is not None and (now_ts - last_fail) < 90.0:
+                continue
             cached = self._cache.get(s.city)
-            if cached is None:
-                last_fail = self._failed_ts.get(s.city, 0.0)
-                if (now_ts - last_fail) >= 90.0:
-                    due.append(s)
-            elif (now_ts - cached[0]) >= self._cache_ttl:
+            if cached is None or (now_ts - cached[0]) >= self._cache_ttl:
                 due.append(s)
 
         if not due:
@@ -183,13 +182,19 @@ class OpenMeteoAdapter:
                     raise RuntimeError(f"Open-Meteo HTTP {resp.status_code}")
                 data = resp.json()
                 items = data if isinstance(data, list) else [data]
-                for station, item in zip(batch, items, strict=False):
+                for idx, station in enumerate(batch):
+                    item = items[idx] if idx < len(items) else None
+                    if not isinstance(item, dict) or item.get("error"):
+                        self._failed_ts[station.city] = now_ts
+                        continue
                     pts = parse_open_meteo_hourly(item)
                     if pts:
                         self._cache[station.city] = (now_ts, pts)
                         self._sunsets[station.city] = parse_open_meteo_sunsets(item, station.tz_name)
                         self._update_observed_tracker(station, pts, now_ts)
                         self._failed_ts.pop(station.city, None)
+                    else:
+                        self._failed_ts[station.city] = now_ts
             except Exception as e:
                 for station in batch:
                     self._failed_ts[station.city] = now_ts

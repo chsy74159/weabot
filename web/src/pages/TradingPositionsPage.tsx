@@ -42,16 +42,18 @@ export const TradingPositionsPage: React.FC<TradingPositionsPageProps> = ({
     action: () => Promise<void>;
   } | null>(null);
 
-  useEffect(() => {
-    const id = window.setInterval(() => setNowSec(Date.now() / 1000 + serverOffsetSec), 500);
-    return () => window.clearInterval(id);
-  }, [serverOffsetSec]);
-
   const openOrders = snapshot?.open_orders ?? [];
   const allPositions = snapshot?.positions ?? [];
   const openPositions = allPositions.filter((p) => p.status === 'OPEN');
   const recentOrders = snapshot?.recent_orders ?? [];
   const reflow = snapshot?.reflow;
+
+  useEffect(() => {
+    if (openOrders.length === 0) return;
+    setNowSec(Date.now() / 1000 + serverOffsetSec);
+    const id = window.setInterval(() => setNowSec(Date.now() / 1000 + serverOffsetSec), 500);
+    return () => window.clearInterval(id);
+  }, [openOrders.length, serverOffsetSec]);
 
   const filteredHistory = recentOrders.filter((o) => {
     if (historyFilter === 'ALL') return true;
@@ -149,7 +151,7 @@ export const TradingPositionsPage: React.FC<TradingPositionsPageProps> = ({
             onClick={() =>
               setConfirmState({
                 title: '确认立即执行资金回流',
-                description: `将立即扫描所有活跃持仓，对买一价 >= ${reflow?.target_price ?? '0.999'} 的胜券仓位执行 IOC 市价变现。`,
+                description: `将立即扫描所有活跃持仓，对买一价 >= ${reflow?.target_price ?? '0.999'} 的胜券仓位执行 ${reflow?.order_type ?? 'IOC'} 市价变现。`,
                 confirmLabel: '立即回流',
                 danger: false,
                 action: handleRunReflowNow,
@@ -330,6 +332,12 @@ export const TradingPositionsPage: React.FC<TradingPositionsPageProps> = ({
                           {pct.toFixed(1)}%)
                         </span>
                         <button
+                          disabled={busy || !snapshot?.signer_ready}
+                          title={
+                            snapshot?.signer_ready
+                              ? '立即以 IOC 市价卖出平仓'
+                              : '未配置实盘私钥（只读模式）'
+                          }
                           onClick={() =>
                             setConfirmState({
                               title: '确认 IOC 市价平仓',
@@ -341,7 +349,7 @@ export const TradingPositionsPage: React.FC<TradingPositionsPageProps> = ({
                               },
                             })
                           }
-                          className="rounded-md bg-rose-600/80 hover:bg-rose-500 px-2.5 py-1 text-[11px] font-medium text-white"
+                          className="rounded-md bg-rose-600/80 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed px-2.5 py-1 text-[11px] font-medium text-white"
                         >
                           IOC 市价平仓
                         </button>

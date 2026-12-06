@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -22,28 +23,20 @@ from ..config import EnvSettings, RuntimeConfigStore, RuntimeSettings
 from ..domain.clock import Clock, SystemClock
 from ..domain.fees import FeeSchedule
 from ..domain.models import MarketOutcomeSpec, OpenPositionView, WeatherEventSpec
-from ..domain.oracle import (
-    StationDailyTruth,
-    build_station_daily_truth,
-    evaluate_bucket_settlement_state,
-    evaluate_peak_pass,
-)
+from ..domain.oracle import StationDailyTruth, build_station_daily_truth
 from ..domain.orderbook import OrderBookHub
 from ..domain.orders import OrderIntent, quantize_price_to_tick, quantize_shares
 from ..domain.stations import (
     SettlementRuleVerifier,
     StationSpec,
+    VerificationResult,
     list_all_stations,
     register_dynamic_station,
-    station_tradable_policy,
 )
 from ..domain.units import ObservationReading, TempUnit
 from ..domain.weather_risk import (
     CityWeatherSummary,
     build_city_weather_summary,
-    check_peak_condition,
-    check_trough_condition,
-    evaluate_weather_risk_gate,
     pick_elimination_tier,
 )
 from ..logging_utils import get_log_ring_buffer
@@ -59,6 +52,7 @@ from ..strategies.tail_harvester import (
     compute_maker_limit_price,
     evaluate_tail_harvester,
 )
+from .dashboard_view import DashboardViewBuilder
 from .oms import ExecutionOutcome, LiveClobGateway, OrderManagementSystem
 from .reflow import ReflowEngine
 from .risk_gate import PreTradeRiskGate
@@ -117,6 +111,8 @@ class TradingCoordinator:
             clock=self.clock,
             ledger=ledger,
             gateway=self.gateway,
+            on_buy_fill=self._record_filled_buy_debit,
+            should_abort_submit=self._should_abort_submit,
         )
 
         self.bot_running: bool = False
@@ -135,13 +131,53 @@ class TradingCoordinator:
         self._live_pol_balance: Decimal = _ZERO
         self._live_remote_position_value_usdc: Decimal | None = None
         self._needs_snapshot_sync: bool = False
+        self._snapshot_sync_gen: int = 0
         self._priority_tokens: list[str] = []
         self._tasks: list[asyncio.Task[None]] = []
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._started = False
         self._ws_listeners: set[asyncio.Queue[dict[str, Any]]] = set()
         self._risk_log_last_ts: dict[tuple[str, str, str], float] = {}
         self._cycle_lock = asyncio.Lock()
         self._reflow_lock = asyncio.Lock()
+        self._balance_lock = asyncio.Lock()
+        self._view_builder = DashboardViewBuilder(self)
+
+    def _get_ai_assessment(
+        self,
+        city: str,
+        *,
+        target_date: Any = None,
+        now_ts: float | None = None,
+    ) -> Any:
+        fn = self.ai_sentinel.get_assessment
+        params = inspect.signature(fn).parameters
+        if "target_date" in params or "now_ts" in params:
+            kwargs: dict[str, Any] = {}
+            if "target_date" in params:
+                kwargs["target_date"] = target_date
+            if "now_ts" in params:
+                kwargs["now_ts"] = now_ts
+            return fn(city, **kwargs)
+        return fn(city)
+
+    def _clear_ai_assessment(self, city: str, *, target_date: Any = None) -> None:
+        clear_fn = getattr(self.ai_sentinel, "clear_assessment", None)
+        if not callable(clear_fn):
+            return
+        params = inspect.signature(clear_fn).parameters
+        if "target_date" in params:
+            clear_fn(city, target_date=target_date)
+        else:
+            clear_fn(city)
+
+    def _record_filled_buy_debit(self, spent: Decimal, ts: float | None = None) -> None:
+        if spent <= _ZERO:
+            return
+        debit_ts = self.clock.now_ts() if ts is None else ts
+        if self._live_wallet_cash_usdc is not None:
+            self._live_wallet_cash_usdc = max(_ZERO, self._live_wallet_cash_usdc - spent)
+        self._recent_filled_buy_debits.append((debit_ts, spent))
 
     def _log_throttled_warning(
         self,
@@ -166,15 +202,43 @@ class TradingCoordinator:
     def _active_timer(self, settings: RuntimeSettings) -> DebounceSustainTimer | RollingDutyCycleTimer:
         return self.duty_timer if settings.sustain_timer_mode == "duty_cycle" else self.debounce_timer
 
+    def _should_abort_submit(self, intent: OrderIntent) -> bool:
+        if not self.emergency_halted:
+            return False
+        if intent.side == "SELL" and intent.strategy_type == "manual_close":
+            return False
+        return True
+
+    def _spawn_bg_task(self, coro: Any, *, name: str) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+
+        def _on_done(t: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(t)
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                msg = f"[BgTask:{name}] 后台任务异常: {exc}"
+                logger.error(msg, exc_info=exc)
+                get_log_ring_buffer().add_event("ERROR", msg, logger_name="Coordinator")
+
+        task.add_done_callback(_on_done)
+        return task
+
     def _on_ws_reconnect(self) -> None:
         self.fast_engine.reset_on_ws_reconnect()
         self._needs_snapshot_sync = True
+        self._snapshot_sync_gen += 1
         if self._priority_tokens:
             try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._hydrate_missing_orderbooks(self._priority_tokens))
+                asyncio.get_running_loop()
             except RuntimeError:
-                pass
+                return
+            self._spawn_bg_task(
+                self._hydrate_missing_orderbooks(self._priority_tokens),
+                name="ws_reconnect_hydrate",
+            )
 
     def _on_ws_book_tick(self, token_id: str) -> None:
         """Real-time millisecond callback from PolymarketWsAdapter."""
@@ -183,11 +247,14 @@ class TradingCoordinator:
         if not intents:
             return
         try:
-            loop = asyncio.get_running_loop()
-            for intent in intents:
-                loop.create_task(self._execute_fast_intent(intent))
+            asyncio.get_running_loop()
         except RuntimeError:
-            pass
+            return
+        for intent in intents:
+            self._spawn_bg_task(
+                self._execute_fast_intent(intent),
+                name=f"ws_fast_intent:{intent.token_id}",
+            )
 
     async def _submit_intent_and_sync_cash(
         self,
@@ -211,6 +278,7 @@ class TradingCoordinator:
             intent.side == "BUY"
             and outcome.state == "FILLED"
             and self._live_wallet_cash_usdc is not None
+            and getattr(self.oms, "_on_buy_fill", None) is None
         ):
             spent = risk.adjusted_intent.amount_usdc if risk.adjusted_intent is not None else intent.amount_usdc
             if outcome.order_id:
@@ -222,18 +290,20 @@ class TradingCoordinator:
                     actual_fee = Decimal(str(ord_row["fee_usdc"]))
                     if actual_gross + actual_fee > _ZERO:
                         spent = actual_gross + actual_fee
-            if spent > _ZERO:
-                self._live_wallet_cash_usdc = max(_ZERO, self._live_wallet_cash_usdc - spent)
-                self._recent_filled_buy_debits.append((self.clock.now_ts(), spent))
+            self._record_filled_buy_debit(spent, self.clock.now_ts())
         return outcome
 
     async def _execute_fast_intent(self, intent: OrderIntent) -> None:
         accepted = False
         try:
             settings = self.runtime_store.settings
+            now_ts = self.clock.now_ts()
             ev = self._events_by_id.get(intent.event_id)
             truth = self._truths_by_event.get(intent.event_id)
-            ai_assess = self.ai_sentinel.get_assessment(intent.city)
+            target_date = ev.target_date if ev is not None else intent.station_local_date
+            ai_assess = self._get_ai_assessment(
+                intent.city, target_date=target_date, now_ts=now_ts
+            )
             risk = self.risk_gate.evaluate(
                 intent=intent,
                 event=ev,
@@ -285,6 +355,10 @@ class TradingCoordinator:
             self.emergency_reason = str(e)
             self.bot_running = False
             logger.critical(f"[Fail-Closed] {e}")
+            get_log_ring_buffer().add_event("ERROR", f"[Fail-Closed] {e}", logger_name="Coordinator")
+            self._started = True
+            self._tasks = [asyncio.create_task(self._broadcast_loop())]
+            return
 
         self._started = True
         await self.clob_ws.start()
@@ -308,6 +382,12 @@ class TradingCoordinator:
             except asyncio.CancelledError:
                 pass
         self._tasks.clear()
+        bg_snapshot = list(self._bg_tasks)
+        for t in bg_snapshot:
+            t.cancel()
+        if bg_snapshot:
+            await asyncio.gather(*bg_snapshot, return_exceptions=True)
+        self._bg_tasks.clear()
         await self.clob_ws.stop()
         await self.http_factory.close_all()
         await self.ledger.close()
@@ -379,18 +459,43 @@ class TradingCoordinator:
         try:
             lat = float(info["lat"])
             lon = float(info["lon"])
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"[Catalog] Invalid coordinates for dynamic station {icao}: {exc}")
             return ev
         try:
             elev = int(round(float(info.get("elev") or 0)))
-        except Exception:
+        except Exception as exc:
+            logger.debug(f"[Catalog] Invalid elevation for dynamic station {icao}: {exc}")
             elev = 0
 
-        tz_name = await self.open_meteo.resolve_timezone(lat, lon) or "UTC"
-        try:
-            ZoneInfo(tz_name)
-        except Exception:
-            tz_name = "UTC"
+        tz_name = await self.open_meteo.resolve_timezone(lat, lon)
+        tz_valid = False
+        if tz_name:
+            try:
+                ZoneInfo(tz_name)
+                tz_valid = True
+            except Exception as exc:
+                logger.warning(
+                    f"[Catalog] Invalid ZoneInfo '{tz_name}' for dynamic station {icao} "
+                    f"({lat}, {lon}): {exc}; marking OBSERVE_ONLY"
+                )
+        else:
+            logger.warning(
+                f"[Catalog] Failed to resolve timezone for dynamic station {icao} "
+                f"({lat}, {lon}); marking OBSERVE_ONLY"
+            )
+        if not tz_valid:
+            return replace(
+                ev,
+                verification=VerificationResult(
+                    tradability="OBSERVE_ONLY",
+                    station=None,
+                    resolved_source_type=ev.verification.resolved_source_type,
+                    extracted_icao=ev.verification.extracted_icao,
+                    reason=f"Timezone resolution failed for dynamic station {icao}",
+                ),
+            )
+        assert tz_name is not None
 
         country = str(info.get("country") or "").upper()
         if ev.markets:
@@ -468,6 +573,7 @@ class TradingCoordinator:
         strategies: list[StrategyConfig],
         settings: RuntimeSettings,
         now_ts: float,
+        events: list[WeatherEventSpec] | None = None,
     ) -> list[str]:
         """Compute tiered on-demand WS tokens (Positions/Orders -> FastReaction -> Today pre-qualified).
 
@@ -507,7 +613,7 @@ class TradingCoordinator:
             if c.timer.status in ("TIMING", "TRIGGERED", "COOLDOWN")
         }
 
-        for ev in self._events:
+        for ev in (events if events is not None else self._events):
             if not ev.is_tradable or ev.verification.station is None:
                 continue
             st = ev.verification.station
@@ -569,6 +675,21 @@ class TradingCoordinator:
         return ordered
 
     async def sync_catalog_once(self) -> None:
+        open_positions: list[OpenPositionView] = []
+        open_orders: list[dict[str, Any]] = []
+        if self.ledger.is_initialized:
+            open_positions = await self.ledger.list_open_positions()
+            open_orders = await self.ledger.list_orders(
+                states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
+                limit=100,
+            )
+        protected_event_ids: set[str] = {
+            p.event_id for p in open_positions if p.event_id
+        } | {
+            str(o["event_id"]) for o in open_orders if o.get("event_id")
+        }
+
+        prev_events_by_id = dict(self._events_by_id)
         raw_events = await self.gamma.fetch_events()
         events: list[WeatherEventSpec] = []
         now_ts = self.clock.now_ts()
@@ -576,7 +697,8 @@ class TradingCoordinator:
             if ev.verification.station is None and ev.verification.extracted_icao:
                 ev = await self._resolve_dynamic_station(ev)
             # Filter expired yesterday events after local noon (original Weatherbot date rule)
-            if ev.verification.station is not None:
+            # unless protected by an OPEN position or active open order.
+            if ev.event_id not in protected_event_ids and ev.verification.station is not None:
                 tz = ZoneInfo(ev.verification.station.tz_name)
                 local_dt = datetime.fromtimestamp(now_ts, tz=tz)
                 day_diff = (local_dt.date() - ev.target_date).days
@@ -584,26 +706,54 @@ class TradingCoordinator:
                     continue
             events.append(ev)
 
+        events_by_id: dict[str, WeatherEventSpec] = {e.event_id: e for e in events}
+        for ev_id in protected_event_ids:
+            if ev_id in events_by_id:
+                continue
+            retained = prev_events_by_id.get(ev_id)
+            if retained is None:
+                retained = await self.gamma.fetch_event_by_id(ev_id)
+                if retained is not None and retained.verification.station is None and retained.verification.extracted_icao:
+                    retained = await self._resolve_dynamic_station(retained)
+            if retained is not None:
+                events_by_id[ev_id] = retained
+
         self._events = events
-        self._events_by_id = {e.event_id: e for e in events}
+        self._events_by_id = events_by_id
         fee_map: dict[str, FeeSchedule] = {}
-        for ev in events:
+        active_tokens: set[str] = set()
+        for ev in events_by_id.values():
             for m in ev.markets:
                 fee_map[m.market_id] = m.fee_schedule
                 self.book_hub.register_pair(m.yes_token_id, m.no_token_id)
                 ex_ver = 3 if m.protocol_version == "v2" else 2
                 self.signer.register_token_exchange_version(m.yes_token_id, ex_ver)
                 self.signer.register_token_exchange_version(m.no_token_id, ex_ver)
+                if m.yes_token_id:
+                    active_tokens.add(m.yes_token_id)
+                if m.no_token_id:
+                    active_tokens.add(m.no_token_id)
+        for pos in open_positions:
+            if pos.token_id:
+                active_tokens.add(pos.token_id)
+            if pos.counter_token_id:
+                active_tokens.add(pos.counter_token_id)
+        for o in open_orders:
+            tok = str(o.get("token_id") or "")
+            if tok:
+                active_tokens.add(tok)
         self._fee_map = fee_map
+
+        for prune_target in (self.signer, getattr(self, "flash_evaluator", None)):
+            if prune_target is None:
+                continue
+            prune_fn = getattr(prune_target, "prune_tokens", None)
+            if callable(prune_fn):
+                prune_fn(active_tokens)
 
         # Compute tiered on-demand WS subscriptions (avoid monolithic 3000+ token flood)
         settings = self.runtime_store.settings
         strategies = await self.strategy_store.list_all()
-        open_positions = await self.ledger.list_open_positions()
-        open_orders = await self.ledger.list_orders(
-            states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
-            limit=100,
-        )
         priority_tokens = self._compute_priority_ws_tokens(
             open_positions=open_positions,
             open_orders=open_orders,
@@ -614,27 +764,51 @@ class TradingCoordinator:
         self._priority_tokens = priority_tokens
         await self.clob_ws.set_subscriptions(priority_tokens)
         await self._hydrate_missing_orderbooks(priority_tokens)
-        await self._settle_resolved_positions()
+        if self.ledger.is_initialized:
+            await self._settle_resolved_positions()
 
     async def _hydrate_missing_orderbooks(self, token_ids: list[str] | set[str]) -> None:
+        gen = self._snapshot_sync_gen
         force_all = self._needs_snapshot_sync
-        self._needs_snapshot_sync = False
         now_ts = self.clock.now_ts()
         targets = [
             tok
             for tok in token_ids
             if force_all or not self.book_hub.get_or_create(tok).has_snapshot
         ]
+        if not targets:
+            if self._snapshot_sync_gen == gen:
+                self._needs_snapshot_sync = False
+            return
+
         sem = asyncio.Semaphore(10)
 
-        async def _pull(tok: str) -> None:
+        async def _pull(tok: str) -> bool:
             async with sem:
                 snap = await self.clob.get_orderbook(tok)
-                if snap is not None:
-                    self.book_hub.get_or_create(tok).apply_snapshot(snap[0], snap[1], now_ts)
+                if snap is None:
+                    return False
+                self.book_hub.get_or_create(tok).apply_snapshot(snap[0], snap[1], now_ts)
+                return True
 
-        if targets:
-            await asyncio.gather(*(_pull(t) for t in targets), return_exceptions=True)
+        results = await asyncio.gather(*(_pull(t) for t in targets), return_exceptions=True)
+        failed = 0
+        for tok, res in zip(targets, results, strict=True):
+            if isinstance(res, asyncio.CancelledError):
+                raise res
+            if isinstance(res, BaseException):
+                failed += 1
+                logger.warning(f"[BookHydrate] Orderbook fetch failed for {tok}: {res}")
+            elif res is False:
+                failed += 1
+                logger.warning(f"[BookHydrate] Orderbook unavailable for {tok}; will retry")
+
+        if failed == 0 and self._snapshot_sync_gen == gen:
+            self._needs_snapshot_sync = False
+        elif failed > 0:
+            logger.warning(
+                f"[BookHydrate] {failed}/{len(targets)} orderbook fetch(es) failed; keeping snapshot sync pending"
+            )
 
     async def _force_refresh_single_book(self, token_id: str) -> None:
         now_ts = self.clock.now_ts()
@@ -646,7 +820,7 @@ class TradingCoordinator:
         now_ts = self.clock.now_ts()
         settings = self.runtime_store.settings
         active_stations: dict[str, StationSpec] = {}
-        for ev in self._events:
+        for ev in self._events_by_id.values():
             st = ev.verification.station
             if st is not None:
                 active_stations[st.city] = st
@@ -667,16 +841,19 @@ class TradingCoordinator:
         # On-demand AI storm evaluation ONLY for high-temp cities with storm/unstable alerts (600s cached)
         ai_cfg = self.ai_sentinel.effective_config()
         if ai_cfg["enabled"]:
-            for ev in self._events:
+            for ev in list(self._events):
                 if ev.category != "highest" or ev.verification.station is None:
                     continue
+                st = ev.verification.station
                 summary = self._build_event_weather_summary(ev, settings, now_ts)
                 if summary is not None and (summary.is_severe_storm or summary.has_unstable_weather):
                     await self.ai_sentinel.evaluate_severe_storm(
-                        station=ev.verification.station,
+                        station=st,
                         summary=summary,
                         now_ts=now_ts,
                     )
+                else:
+                    self._clear_ai_assessment(st.city, target_date=ev.target_date)
 
     async def _manage_open_limit_orders(
         self,
@@ -841,61 +1018,66 @@ class TradingCoordinator:
 
     async def refresh_account_balances(self) -> dict[str, bool]:
         """Refresh on-chain collateral (pUSD/USDC/POL) and Polymarket Data API v2 position value."""
-        if not self.signer.is_ready:
-            self._live_wallet_cash_usdc = None
-            self._last_rpc_wallet_cash_usdc = None
-            self._recent_filled_buy_debits.clear()
-            self._live_pol_balance = _ZERO
-            self._live_remote_position_value_usdc = None
-            return {"balance_ok": False, "position_value_ok": False}
+        async with self._balance_lock:
+            if not self.signer.is_ready:
+                self._live_wallet_cash_usdc = None
+                self._last_rpc_wallet_cash_usdc = None
+                self._recent_filled_buy_debits.clear()
+                self._live_pol_balance = _ZERO
+                self._live_remote_position_value_usdc = None
+                return {"balance_ok": False, "position_value_ok": False}
 
-        bal_res, pos_res = await asyncio.gather(
-            self.clob.get_onchain_balances(),
-            self.clob.get_remote_position_value(),
-            return_exceptions=True,
-        )
-        balance_ok = False
-        if isinstance(bal_res, dict) and bal_res.get("query_success"):
-            now_ts = self.clock.now_ts()
-            rpc_cash = bal_res["usdc_total"]
-            # Drop debits older than 12s (already settled or superseded by chain truth)
-            self._recent_filled_buy_debits = [
-                (ts, amt) for ts, amt in self._recent_filled_buy_debits if (now_ts - ts) <= 12.0
-            ]
-            # If RPC cash dropped since previous query, reconcile confirmed debits FIFO
-            if (
-                self._last_rpc_wallet_cash_usdc is not None
-                and rpc_cash < self._last_rpc_wallet_cash_usdc
-                and self._recent_filled_buy_debits
-            ):
-                confirmed_drop = self._last_rpc_wallet_cash_usdc - rpc_cash
-                remaining_debits: list[tuple[float, Decimal]] = []
-                for ts, amt in self._recent_filled_buy_debits:
-                    if confirmed_drop >= amt:
-                        confirmed_drop -= amt
-                    elif confirmed_drop > _ZERO:
-                        remaining_debits.append((ts, amt - confirmed_drop))
-                        confirmed_drop = _ZERO
-                    else:
-                        remaining_debits.append((ts, amt))
-                self._recent_filled_buy_debits = remaining_debits
+            rpc_start_ts = self.clock.now_ts()
+            bal_res, pos_res = await asyncio.gather(
+                self.clob.get_onchain_balances(),
+                self.clob.get_remote_position_value(),
+                return_exceptions=True,
+            )
+            balance_ok = False
+            if isinstance(bal_res, dict) and bal_res.get("query_success"):
+                now_ts = self.clock.now_ts()
+                raw_collateral = bal_res.get("usdc_collateral")
+                rpc_cash = raw_collateral if raw_collateral is not None else bal_res["usdc_total"]
+                # Drop debits older than 35s (already settled or superseded by chain truth)
+                self._recent_filled_buy_debits = [
+                    (ts, amt) for ts, amt in self._recent_filled_buy_debits if (now_ts - ts) <= 35.0
+                ]
+                # If RPC cash dropped since previous query, reconcile confirmed debits FIFO
+                # ONLY match debits recorded at or before rpc_start_ts so in-flight debits are preserved.
+                if (
+                    self._last_rpc_wallet_cash_usdc is not None
+                    and rpc_cash < self._last_rpc_wallet_cash_usdc
+                    and self._recent_filled_buy_debits
+                ):
+                    confirmed_drop = self._last_rpc_wallet_cash_usdc - rpc_cash
+                    remaining_debits: list[tuple[float, Decimal]] = []
+                    for ts, amt in self._recent_filled_buy_debits:
+                        if ts > rpc_start_ts:
+                            remaining_debits.append((ts, amt))
+                            continue
+                        if confirmed_drop >= amt:
+                            confirmed_drop -= amt
+                        elif confirmed_drop > _ZERO:
+                            remaining_debits.append((ts, amt - confirmed_drop))
+                            confirmed_drop = _ZERO
+                        else:
+                            remaining_debits.append((ts, amt))
+                    self._recent_filled_buy_debits = remaining_debits
 
-            self._last_rpc_wallet_cash_usdc = rpc_cash
-            pending_debits = sum((amt for _, amt in self._recent_filled_buy_debits), _ZERO)
-            self._live_wallet_cash_usdc = max(_ZERO, rpc_cash - pending_debits)
-            self._live_pol_balance = bal_res["pol"]
-            balance_ok = True
-        else:
-            self._live_wallet_cash_usdc = None
-            self._last_rpc_wallet_cash_usdc = None
-            self._recent_filled_buy_debits.clear()
+                self._last_rpc_wallet_cash_usdc = rpc_cash
+                pending_debits = sum((amt for _, amt in self._recent_filled_buy_debits), _ZERO)
+                self._live_wallet_cash_usdc = max(_ZERO, rpc_cash - pending_debits)
+                self._live_pol_balance = bal_res["pol"]
+                balance_ok = True
+            else:
+                self._live_wallet_cash_usdc = None
 
-        position_value_ok = False
-        if isinstance(pos_res, dict) and pos_res.get("query_success"):
-            self._live_remote_position_value_usdc = pos_res["position_value_usdc"]
-            position_value_ok = True
+            position_value_ok = False
+            if isinstance(pos_res, dict) and pos_res.get("query_success"):
+                self._live_remote_position_value_usdc = pos_res["position_value_usdc"]
+                position_value_ok = True
 
-        return {"balance_ok": balance_ok, "position_value_ok": position_value_ok}
+            return {"balance_ok": balance_ok, "position_value_ok": position_value_ok}
 
     async def run_strategy_cycle(self) -> list[ExecutionOutcome]:
         async with self._cycle_lock:
@@ -908,12 +1090,15 @@ class TradingCoordinator:
         strategies_by_id = {s.id: s for s in strategies}
         timer = self._active_timer(settings)
 
+        events_snap = list(self._events)
+        events_by_id_snap = dict(self._events_by_id)
+
         await self.refresh_account_balances()
 
         fee_map: dict[str, FeeSchedule] = {}
         truths_by_event: dict[str, StationDailyTruth] = {}
         summaries_by_event: dict[str, CityWeatherSummary] = {}
-        for ev in self._events:
+        for ev in events_by_id_snap.values():
             for m in ev.markets:
                 fee_map[m.market_id] = m.fee_schedule
             if ev.verification.station is not None:
@@ -930,13 +1115,16 @@ class TradingCoordinator:
         self._summaries_by_event = summaries_by_event
 
         # Sync Fast Reaction ladder state & dynamically update tiered WS subscriptions
-        self.fast_engine.sync_context(
-            events=self._events,
-            summaries_by_event=summaries_by_event,
-            strategies=strategies,
-            settings=settings,
-            now_ts=now_ts,
-        )
+        sync_kwargs: dict[str, Any] = {
+            "events": events_snap,
+            "summaries_by_event": summaries_by_event,
+            "strategies": strategies,
+            "settings": settings,
+            "now_ts": now_ts,
+        }
+        if "truths_by_event" in inspect.signature(self.fast_engine.sync_context).parameters:
+            sync_kwargs["truths_by_event"] = truths_by_event
+        self.fast_engine.sync_context(**sync_kwargs)
 
         open_positions = await self.ledger.list_open_positions()
         active_orders_for_ws = await self.ledger.list_orders(
@@ -949,6 +1137,7 @@ class TradingCoordinator:
             strategies=strategies,
             settings=settings,
             now_ts=now_ts,
+            events=events_snap,
         )
         self._priority_tokens = priority_tokens
         await self.clob_ws.set_subscriptions(priority_tokens)
@@ -969,29 +1158,33 @@ class TradingCoordinator:
             guardian_settings = settings.model_copy(update={"reflow_enabled": False})
             guardian_intents = evaluate_position_guardian(
                 positions=open_positions,
-                events_by_id=self._events_by_id,
+                events_by_id=events_by_id_snap,
                 truths_by_event=truths_by_event,
                 book_hub=self.book_hub,
                 settings=guardian_settings,
                 now_ts=now_ts,
             )
             for gi in guardian_intents:
-                ev = self._events_by_id.get(gi.event_id)
+                ev = events_by_id_snap.get(gi.event_id)
                 if ev is not None:
                     intents.append((gi, ev, truths_by_event.get(ev.event_id), None))
 
         # 2. Main Polling Strategies (tail_market_taker, tail_limit_maker, low_temp_no)
-        for ev in self._events:
+        for ev in events_snap:
             if not ev.is_tradable or ev.verification.station is None:
                 continue
             st = ev.verification.station
-            truth = truths_by_event[ev.event_id]
+            truth = truths_by_event.get(ev.event_id)
+            if truth is None:
+                continue
             summary = summaries_by_event.get(ev.event_id)
             fc = self.open_meteo.get_cached(st.city)
             city_ovr = settings.city_overrides.get(st.city)
             peak_ovr = city_ovr.hard_min_peak_minute if city_ovr else None
             trough_ovr = city_ovr.hard_min_trough_minute if city_ovr else None
-            ai_assess = self.ai_sentinel.get_assessment(st.city)
+            ai_assess = self._get_ai_assessment(
+                st.city, target_date=ev.target_date, now_ts=now_ts
+            )
             ai_dec = ai_assess.decision if ai_assess is not None else None
 
             for strat in strategies:
@@ -1041,7 +1234,9 @@ class TradingCoordinator:
 
         outcomes: list[ExecutionOutcome] = []
         for intent, ev, truth, timer_key in intents:
-            ai_assess = self.ai_sentinel.get_assessment(intent.city)
+            ai_assess = self._get_ai_assessment(
+                intent.city, target_date=ev.target_date, now_ts=now_ts
+            )
             risk = self.risk_gate.evaluate(
                 intent=intent,
                 event=ev,
@@ -1142,14 +1337,37 @@ class TradingCoordinator:
                 fee_schedule=self._fee_map.get(intent.market_id),
             )
             outcomes.append(out)
-            if out.accepted:
-                pos = pos_by_id.get(intent.position_id or "")
-                if out.state == "FILLED" and pos is not None:
+            pos = pos_by_id.get(intent.position_id or "")
+            if out.state in ("FILLED", "PARTIALLY_FILLED") and pos is not None:
+                recorded = False
+                if out.order_id:
+                    ord_row = await self.ledger.get_order(out.order_id)
+                    if ord_row is not None:
+                        sh_filled = Decimal(str(ord_row.get("shares_filled") or "0"))
+                        avg_px = Decimal(str(ord_row.get("avg_fill_price") or "0"))
+                        fee_usdc = Decimal(str(ord_row.get("fee_usdc") or "0"))
+                        if sh_filled > _ZERO:
+                            eff_px = avg_px if avg_px > _ZERO else intent.limit_price
+                            net_proceeds = max(_ZERO, sh_filled * eff_px - fee_usdc)
+                            frac = (
+                                min(Decimal("1"), sh_filled / pos.shares)
+                                if pos.shares > _ZERO
+                                else Decimal("1")
+                            )
+                            cost_slice = pos.cost_basis_usdc * frac
+                            self.reflow_engine.record_filled_reflow(
+                                proceeds_usdc=net_proceeds,
+                                cost_basis_usdc=cost_slice,
+                                now_ts=now_ts,
+                            )
+                            recorded = True
+                if not recorded and out.state == "FILLED":
                     self.reflow_engine.record_filled_reflow(
                         proceeds_usdc=intent.amount_usdc,
                         cost_basis_usdc=pos.cost_basis_usdc,
                         now_ts=now_ts,
                     )
+            if out.accepted or out.state == "PARTIALLY_FILLED":
                 get_log_ring_buffer().add_event(
                     "INFO",
                     f"[资金回流] 平仓 {intent.city} {intent.bucket_label}: {out.message}",
@@ -1264,9 +1482,18 @@ class TradingCoordinator:
         if top is None or top.best_bid is None:
             return ExecutionOutcome(False, None, "REJECTED_RISK", "当前买盘无流动性，无法平仓")
 
+        ev = self._events_by_id.get(pos.event_id)
+        market: MarketOutcomeSpec | None = (
+            next((m for m in ev.markets if m.market_id == pos.market_id), None)
+            if ev is not None
+            else None
+        )
+        tick_size = market.tick_size if market is not None else pos.tick_size
+        min_order_size = market.min_order_size if market is not None else pos.min_order_size
+
         now_ts = self.clock.now_ts()
         min_px = quantize_price_to_tick(
-            max(pos.tick_size, top.best_bid * Decimal("0.90")), pos.tick_size
+            max(tick_size, top.best_bid * Decimal("0.90")), tick_size
         )
         intent = OrderIntent(
             idempotency_key=f"manual_close:{pos.position_id}:{int(now_ts * 10)}",
@@ -1287,8 +1514,8 @@ class TradingCoordinator:
             limit_price=min_px,
             amount_usdc=(pos.shares * top.best_bid).quantize(Decimal("0.01")),
             shares=pos.shares,
-            tick_size=pos.tick_size,
-            min_order_size=pos.min_order_size,
+            tick_size=tick_size,
+            min_order_size=min_order_size,
             neg_risk=pos.neg_risk,
             post_only=False,
             reason="操作员手动 IOC 市价平仓",
@@ -1297,7 +1524,7 @@ class TradingCoordinator:
         )
         risk = self.risk_gate.evaluate(
             intent=intent,
-            event=self._events_by_id.get(pos.event_id),
+            event=ev,
             truth=self._truths_by_event.get(pos.event_id),
             settings=self.runtime_store.settings,
             bot_running=self.bot_running,
@@ -1334,27 +1561,7 @@ class TradingCoordinator:
                 )
 
     async def export_logs_text(self) -> str:
-        logs = get_log_ring_buffer().recent(300)
-        orders = await self.ledger.list_orders(limit=150)
-        lines = [
-            f"# Weabot 2.0 日志与交易导出 ({datetime.now(timezone.utc).isoformat()})",
-            "",
-            "=== 系统实时日志 ===",
-        ]
-        for entry in logs:
-            ts_str = datetime.fromtimestamp(float(entry["ts"]), tz=timezone.utc).strftime(
-                "%Y-%m-%d %H:%M:%S"
-            )
-            lines.append(
-                f"[{ts_str}] [{entry['level']}] [{entry.get('logger', 'Weabot')}] {entry['message']}"
-            )
-        lines.extend(["", "=== 最近订单记录 ==="])
-        for o in orders:
-            lines.append(
-                f"{o['order_id']} | {o['city']} {o['bucket_label']} | {o['side']} {o['outcome']} "
-                f"| {o['order_kind']} | {o['amount_usdc']}U @{o['limit_price']} | state={o['state']}"
-            )
-        return "\n".join(lines) + "\n"
+        return await self._view_builder.export_logs_text()
 
     async def _catalog_loop(self) -> None:
         while True:
@@ -1415,8 +1622,8 @@ class TradingCoordinator:
                         q.put_nowait(msg)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(f"[BroadcastLoop] Snapshot broadcast error: {exc}")
             await asyncio.sleep(2.0)
 
     def subscribe_ws(self) -> asyncio.Queue[dict[str, Any]]:
@@ -1428,616 +1635,10 @@ class TradingCoordinator:
         self._ws_listeners.discard(q)
 
     async def get_dashboard_snapshot(self) -> dict[str, Any]:
-        now_ts = self.clock.now_ts()
-        settings = self.runtime_store.settings
-        acct = await self.ledger.get_account_summary()
-        positions = await self.ledger.list_positions(limit=100)
-        open_orders = await self.ledger.list_orders(
-            states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
-            limit=100,
-        )
-        all_orders = await self.ledger.list_orders(limit=150)
-        fills = await self.ledger.list_fills(limit=100)
-        strategies = await self.strategy_store.list_all()
-
-        # Enrich open positions with live mark-to-market bid
-        enriched_pos: list[dict[str, Any]] = []
-        unrealized_total = _ZERO
-        position_value = _ZERO
-        for p in positions:
-            item = dict(p)
-            if p["status"] == "OPEN":
-                top = self.book_hub.top_of_book(p["token_id"])
-                mark = (
-                    top.best_bid
-                    if (top and top.best_bid is not None)
-                    else Decimal(str(p["avg_entry_price"]))
-                )
-                shares = Decimal(str(p["shares"]))
-                cost = Decimal(str(p["cost_basis_usdc"]))
-                mkt_val = shares * mark
-                position_value += mkt_val
-                unrealized_total += mkt_val - cost
-                item["mark_price"] = str(mark)
-                item["market_value_usdc"] = str(mkt_val.quantize(Decimal("0.01")))
-                item["unrealized_pnl_usdc"] = str((mkt_val - cost).quantize(Decimal("0.01")))
-            else:
-                item["mark_price"] = p["avg_entry_price"]
-                item["market_value_usdc"] = "0"
-                item["unrealized_pnl_usdc"] = "0"
-            enriched_pos.append(item)
-
-        # Today's trade summary
-        today_utc = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y-%m-%d")
-        today_spend = _ZERO
-        today_trades = 0
-        for o in all_orders:
-            o_day = datetime.fromtimestamp(float(o["created_ts"]), tz=timezone.utc).strftime("%Y-%m-%d")
-            if o_day == today_utc and o["side"] == "BUY" and o["state"] in ("FILLED", "PARTIALLY_FILLED"):
-                today_trades += 1
-                today_spend += Decimal(str(o["amount_usdc"]))
-
-        open_orders_amount = sum(
-            (Decimal(str(o["reserved_usdc"])) for o in open_orders), _ZERO
-        )
-
-        # Weather pass rate stats across active events
-        weather_pass_count = 0
-        weather_restricted_count = 0
-        total_options = 0
-        for ev in self._events:
-            total_options += len(ev.markets)
-            sm = self._summaries_by_event.get(ev.event_id)
-            if sm is not None:
-                st = ev.verification.station
-                ovr = settings.city_overrides.get(st.city) if st else None
-                ai_dec = (
-                    self.ai_sentinel.get_assessment(st.city).decision
-                    if (st and self.ai_sentinel.get_assessment(st.city))
-                    else None
-                )
-                wg = evaluate_weather_risk_gate(
-                    summary=sm,
-                    category=ev.category,
-                    settings=settings,
-                    peak_hour_override=ovr.peak_hour if ovr else None,
-                    trough_hour_override=ovr.trough_hour if ovr else None,
-                    ai_decision=ai_dec,
-                )
-                if wg.can_trade:
-                    weather_pass_count += 1
-                else:
-                    weather_restricted_count += 1
-
-        effective_position_value = (
-            self._live_remote_position_value_usdc
-            if self._live_remote_position_value_usdc is not None
-            else position_value
-        )
-        cash = (
-            self._live_wallet_cash_usdc
-            if self._live_wallet_cash_usdc is not None
-            else Decimal(str(acct["cash_usdc"]))
-        )
-        reserved = Decimal(str(acct["reserved_usdc"]))
-        available = max(_ZERO, cash - reserved)
-        equity = cash + effective_position_value
-
-        tradable_count = sum(1 for e in self._events if e.is_tradable)
-        observe_count = len(self._events) - tradable_count
-
-        return {
-            "ts": now_ts,
-            "signer_ready": self.signer.is_ready,
-            "wallet_address": self.signer.maker_address,
-            "bot_running": self.bot_running,
-            "emergency_halted": self.emergency_halted,
-            "emergency_reason": self.emergency_reason,
-            "clob_ws_status": self.clob_ws.status,
-            "clob_ws_subscribed_tokens": self.clob_ws.subscribed_count,
-            "clob_ws_messages": self.clob_ws.message_count,
-            "account": {
-                "cash_usdc": str(cash.quantize(Decimal("0.01"))),
-                "reserved_usdc": str(reserved.quantize(Decimal("0.01"))),
-                "available_usdc": str(available.quantize(Decimal("0.01"))),
-                "position_value_usdc": str(effective_position_value.quantize(Decimal("0.01"))),
-                "equity_usdc": str(equity.quantize(Decimal("0.01"))),
-                "realized_pnl_usdc": str(
-                    Decimal(str(acct["realized_pnl_usdc"])).quantize(Decimal("0.01"))
-                ),
-                "unrealized_pnl_usdc": str(unrealized_total.quantize(Decimal("0.01"))),
-                "pol_balance": str(self._live_pol_balance.quantize(Decimal("0.0001"))),
-                "live_balance_available": self._live_wallet_cash_usdc is not None,
-            },
-            "summary": {
-                "total_events": len(self._events),
-                "total_options": total_options,
-                "tradable_events": tradable_count,
-                "observe_only_events": observe_count,
-                "enabled_strategies": sum(1 for s in strategies if s.enabled),
-                "today_spend_usdc": str(today_spend.quantize(Decimal("0.01"))),
-                "today_trades": today_trades,
-                "open_orders_count": len(open_orders),
-                "open_orders_amount_usdc": str(open_orders_amount.quantize(Decimal("0.01"))),
-                "weather_pass_events": weather_pass_count,
-                "weather_restricted_events": weather_restricted_count,
-            },
-            "reflow": self.reflow_engine.get_status(settings, now_ts),
-            "fast_reaction": self.fast_engine.get_status_snapshot(self.clob_ws.status),
-            "markets": self.get_markets_view(),
-            "candidates": [
-                {
-                    "strategy_id": c.strategy_id,
-                    "strategy_name": c.strategy_name,
-                    "strategy_type": c.strategy_type,
-                    "city": c.city,
-                    "event_id": c.event_id,
-                    "market_id": c.market_id,
-                    "token_id": c.token_id,
-                    "bucket_label": c.bucket_label,
-                    "outcome": c.outcome,
-                    "settlement_state": c.settlement_state,
-                    "best_bid": str(c.best_bid) if c.best_bid is not None else None,
-                    "best_ask": str(c.best_ask) if c.best_ask is not None else None,
-                    "spread": str(c.spread) if c.spread is not None else None,
-                    "ask_depth_usdc": str(c.ask_depth_usdc.quantize(Decimal("0.01"))),
-                    "net_ev_per_usdc": (
-                        str(c.net_ev_per_usdc.quantize(Decimal("0.0001")))
-                        if c.net_ev_per_usdc is not None
-                        else None
-                    ),
-                    "peak_passed": c.peak_passed,
-                    "peak_reasons": list(c.peak_reasons),
-                    "conditions": c.conditions,
-                    "timer": {
-                        "key": c.timer.key,
-                        "status": c.timer.status,
-                        "elapsed_seconds": c.timer.elapsed_seconds,
-                        "target_seconds": c.timer.target_seconds,
-                        "duty_cycle": c.timer.duty_cycle,
-                        "last_passed": c.timer.last_passed,
-                        "started_at": c.timer.started_at,
-                        "remaining_seconds": c.timer.remaining_seconds,
-                        "cooldown_until": c.timer.cooldown_until,
-                    },
-                }
-                for c in self._candidates[:60]
-            ],
-            "positions": enriched_pos,
-            "open_orders": open_orders,
-            "recent_orders": all_orders[:80],
-            "recent_fills": fills,
-            "logs": get_log_ring_buffer().recent(120),
-        }
+        return await self._view_builder.get_dashboard_snapshot()
 
     def get_markets_view(self) -> list[dict[str, Any]]:
-        now_ts = self.clock.now_ts()
-        settings = self.runtime_store.settings
-
-        # Index active candidates by market_id for per-row countdown & condition icons
-        cand_by_market: dict[str, CandidateEvaluation] = {}
-        for c in self._candidates:
-            prev = cand_by_market.get(c.market_id)
-            if prev is None or (
-                c.timer.status in ("TRIGGERED", "TIMING")
-                and prev.timer.status not in ("TRIGGERED", "TIMING")
-            ):
-                cand_by_market[c.market_id] = c
-
-        out: list[dict[str, Any]] = []
-        for ev in self._events:
-            st = ev.verification.station
-            truth = self._truths_by_event.get(ev.event_id)
-            if truth is None and st is not None:
-                readings = self._get_station_readings(st)
-                truth = build_station_daily_truth(
-                    st, readings, target_date=ev.target_date, now_ts=now_ts
-                )
-            summary = self._summaries_by_event.get(ev.event_id) or self._build_event_weather_summary(
-                ev, settings, now_ts
-            )
-
-            city_name = st.city if st else ev.city_hint
-            city_ovr = settings.city_overrides.get(city_name)
-            city_enabled = city_ovr.enabled if city_ovr else True
-            ai_assess = self.ai_sentinel.get_assessment(city_name)
-
-            peak_ok = False
-            peak_msg = ""
-            weather_gate_dict: dict[str, Any] | None = None
-            if st is not None and summary is not None:
-                local_dt = datetime.fromtimestamp(now_ts, tz=ZoneInfo(st.tz_name))
-                p_hr = (
-                    city_ovr.peak_hour
-                    if (city_ovr and city_ovr.peak_hour is not None)
-                    else settings.peak_default_hour
-                )
-                t_hr = (
-                    city_ovr.trough_hour
-                    if (city_ovr and city_ovr.trough_hour is not None)
-                    else settings.trough_default_hour
-                )
-                if ev.category == "highest":
-                    peak_ok, peak_msg = check_peak_condition(
-                        summary=summary,
-                        local_date=local_dt.date(),
-                        mode=settings.peak_check_mode,
-                        peak_hour=p_hr,
-                    )
-                else:
-                    peak_ok, peak_msg = check_trough_condition(
-                        summary=summary,
-                        local_date=local_dt.date(),
-                        mode=settings.trough_check_mode,
-                        trough_hour=t_hr,
-                    )
-                wg = evaluate_weather_risk_gate(
-                    summary=summary,
-                    category=ev.category,
-                    settings=settings,
-                    peak_hour_override=p_hr,
-                    trough_hour_override=t_hr,
-                    ai_decision=ai_assess.decision if ai_assess else None,
-                )
-                weather_gate_dict = {
-                    "can_trade": wg.can_trade,
-                    "should_limit": wg.should_limit,
-                    "max_amount_usdc": str(wg.max_amount_usdc) if wg.max_amount_usdc else None,
-                    "scenario": wg.scenario,
-                    "reason": wg.reason,
-                    "ai_exempted": wg.ai_exempted,
-                    "ai_confirmed_meltdown": wg.ai_confirmed_meltdown,
-                }
-
-            buckets_view: list[dict[str, Any]] = []
-            for m in ev.markets:
-                y_top = self.book_hub.top_of_book(m.yes_token_id)
-                n_top = self.book_hub.top_of_book(m.no_token_id)
-                s_state = (
-                    evaluate_bucket_settlement_state(m.bound, truth, ev.category)
-                    if truth is not None
-                    else "STILL_LIVE"
-                )
-                y_ask = y_top.best_ask if (y_top and y_top.best_ask is not None) else m.gamma_yes_price
-                y_bid = y_top.best_bid if (y_top and y_top.best_bid is not None) else None
-                net_ev = (
-                    m.fee_schedule.net_ev_per_usdc(
-                        win_prob=Decimal("0.992"), fill_price=y_ask, is_maker=False
-                    )
-                    if _ZERO < y_ask < Decimal("1")
-                    else None
-                )
-                cand = cand_by_market.get(m.market_id)
-                buckets_view.append(
-                    {
-                        "market_id": m.market_id,
-                        "question": m.question,
-                        "label": m.bound.label,
-                        "kind": m.bound.kind,
-                        "lo_int": m.bound.lo_int,
-                        "hi_int": m.bound.hi_int,
-                        "unit": m.bound.unit,
-                        "yes_token_id": m.yes_token_id,
-                        "no_token_id": m.no_token_id,
-                        "tick_size": str(m.tick_size),
-                        "min_order_size": str(m.min_order_size),
-                        "fees_enabled": m.fee_schedule.fees_enabled,
-                        "settlement_state": s_state,
-                        "yes_best_bid": str(y_bid) if y_bid is not None else None,
-                        "yes_best_ask": str(y_ask) if y_ask is not None else None,
-                        "no_best_bid": (
-                            str(n_top.best_bid) if (n_top and n_top.best_bid is not None) else None
-                        ),
-                        "no_best_ask": (
-                            str(n_top.best_ask) if (n_top and n_top.best_ask is not None) else None
-                        ),
-                        "spread": str(y_top.spread) if (y_top and y_top.spread is not None) else None,
-                        "ask_depth_usdc": (
-                            str(y_top.ask_depth_usdc.quantize(Decimal("0.01"))) if y_top else "0"
-                        ),
-                        "bid_depth_usdc": (
-                            str(y_top.bid_depth_usdc.quantize(Decimal("0.01"))) if y_top else "0"
-                        ),
-                        "net_ev_per_usdc": (
-                            str(net_ev.quantize(Decimal("0.0001"))) if net_ev is not None else None
-                        ),
-                        "closed": m.closed,
-                        "conditions": cand.conditions if cand else None,
-                        "timer": (
-                            {
-                                "status": cand.timer.status,
-                                "elapsed_seconds": cand.timer.elapsed_seconds,
-                                "target_seconds": cand.timer.target_seconds,
-                                "started_at": cand.timer.started_at,
-                                "remaining_seconds": cand.timer.remaining_seconds,
-                                "cooldown_until": cand.timer.cooldown_until,
-                            }
-                            if cand
-                            else None
-                        ),
-                    }
-                )
-
-            local_time_str = ""
-            if st is not None:
-                local_time_str = (
-                    self.clock.now_utc().astimezone(ZoneInfo(st.tz_name)).strftime("%Y-%m-%d %H:%M")
-                )
-
-            out.append(
-                {
-                    "event_id": ev.event_id,
-                    "slug": ev.slug,
-                    "title": ev.title,
-                    "category": ev.category,
-                    "city": city_name,
-                    "name_cn": st.name_cn if st else "",
-                    "city_enabled": city_enabled,
-                    "target_date": ev.target_date.isoformat(),
-                    "local_time": local_time_str,
-                    "tradability": ev.verification.tradability,
-                    "is_tradable": ev.is_tradable,
-                    "observe_only_reason": ev.observe_only_reason,
-                    "icao": ev.verification.extracted_icao or (st.icao if st else ""),
-                    "source_type": ev.verification.resolved_source_type,
-                    "resolution_source": ev.resolution_source,
-                    "partition_valid": ev.partition.is_valid,
-                    "partition_reason": ev.partition.reason,
-                    "peak_passed": peak_ok,
-                    "peak_reason": peak_msg,
-                    "weather_summary": (
-                        {
-                            "current_temp_c": (
-                                str(summary.current_temp_c) if summary.current_temp_c is not None else None
-                            ),
-                            "today_max_c": (
-                                str(summary.today_max_c) if summary.today_max_c is not None else None
-                            ),
-                            "today_min_c": (
-                                str(summary.today_min_c) if summary.today_min_c is not None else None
-                            ),
-                            "max_temp_hour": summary.max_temp_hour,
-                            "min_temp_hour": summary.min_temp_hour,
-                            "today_max_precip_prob": str(summary.today_max_precip_prob),
-                            "today_total_precip_mm": str(summary.today_total_precip_mm),
-                            "weather_risk_level": summary.weather_risk_level,
-                            "is_severe_storm": summary.is_severe_storm,
-                        }
-                        if summary
-                        else None
-                    ),
-                    "weather_gate": weather_gate_dict,
-                    "ai_sentinel": (
-                        {
-                            "verdict": ai_assess.verdict,
-                            "decision": ai_assess.decision,
-                            "reason": ai_assess.reason,
-                        }
-                        if ai_assess
-                        else None
-                    ),
-                    "truth": (
-                        {
-                            "obs_count": truth.obs_count,
-                            "latest_temp_int": (
-                                truth.latest_reading.settlement_temp_int
-                                if truth.latest_reading
-                                else None
-                            ),
-                            "latest_temp_c": (
-                                str(truth.latest_reading.temp_c) if truth.latest_reading else None
-                            ),
-                            "precision_grade": (
-                                truth.latest_reading.precision_grade if truth.latest_reading else None
-                            ),
-                            "max_lower_bound": truth.max_lower_bound,
-                            "max_upper_bound": truth.max_upper_bound,
-                            "min_lower_bound": truth.min_lower_bound,
-                            "min_upper_bound": truth.min_upper_bound,
-                            "is_fresh": truth.is_fresh,
-                            "report_age_seconds": (
-                                int(truth.report_age_seconds)
-                                if truth.report_age_seconds is not None
-                                else None
-                            ),
-                            "raw_metar": truth.latest_reading.raw_metar if truth.latest_reading else "",
-                        }
-                        if truth
-                        else None
-                    ),
-                    "markets": buckets_view,
-                }
-            )
-        return out
+        return self._view_builder.get_markets_view()
 
     def get_stations_view(self, city: str | None = None) -> list[dict[str, Any]]:
-        now_ts = self.clock.now_ts()
-        settings = self.runtime_store.settings
-        stations = list_all_stations()
-        if city:
-            stations = [s for s in stations if s.city.lower() == city.lower()]
-
-        active_cities = {
-            ev.verification.station.city
-            for ev in self._events
-            if ev.verification.station is not None
-        }
-
-        out: list[dict[str, Any]] = []
-        for st in stations:
-            tz = ZoneInfo(st.tz_name)
-            local_dt = self.clock.now_utc().astimezone(tz)
-            readings = self._get_station_readings(st)
-            truth = build_station_daily_truth(st, readings, target_date=local_dt.date(), now_ts=now_ts)
-            fc = self.open_meteo.get_cached(st.city)
-            updated_ts, is_stale, is_fallback = self.open_meteo.get_cache_meta(st.city, now_ts)
-            sunset_h = self.open_meteo.get_sunset_hour(st.city, local_dt.date())
-            tr_min, tr_max = self.open_meteo.get_tracked_extremes(st.city, local_dt.date())
-            summary = build_city_weather_summary(
-                station=st,
-                forecast=fc,
-                target_date=local_dt.date(),
-                now_ts=now_ts,
-                peak_tolerance_deg=settings.peak_tolerance_deg,
-                trough_tolerance_deg=settings.trough_tolerance_deg,
-                prob_threshold=settings.weather_risk_prob_threshold,
-                sunset_hour=sunset_h,
-                updated_ts=updated_ts,
-                is_stale=is_stale,
-                is_fallback=is_fallback,
-                tracked_observed_max_c=tr_max,
-                tracked_observed_min_c=tr_min,
-            )
-            entry = self._get_station_cache_entry(st)
-            ovr = settings.city_overrides.get(st.city)
-            policy = station_tradable_policy(st)
-
-            sample_bound = None
-            for ev in self._events:
-                if ev.verification.station and ev.verification.station.city == st.city and ev.markets:
-                    sample_bound = ev.markets[len(ev.markets) // 2].bound
-                    break
-
-            peak_preview: dict[str, Any] | None = None
-            if sample_bound is not None and policy != "OBSERVE_ONLY":
-                pk = evaluate_peak_pass(
-                    station=st,
-                    truth=truth,
-                    forecast=fc,
-                    now_ts=now_ts,
-                    category="highest",
-                    target_bound=sample_bound,
-                    hard_min_peak_minute_override=ovr.hard_min_peak_minute if ovr else None,
-                )
-                peak_preview = {
-                    "passed": pk.passed,
-                    "reasons": list(pk.reasons),
-                    "bias_c": str(pk.bias_c),
-                    "severe_storm_blocked": pk.severe_storm_blocked,
-                }
-
-            day_fc = [
-                {
-                    "ts": p.ts,
-                    "local_hour": self.clock.now_utc().fromtimestamp(p.ts, tz=tz).strftime("%H:%M"),
-                    "temp_c": str(p.temp_c),
-                    "precip_prob": str(p.precip_prob),
-                    "precip_mm": str(p.precip_mm),
-                    "weather_code": p.weather_code,
-                    "shortwave_radiation": str(p.shortwave_radiation),
-                }
-                for p in fc
-                if self.clock.now_utc().fromtimestamp(p.ts, tz=tz).date() == local_dt.date()
-            ]
-            ai = self.ai_sentinel.get_assessment(st.city)
-            p_hr = ovr.peak_hour if (ovr and ovr.peak_hour is not None) else settings.peak_default_hour
-            t_hr = ovr.trough_hour if (ovr and ovr.trough_hour is not None) else settings.trough_default_hour
-            peak_ok, peak_msg = check_peak_condition(
-                summary=summary,
-                local_date=local_dt.date(),
-                mode=settings.peak_check_mode,
-                peak_hour=p_hr,
-            )
-
-            # Bias vs model current temp
-            bias_c: Decimal | None = None
-            bias_level = "LOW"
-            if truth.latest_reading is not None and summary.current_temp_c is not None:
-                bias_c = (truth.latest_reading.temp_c - summary.current_temp_c).quantize(
-                    Decimal("0.1")
-                )
-                abs_b = abs(bias_c)
-                bias_level = "HIGH" if abs_b > Decimal("1.5") else ("MEDIUM" if abs_b > Decimal("0.5") else "LOW")
-
-            out.append(
-                {
-                    "city": st.city,
-                    "name_cn": st.name_cn,
-                    "station_name": st.station_name,
-                    "icao": st.icao,
-                    "source_type": st.source_type,
-                    "tradable_policy": policy,
-                    "resolution_url": st.resolution_url,
-                    "tz_name": st.tz_name,
-                    "local_time": local_dt.strftime("%Y-%m-%d %H:%M"),
-                    "lat": st.lat,
-                    "lon": st.lon,
-                    "elevation_m": st.elevation_m,
-                    "unit": st.unit,
-                    "schedule_type": st.schedule_type,
-                    "is_active_market": st.city in active_cities,
-                    "hard_min_peak_minute": (
-                        ovr.hard_min_peak_minute
-                        if (ovr and ovr.hard_min_peak_minute is not None)
-                        else st.hard_min_peak_minute
-                    ),
-                    "peak_hour": p_hr,
-                    "trough_hour": t_hr,
-                    "enabled": ovr.enabled if ovr else True,
-                    "daily_cap_usdc": (
-                        str(ovr.daily_cap_usdc)
-                        if (ovr and ovr.daily_cap_usdc is not None)
-                        else str(settings.default_city_daily_cap_usdc)
-                    ),
-                    "next_poll_in_seconds": max(0, int(entry.expires_ts - now_ts)) if entry else 0,
-                    "last_error": entry.last_error if entry else "",
-                    "weather_summary": {
-                        "current_temp_c": (
-                            str(summary.current_temp_c) if summary.current_temp_c is not None else None
-                        ),
-                        "today_max_c": (
-                            str(summary.today_max_c) if summary.today_max_c is not None else None
-                        ),
-                        "today_min_c": (
-                            str(summary.today_min_c) if summary.today_min_c is not None else None
-                        ),
-                        "max_temp_hour": summary.max_temp_hour,
-                        "min_temp_hour": summary.min_temp_hour,
-                        "sunset_hour": summary.sunset_hour,
-                        "today_max_precip_prob": str(summary.today_max_precip_prob),
-                        "today_total_precip_mm": str(summary.today_total_precip_mm),
-                        "weather_risk_level": summary.weather_risk_level,
-                        "peak_passed": peak_ok,
-                        "peak_reason": peak_msg,
-                        "bias_c": str(bias_c) if bias_c is not None else None,
-                        "bias_level": bias_level,
-                    },
-                    "truth": {
-                        "obs_count": truth.obs_count,
-                        "latest_temp_int": (
-                            truth.latest_reading.settlement_temp_int if truth.latest_reading else None
-                        ),
-                        "latest_temp_c": (
-                            str(truth.latest_reading.temp_c) if truth.latest_reading else None
-                        ),
-                        "precision_grade": (
-                            truth.latest_reading.precision_grade if truth.latest_reading else None
-                        ),
-                        "max_lower_bound": truth.max_lower_bound,
-                        "max_upper_bound": truth.max_upper_bound,
-                        "min_lower_bound": truth.min_lower_bound,
-                        "min_upper_bound": truth.min_upper_bound,
-                        "is_fresh": truth.is_fresh,
-                        "report_age_seconds": (
-                            int(truth.report_age_seconds)
-                            if truth.report_age_seconds is not None
-                            else None
-                        ),
-                        "raw_metar": truth.latest_reading.raw_metar if truth.latest_reading else "",
-                    },
-                    "peak_preview": peak_preview,
-                    "ai_sentinel": (
-                        {
-                            "verdict": ai.verdict,
-                            "decision": ai.decision,
-                            "confidence": ai.confidence,
-                            "risk_type": ai.risk_type,
-                            "reason": ai.reason,
-                        }
-                        if ai
-                        else None
-                    ),
-                    "hourly_forecast": day_fc,
-                }
-            )
-        return out
+        return self._view_builder.get_stations_view(city=city)

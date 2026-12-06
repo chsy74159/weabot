@@ -254,13 +254,27 @@ async def test_reflow_engine_anti_deadlock_cooldown_and_manual_force() -> None:
     )
     reflow = ReflowEngine(book_hub=hub)
 
-    # Cash == 0.0 does NOT trigger low_balance (original guard)
+    # Cash == None (fail-closed) does NOT trigger low_balance even with open positions
+    intents_none, _ = await reflow.check_and_build_intents(
+        positions=[pos], events_by_id={"ev_ref": ev}, settings=cfg, wallet_cash_usdc=None, now_ts=1000.0
+    )
+    assert intents_none == []
+
+    # Cash == 0.0 with empty positions does NOT trigger low_balance (avoids empty/unfunded loop)
+    intents_empty, _ = await reflow.check_and_build_intents(
+        positions=[], events_by_id={"ev_ref": ev}, settings=cfg, wallet_cash_usdc=Decimal("0"), now_ts=1000.0
+    )
+    assert intents_empty == []
+
+    # Cash == 0.0 with open positions DOES trigger low_balance
     intents0, _ = await reflow.check_and_build_intents(
         positions=[pos], events_by_id={"ev_ref": ev}, settings=cfg, wallet_cash_usdc=Decimal("0"), now_ts=1000.0
     )
-    assert intents0 == []
+    assert len(intents0) == 1
+    assert intents0[0].side == "SELL"
 
-    # Cash == 5.0 (< 10.0) triggers reflow and stamps 1800s cooldown
+    # Fresh engine: Cash == 5.0 (< 10.0) triggers reflow and stamps 1800s cooldown
+    reflow = ReflowEngine(book_hub=hub)
     intents1, _ = await reflow.check_and_build_intents(
         positions=[pos], events_by_id={"ev_ref": ev}, settings=cfg, wallet_cash_usdc=Decimal("5"), now_ts=1000.0
     )

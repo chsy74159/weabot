@@ -111,6 +111,16 @@ class SimulatedBookGateway:
                 error_msg="Replay SELL: no bid liquidity above limit_price",
                 raw_status="unmatched",
             )
+        if intent.order_kind == "MARKET_FOK" and sold < intent.shares:
+            return ClobSubmitResult(
+                mapped_state="FAILED_FINAL",
+                clob_order_id=None,
+                order_hash=order_hash,
+                filled_shares=_ZERO,
+                avg_fill_price=_ZERO,
+                error_msg="Replay FOK SELL: insufficient bid depth for full share fill",
+                raw_status="unmatched",
+            )
         return ClobSubmitResult(
             mapped_state="FILLED",
             clob_order_id=sim_id,
@@ -215,20 +225,31 @@ class ReplayHarness:
             if top is None:
                 continue
             lim_p = Decimal(str(ord_row["limit_price"]))
-            if ord_row["side"] == "BUY" and top.best_ask is not None and top.best_ask <= lim_p:
-                shares = Decimal(str(ord_row["shares_requested"]))
-                fs = fee_map.get(ord_row["market_id"], FeeSchedule())
-                fee = fs.total_fee_usdc(shares, lim_p, is_maker=bool(ord_row["post_only"]))
-                await self.ledger.apply_fill(
-                    order_id=ord_row["order_id"],
-                    cumulative_filled_shares=shares,
-                    fill_price=lim_p,
-                    fee_schedule=fs,
-                    is_maker=bool(ord_row["post_only"]),
-                    is_final=True,
-                    now_ts=now_ts,
-                )
-                self.virtual_cash_usdc -= shares * lim_p + fee
+            side = ord_row["side"]
+            can_fill = (
+                (side == "BUY" and top.best_ask is not None and top.best_ask <= lim_p)
+                or (side == "SELL" and top.best_bid is not None and top.best_bid >= lim_p)
+            )
+            if not can_fill:
+                continue
+            shares = Decimal(str(ord_row["shares_requested"]))
+            fs = fee_map.get(ord_row["market_id"], FeeSchedule())
+            is_maker = bool(ord_row["post_only"])
+            delta = await self.ledger.apply_fill(
+                order_id=ord_row["order_id"],
+                cumulative_filled_shares=shares,
+                fill_price=lim_p,
+                fee_schedule=fs,
+                is_maker=is_maker,
+                is_final=True,
+                now_ts=now_ts,
+            )
+            if delta > _ZERO:
+                fee = fs.total_fee_usdc(delta, lim_p, is_maker=is_maker)
+                if side == "BUY":
+                    self.virtual_cash_usdc -= delta * lim_p + fee
+                else:
+                    self.virtual_cash_usdc += delta * lim_p - fee
 
     async def run(
         self,

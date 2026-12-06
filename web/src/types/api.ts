@@ -149,11 +149,17 @@ export interface FillRecord {
   order_id: string;
   token_id: string;
   side: 'BUY' | 'SELL';
-  outcome: 'YES' | 'NO';
+  outcome?: 'YES' | 'NO';
   shares: string;
   price: string;
+  usdc_amount?: string;
   fee_usdc: string;
-  filled_ts: number;
+  ts: number;
+  filled_ts?: number;
+  city?: string;
+  bucket_label?: string;
+  strategy_type?: string;
+  station_local_date?: string;
 }
 
 export interface LogEntry {
@@ -368,6 +374,7 @@ export interface StationView {
   trough_hour?: number;
   enabled: boolean;
   daily_cap_usdc: string;
+  daily_cap_override_usdc?: string | null;
   next_poll_in_seconds: number;
   last_error: string;
   weather_summary?: {

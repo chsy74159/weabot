@@ -115,8 +115,16 @@ def evaluate_low_temp_eliminator(
     s_state = evaluate_bucket_settlement_state(elim_market.bound, truth, event.category)
     reasons: list[str] = []
 
+    cond_book_fresh = not (yes_top.updated_ts > 0 and (now_ts - yes_top.updated_ts) > 120.0)
+    if not cond_book_fresh:
+        reasons.append("订单簿行情已过期")
+
+    no_locked = s_state == "ELIMINATED" and truth.is_fresh
+
     # 1. Time / elimination condition
-    if event.category == "highest":
+    if no_locked:
+        cond_peak, peak_msg = True, "METAR 实测已淘汰该排除档，NO 确认锁定"
+    elif event.category == "highest":
         is_high_period = (
             11 <= summary.local_hour <= 22
             or summary.local_hour >= max(0, peak_hour_cfg - 3)
@@ -148,22 +156,20 @@ def evaluate_low_temp_eliminator(
         reasons.append(peak_msg)
 
     # Optional METAR hard gate
-    if eff_settings.metar_hard_gate_enabled:
-        no_locked = s_state == "ELIMINATED" and truth.is_fresh
-        if not no_locked:
-            metar_gate = evaluate_peak_pass(
-                station=station,
-                truth=truth,
-                forecast=forecast,
-                now_ts=now_ts,
-                category=event.category,
-                target_bound=elim_market.bound,
-                hard_min_peak_minute_override=hard_min_peak_minute_override,
-                hard_min_trough_minute_override=hard_min_trough_minute_override,
-            )
-            if not metar_gate.passed:
-                cond_peak = False
-                reasons.extend(metar_gate.reasons)
+    if eff_settings.metar_hard_gate_enabled and not no_locked:
+        metar_gate = evaluate_peak_pass(
+            station=station,
+            truth=truth,
+            forecast=forecast,
+            now_ts=now_ts,
+            category=event.category,
+            target_bound=elim_market.bound,
+            hard_min_peak_minute_override=hard_min_peak_minute_override,
+            hard_min_trough_minute_override=hard_min_trough_minute_override,
+        )
+        if not metar_gate.passed:
+            cond_peak = False
+            reasons.extend(metar_gate.reasons)
 
     # 2. Weather risk gate (respects weather_risk_restrict_no / low_weather_risk_restrict_no)
     weather_gate = evaluate_weather_risk_gate(
@@ -195,22 +201,24 @@ def evaluate_low_temp_eliminator(
     )
     cond_price = (
         strategy.min_price <= yes_top.best_ask <= strategy.max_price
+        and yes_top.best_ask < Decimal("0.50")
+        and no_ask >= Decimal("0.50")
         and bid_ok
         and no_ask <= strategy.no_max_price
     )
     if not cond_price:
         reasons.append(
-            f"YES卖一={yes_top.best_ask:.3f} (区间[{strategy.min_price},{strategy.max_price}]) 或 NO买价={no_ask:.3f} > {strategy.no_max_price}"
+            f"YES卖一={yes_top.best_ask:.3f} (区间[{strategy.min_price},{strategy.max_price}], 需<0.50) 或 NO买价={no_ask:.3f} (需>=0.50且<={strategy.no_max_price})"
         )
 
     cond_spread = strategy.min_spread <= yes_top.spread <= strategy.max_spread
     if not cond_spread:
         reasons.append(f"点差 {yes_top.spread:.4f} 超出 [{strategy.min_spread}, {strategy.max_spread}]")
 
-    # 4. Liquidity (original effective depth formula)
+    # 4. Liquidity (strictly USDC depth, never raw shares)
     no_depth_usdc = (yes_top.best_bid_size * (_ONE - yes_top.best_bid)).quantize(Decimal("0.01"))
     no_book_depth = no_top.ask_depth_usdc if no_top is not None else Decimal("0")
-    effective_depth = max(yes_top.bid_depth_usdc, no_depth_usdc, yes_top.best_bid_size, no_book_depth)
+    effective_depth = max(yes_top.bid_depth_usdc, no_depth_usdc, no_book_depth)
     cond_solid, solid_msg = check_bid_solidity(strategy, yes_top)
     cond_liquidity = effective_depth >= strategy.min_ask_depth_usdc and cond_solid
     if effective_depth < strategy.min_ask_depth_usdc:
@@ -218,11 +226,16 @@ def evaluate_low_temp_eliminator(
     if not cond_solid:
         reasons.append(solid_msg)
 
+    live_max_p = min(
+        strategy.no_max_price,
+        min(_ONE, quantize_price_to_tick(no_ask + eff_settings.max_slippage, elim_market.tick_size)),
+    )
+
     # 5. Optional Net EV
     win_prob = Decimal("0.998") if s_state == "ELIMINATED" else Decimal("0.992")
     net_ev = elim_market.fee_schedule.net_ev_per_usdc(
         win_prob=win_prob,
-        fill_price=no_ask,
+        fill_price=live_max_p,
         is_maker=False,
     )
     cond_ev = (
@@ -234,13 +247,14 @@ def evaluate_low_temp_eliminator(
         reasons.append(f"NO 费后净 EV {net_ev:.4f} < {strategy.min_net_ev_per_usdc}")
 
     weather_cap = weather_gate.max_amount_usdc if weather_gate.should_limit else None
-    order_amount, shares = compute_order_sizing(strategy, no_ask, max_usdc_cap=weather_cap)
+    order_amount, shares = compute_order_sizing(strategy, live_max_p, max_usdc_cap=weather_cap)
     cond_min_shares = shares >= elim_market.min_order_size and order_amount >= Decimal("1")
     if not cond_min_shares:
         reasons.append(f"下单份额 {shares} < 最小要求 {elim_market.min_order_size}")
 
     cond_passed = (
-        cond_peak
+        cond_book_fresh
+        and cond_peak
         and cond_weather_ok
         and cond_price
         and cond_spread
@@ -251,7 +265,7 @@ def evaluate_low_temp_eliminator(
 
     eff_sustain = (
         0
-        if (eff_settings.metar_hard_gate_enabled and s_state == "ELIMINATED" and truth.is_fresh)
+        if (eff_settings.metar_hard_gate_enabled and no_locked)
         else strategy.sustain_seconds
     )
     t_snap = timer.record(
@@ -266,10 +280,6 @@ def evaluate_low_temp_eliminator(
     if t_snap.status == "TRIGGERED":
         slot = int(now_ts // max(60, strategy.sustain_seconds or 60))
         order_kind = "MARKET_FOK" if strategy.taker_order_type == "FOK" else "MARKET_IOC"
-        live_max_p = min(
-            strategy.no_max_price,
-            min(_ONE, quantize_price_to_tick(no_ask + eff_settings.max_slippage, elim_market.tick_size)),
-        )
         intent = OrderIntent(
             idempotency_key=f"{strategy.id}:{elim_market.no_token_id}:BUY:{slot}",
             strategy_id=strategy.id,

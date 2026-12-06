@@ -2,41 +2,5 @@
 setlocal EnableExtensions
 
 cd /d "%~dp0"
-set "APP_PORT=8001"
-if exist "%~dp0.env" (
-    for /f "usebackq tokens=1,* delims==" %%A in ("%~dp0.env") do (
-        if /I "%%A"=="PORT" if not "%%B"=="" set "APP_PORT=%%B"
-    )
-)
-
-echo [Weabot] Stopping processes on port %APP_PORT% or running weabot.cli ...
-powershell -NoProfile -Command "$stopped = 0; $conns = Get-NetTCPConnection -LocalPort %APP_PORT% -State Listen -ErrorAction SilentlyContinue; foreach ($c in $conns) { Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue; $stopped++ }; Get-CimInstance Win32_Process | Where-Object { @echo off
-setlocal EnableExtensions
-
-cd /d "%~dp0"
-set "APP_PORT=8001"
-if exist "%~dp0.env" (
-    for /f "usebackq tokens=1,* delims==" %%A in ("%~dp0.env") do (
-        if /I "%%A"=="PORT" if not "%%B"=="" set "APP_PORT=%%B"
-    )
-)
-
-echo [Weabot] Stopping processes on port %APP_PORT% or running weabot.cli ...
-powershell -NoProfile -Command "$stopped = 0; $conns = Get-NetTCPConnection -LocalPort %APP_PORT% -State Listen -ErrorAction SilentlyContinue; foreach ($c in $conns) { Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue; $stopped++ }; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*weabot.cli*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $stopped++ }; if ($stopped -gt 0) { Write-Host ('[Weabot] Stopped ' + $stopped + ' process(es).') -ForegroundColor Green } else { Write-Host '[Weabot] No running Weabot service found.' -ForegroundColor Yellow }"
-pause
-.Name -like 'python*' -and @echo off
-setlocal EnableExtensions
-
-cd /d "%~dp0"
-set "APP_PORT=8001"
-if exist "%~dp0.env" (
-    for /f "usebackq tokens=1,* delims==" %%A in ("%~dp0.env") do (
-        if /I "%%A"=="PORT" if not "%%B"=="" set "APP_PORT=%%B"
-    )
-)
-
-echo [Weabot] Stopping processes on port %APP_PORT% or running weabot.cli ...
-powershell -NoProfile -Command "$stopped = 0; $conns = Get-NetTCPConnection -LocalPort %APP_PORT% -State Listen -ErrorAction SilentlyContinue; foreach ($c in $conns) { Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue; $stopped++ }; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*weabot.cli*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $stopped++ }; if ($stopped -gt 0) { Write-Host ('[Weabot] Stopped ' + $stopped + ' process(es).') -ForegroundColor Green } else { Write-Host '[Weabot] No running Weabot service found.' -ForegroundColor Yellow }"
-pause
-.CommandLine -like '*weabot.cli*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $stopped++ }; if ($stopped -gt 0) { Write-Host ('[Weabot] Stopped ' + $stopped + ' process(es).') -ForegroundColor Green } else { Write-Host '[Weabot] No running Weabot service found.' -ForegroundColor Yellow }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$appPort = 8001; $envPath = Join-Path '%~dp0' '.env'; if (Test-Path $envPath) { foreach ($line in (Get-Content -Path $envPath -ErrorAction SilentlyContinue)) { if ($line -match '^\s*PORT\s*=\s*(.+?)\s*(?:#.*)?$') { $raw = $Matches[1].Trim().Trim('\"').Trim('''').Trim(); if ($raw -match '^\d{1,5}$') { $p = [int]$raw; if ($p -ge 1 -and $p -le 65535) { $appPort = $p } } } } }; Write-Host ('[Weabot] Stopping processes on port ' + $appPort + ' or running weabot.cli ...'); $targetPids = New-Object 'System.Collections.Generic.HashSet[int]'; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -like '*weabot.cli*' } | ForEach-Object { [void]$targetPids.Add([int]$_.ProcessId) }; $conns = Get-NetTCPConnection -LocalPort $appPort -State Listen -ErrorAction SilentlyContinue; foreach ($c in $conns) { $ownerPid = [int]$c.OwningProcess; if ($ownerPid -le 0 -or $ownerPid -eq $PID) { continue }; $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue; if ($proc -and ($proc.ProcessName -like 'python*' -or $proc.ProcessName -like 'weabot*')) { [void]$targetPids.Add($ownerPid) } }; $stopped = 0; foreach ($tp in $targetPids) { try { Stop-Process -Id $tp -Force -ErrorAction Stop; $stopped++ } catch {} }; if ($stopped -gt 0) { Write-Host ('[Weabot] Stopped ' + $stopped + ' process(es).') -ForegroundColor Green } else { Write-Host '[Weabot] No running Weabot service found.' -ForegroundColor Yellow }"
 pause

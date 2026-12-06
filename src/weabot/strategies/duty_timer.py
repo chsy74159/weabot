@@ -34,13 +34,13 @@ class DebounceSustainTimer:
         self._start_ts: dict[str, float] = {}
         self._unmet_since: dict[str, float] = {}
         self._cooldown_until: dict[str, float] = {}
-        self._last_seen: dict[str, float] = {}
+        self._last_seen_ts: dict[str, float] = {}
 
     def set_cooldown(self, key: str, *, now_ts: float, seconds: float) -> None:
         self._start_ts.pop(key, None)
         self._unmet_since.pop(key, None)
         self._cooldown_until[key] = now_ts + float(seconds)
-        self._last_seen[key] = now_ts
+        self._last_seen_ts[key] = now_ts
 
     def get_cooldown_until(self, key: str, now_ts: float) -> float | None:
         cd = self._cooldown_until.get(key)
@@ -59,7 +59,11 @@ class DebounceSustainTimer:
         sustain_seconds: int,
         required_ratio: Decimal = Decimal("0.95"),  # noqa: ARG002
     ) -> TimerSnapshot:
-        self._last_seen[key] = now_ts
+        prev_seen = self._last_seen_ts.get(key)
+        if prev_seen is not None and (now_ts - prev_seen) > self._grace_seconds:
+            self._start_ts.pop(key, None)
+            self._unmet_since.pop(key, None)
+        self._last_seen_ts[key] = now_ts
 
         cd = self.get_cooldown_until(key, now_ts)
         if cd is not None:
@@ -149,12 +153,20 @@ class DebounceSustainTimer:
         self._start_ts.pop(key, None)
         self._unmet_since.pop(key, None)
         self._cooldown_until.pop(key, None)
-        self._last_seen.pop(key, None)
+        self._last_seen_ts.pop(key, None)
 
     def prune_stale(self, now_ts: float, max_idle_seconds: float = 3600.0) -> None:
-        stale = [k for k, ts in self._last_seen.items() if (now_ts - ts) > max_idle_seconds]
+        expired_cd = [k for k, cd in self._cooldown_until.items() if cd <= now_ts]
+        for k in expired_cd:
+            self._cooldown_until.pop(k, None)
+        stale = [k for k, ts in self._last_seen_ts.items() if (now_ts - ts) > max_idle_seconds]
         for k in stale:
-            self.clear(k)
+            if k not in self._cooldown_until:
+                self.clear(k)
+            else:
+                self._start_ts.pop(k, None)
+                self._unmet_since.pop(k, None)
+                self._last_seen_ts.pop(k, None)
 
 
 class RollingDutyCycleTimer:
@@ -164,10 +176,12 @@ class RollingDutyCycleTimer:
         self._samples: dict[str, deque[TimerSample]] = {}
         self._first_pass_ts: dict[str, float] = {}
         self._cooldown_until: dict[str, float] = {}
+        self._last_seen_ts: dict[str, float] = {}
 
     def set_cooldown(self, key: str, *, now_ts: float, seconds: float) -> None:
         self.clear(key)
         self._cooldown_until[key] = now_ts + float(seconds)
+        self._last_seen_ts[key] = now_ts
 
     def get_cooldown_until(self, key: str, now_ts: float) -> float | None:
         cd = self._cooldown_until.get(key)
@@ -186,6 +200,13 @@ class RollingDutyCycleTimer:
         sustain_seconds: int,
         required_ratio: Decimal,
     ) -> TimerSnapshot:
+        prev_seen = self._last_seen_ts.get(key)
+        allowed_gap = max(15.0, float(sustain_seconds) * (1.0 - float(required_ratio)))
+        if prev_seen is not None and (now_ts - prev_seen) > allowed_gap:
+            self._first_pass_ts.pop(key, None)
+            self._samples.pop(key, None)
+        self._last_seen_ts[key] = now_ts
+
         cd = self.get_cooldown_until(key, now_ts)
         if cd is not None:
             return TimerSnapshot(
@@ -211,11 +232,13 @@ class RollingDutyCycleTimer:
             )
 
         q = self._samples.setdefault(key, deque())
-        q.append(TimerSample(ts=now_ts, passed=passed))
-
         cutoff = now_ts - float(sustain_seconds)
         while q and q[0].ts < cutoff:
             q.popleft()
+        if not q:
+            self._first_pass_ts.pop(key, None)
+
+        q.append(TimerSample(ts=now_ts, passed=passed))
 
         if passed and key not in self._first_pass_ts:
             self._first_pass_ts[key] = now_ts
@@ -248,6 +271,7 @@ class RollingDutyCycleTimer:
         remaining = max(0.0, float(sustain_seconds) - elapsed)
         triggered = (
             passed
+            and len(q) >= 2
             and elapsed >= float(sustain_seconds)
             and Decimal(str(ratio)) >= required_ratio
         )
@@ -266,12 +290,26 @@ class RollingDutyCycleTimer:
         self._samples.pop(key, None)
         self._first_pass_ts.pop(key, None)
         self._cooldown_until.pop(key, None)
+        self._last_seen_ts.pop(key, None)
 
     def prune_stale(self, now_ts: float, max_idle_seconds: float = 3600.0) -> None:
+        expired_cd = [k for k, cd in self._cooldown_until.items() if cd <= now_ts]
+        for k in expired_cd:
+            self._cooldown_until.pop(k, None)
+
         stale_keys = [
             k
-            for k, q in self._samples.items()
-            if not q or (now_ts - q[-1].ts) > max_idle_seconds
+            for k in set(self._samples.keys()) | set(self._last_seen_ts.keys())
+            if (k in self._last_seen_ts and (now_ts - self._last_seen_ts[k]) > max_idle_seconds)
+            or (
+                k in self._samples
+                and (not self._samples[k] or (now_ts - self._samples[k][-1].ts) > max_idle_seconds)
+            )
         ]
         for k in stale_keys:
-            self.clear(k)
+            if k not in self._cooldown_until:
+                self.clear(k)
+            else:
+                self._samples.pop(k, None)
+                self._first_pass_ts.pop(k, None)
+                self._last_seen_ts.pop(k, None)

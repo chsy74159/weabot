@@ -1,25 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import {
-  ChevronDown,
-  ChevronUp,
-  Copy,
-  Flame,
-  Plus,
-  Save,
-  ShieldAlert,
-  Snowflake,
-  Trash2,
-} from 'lucide-react';
+import { Copy, Flame, Plus, Save, Snowflake, Trash2 } from 'lucide-react';
 import type {
-  PeakCheckMode,
   RepricePolicy,
   RuntimeSettingsData,
   StrategyConfig,
   StrategyType,
-  WeatherRiskAction,
 } from '../types/api';
 import { api } from '../lib/apiClient';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { HighTempRiskPanel } from '../components/strategies/HighTempRiskPanel';
+import { LowTempRiskPanel } from '../components/strategies/LowTempRiskPanel';
+import { AdvancedRiskPanel } from '../components/strategies/AdvancedRiskPanel';
 
 interface StrategiesPageProps {
   onToast: (msg: string, isError?: boolean) => void;
@@ -93,9 +84,12 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
   const [runtime, setRuntime] = useState<RuntimeSettingsData | null>(null);
   const [form, setForm] = useState<StrategyConfig>(() => makeBlankStrategy('highest'));
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<StrategyConfig | null>(null);
+
+  const updateRuntime = (patch: Partial<RuntimeSettingsData>) => {
+    setRuntime((prev) => (prev ? { ...prev, ...patch } : prev));
+  };
 
   const loadAll = async () => {
     try {
@@ -129,7 +123,7 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
     try {
       const payload: StrategyConfig = {
         ...form,
-        market_category: subTab,
+        market_category: form.market_category || subTab,
         post_only: form.strict_maker,
         min_bid2_support: form.min_bid2_price,
       };
@@ -316,7 +310,10 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                   setForm(
                     editingId
                       ? { ...form, strategy_type: nextType }
-                      : makeBlankStrategy(subTab, nextType),
+                      : {
+                          ...makeBlankStrategy(subTab, nextType),
+                          market_category: form.market_category,
+                        },
                   );
                 }}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
@@ -326,6 +323,24 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                 <option value="low_temp_no">
                   排除档买 NO ({subTab === 'highest' ? '最低温档' : '最高温档'})
                 </option>
+              </select>
+            </div>
+
+            <div className="col-span-2">
+              <label className="block text-slate-400 mb-1">适用盘口类别</label>
+              <select
+                value={form.market_category}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    market_category: e.target.value as 'highest' | 'lowest' | 'both',
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              >
+                <option value="highest">仅高温盘 (highest)</option>
+                <option value="lowest">仅低温盘 (lowest)</option>
+                <option value="both">高/低温通用 (both)</option>
               </select>
             </div>
 
@@ -417,7 +432,7 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
               />
             </div>
 
-            <div>
+            <div className="col-span-2">
               <label className="block text-slate-400 mb-1">持续维持时间 (秒)</label>
               <input
                 type="number"
@@ -429,19 +444,25 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
             </div>
 
             <div>
-              <label className="block text-slate-400 mb-1">最低盘口深度 (USDC)</label>
+              <label className="block text-slate-400 mb-1">最低卖盘深度 (USDC)</label>
               <input
                 type="number"
                 step="1"
                 min="0"
                 value={form.min_ask_depth_usdc}
-                onChange={(e) =>
-                  setForm({
-                    ...form,
-                    min_ask_depth_usdc: e.target.value,
-                    min_bid_depth_usdc: e.target.value,
-                  })
-                }
+                onChange={(e) => setForm({ ...form, min_ask_depth_usdc: e.target.value })}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block text-slate-400 mb-1">最低买盘深度 (USDC)</label>
+              <input
+                type="number"
+                step="1"
+                min="0"
+                value={form.min_bid_depth_usdc}
+                onChange={(e) => setForm({ ...form, min_bid_depth_usdc: e.target.value })}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
               />
             </div>
@@ -719,492 +740,12 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
               </div>
 
               {subTab === 'highest' ? (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                    <div>
-                      <label className="block text-slate-400 mb-1">默认达峰小时 (当地)</label>
-                      <input
-                        type="number"
-                        min="0"
-                        max="23"
-                        value={runtime.peak_default_hour}
-                        onChange={(e) =>
-                          setRuntime({ ...runtime, peak_default_hour: Number(e.target.value) })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">达峰判定模式</label>
-                      <select
-                        value={runtime.peak_check_mode}
-                        onChange={(e) =>
-                          setRuntime({
-                            ...runtime,
-                            peak_check_mode: e.target.value as PeakCheckMode,
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                      >
-                        <option value="time_or_weather">时间或气象 (默认)</option>
-                        <option value="time_and_weather">时间且气象</option>
-                        <option value="weather_only">仅气象预测峰值</option>
-                        <option value="time_only">仅时间窗口</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">多峰延迟容差 (°C)</label>
-                      <input
-                        type="number"
-                        step="0.1"
-                        value={runtime.peak_tolerance_deg}
-                        onChange={(e) =>
-                          setRuntime({ ...runtime, peak_tolerance_deg: e.target.value })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">高温单标的限额 (U)</label>
-                      <input
-                        type="number"
-                        step="1"
-                        value={runtime.default_target_cap_usdc}
-                        onChange={(e) =>
-                          setRuntime({ ...runtime, default_target_cap_usdc: e.target.value })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">市价最大滑点</label>
-                      <input
-                        type="number"
-                        step="0.005"
-                        value={runtime.max_slippage}
-                        onChange={(e) => setRuntime({ ...runtime, max_slippage: e.target.value })}
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                      />
-                    </div>
-                  </div>
-
-                  {/* 高温气象与时序风控 */}
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label className="inline-flex items-center gap-2 font-semibold text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={runtime.weather_risk_enabled}
-                          onChange={(e) =>
-                            setRuntime({ ...runtime, weather_risk_enabled: e.target.checked })
-                          }
-                          className="accent-emerald-500"
-                        />
-                        启用高温气象降水风控
-                      </label>
-                      <label className="inline-flex items-center gap-2 text-cyan-300">
-                        <input
-                          type="checkbox"
-                          checked={runtime.weather_timing_risk_enabled}
-                          onChange={(e) =>
-                            setRuntime({
-                              ...runtime,
-                              weather_timing_risk_enabled: e.target.checked,
-                            })
-                          }
-                          className="accent-cyan-500"
-                        />
-                        启用场景 A/B 精细时序风控
-                      </label>
-                    </div>
-
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                      <div>
-                        <label className="block text-slate-400 mb-1">风控动作</label>
-                        <select
-                          value={runtime.weather_risk_action}
-                          onChange={(e) =>
-                            setRuntime({
-                              ...runtime,
-                              weather_risk_action: e.target.value as WeatherRiskAction,
-                            })
-                          }
-                          className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        >
-                          <option value="prohibit">禁止买入</option>
-                          <option value="limit_amount">限额买入</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-slate-400 mb-1">限额上限 (USDC)</label>
-                        <input
-                          type="number"
-                          step="0.5"
-                          value={runtime.weather_risk_max_amount}
-                          onChange={(e) =>
-                            setRuntime({ ...runtime, weather_risk_max_amount: e.target.value })
-                          }
-                          className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-slate-400 mb-1">降水概率阈值 (%)</label>
-                        <input
-                          type="number"
-                          min="0"
-                          max="100"
-                          value={runtime.weather_risk_prob_threshold}
-                          onChange={(e) =>
-                            setRuntime({
-                              ...runtime,
-                              weather_risk_prob_threshold: Number(e.target.value),
-                            })
-                          }
-                          className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-slate-400 mb-1">场景A 峰前延后 (分)</label>
-                        <input
-                          type="number"
-                          value={runtime.weather_timing_delay_minutes}
-                          onChange={(e) =>
-                            setRuntime({
-                              ...runtime,
-                              weather_timing_delay_minutes: Number(e.target.value),
-                            })
-                          }
-                          className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-slate-400 mb-1">场景A/B 缓冲 (分)</label>
-                        <input
-                          type="number"
-                          value={runtime.weather_timing_buffer_minutes}
-                          onChange={(e) =>
-                            setRuntime({
-                              ...runtime,
-                              weather_timing_buffer_minutes: Number(e.target.value),
-                            })
-                          }
-                          className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap gap-4 pt-1 text-slate-300">
-                      <label className="inline-flex items-center gap-1.5">
-                        <input
-                          type="checkbox"
-                          checked={runtime.weather_risk_trigger_rain}
-                          onChange={(e) =>
-                            setRuntime({ ...runtime, weather_risk_trigger_rain: e.target.checked })
-                          }
-                        />
-                        降雨触发
-                      </label>
-                      <label className="inline-flex items-center gap-1.5">
-                        <input
-                          type="checkbox"
-                          checked={runtime.weather_risk_trigger_unstable}
-                          onChange={(e) =>
-                            setRuntime({
-                              ...runtime,
-                              weather_risk_trigger_unstable: e.target.checked,
-                            })
-                          }
-                        />
-                        雷暴/不稳定天气触发
-                      </label>
-                      <label className="inline-flex items-center gap-1.5">
-                        <input
-                          type="checkbox"
-                          checked={runtime.weather_risk_restrict_no}
-                          onChange={(e) =>
-                            setRuntime({ ...runtime, weather_risk_restrict_no: e.target.checked })
-                          }
-                        />
-                        同样限制买 NO
-                      </label>
-                    </div>
-                  </div>
-                </div>
+                <HighTempRiskPanel runtime={runtime} onUpdate={updateRuntime} />
               ) : (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                    <div>
-                      <label className="block text-slate-400 mb-1">默认达谷小时 (当地)</label>
-                      <input
-                        type="number"
-                        min="0"
-                        max="23"
-                        value={runtime.trough_default_hour}
-                        onChange={(e) =>
-                          setRuntime({ ...runtime, trough_default_hour: Number(e.target.value) })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">达谷判定模式</label>
-                      <select
-                        value={runtime.trough_check_mode}
-                        onChange={(e) =>
-                          setRuntime({
-                            ...runtime,
-                            trough_check_mode: e.target.value as PeakCheckMode,
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
-                      >
-                        <option value="time_or_weather">时间或气象 (默认)</option>
-                        <option value="time_and_weather">时间且气象</option>
-                        <option value="weather_only">仅气象预测谷值</option>
-                        <option value="time_only">仅时间窗口</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">多谷延迟容差 (°C)</label>
-                      <input
-                        type="number"
-                        step="0.1"
-                        value={runtime.trough_tolerance_deg}
-                        onChange={(e) =>
-                          setRuntime({ ...runtime, trough_tolerance_deg: e.target.value })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">低温单标的限额 (U)</label>
-                      <input
-                        type="number"
-                        step="1"
-                        value={runtime.low_default_target_cap_usdc}
-                        onChange={(e) =>
-                          setRuntime({ ...runtime, low_default_target_cap_usdc: e.target.value })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-slate-400 mb-1">冷锋探底缓冲 (°C)</label>
-                      <input
-                        type="number"
-                        step="0.1"
-                        value={runtime.low_temp_cold_front_margin_deg}
-                        onChange={(e) =>
-                          setRuntime({ ...runtime, low_temp_cold_front_margin_deg: e.target.value })
-                        }
-                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-                      />
-                    </div>
-                    <div className="flex items-end pb-1">
-                      <label className="inline-flex items-center gap-1.5 text-sky-300">
-                        <input
-                          type="checkbox"
-                          checked={runtime.low_temp_cold_front_guard}
-                          onChange={(e) =>
-                            setRuntime({ ...runtime, low_temp_cold_front_guard: e.target.checked })
-                          }
-                          className="accent-sky-500"
-                        />
-                        冷锋二次探底保护
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* 低温气象与日落时序风控 */}
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label className="inline-flex items-center gap-2 font-semibold text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={runtime.low_weather_risk_enabled}
-                          onChange={(e) =>
-                            setRuntime({ ...runtime, low_weather_risk_enabled: e.target.checked })
-                          }
-                          className="accent-emerald-500"
-                        />
-                        启用低温盘气象风控
-                      </label>
-                      <label className="inline-flex items-center gap-2 text-sky-300">
-                        <input
-                          type="checkbox"
-                          checked={runtime.low_weather_timing_risk_enabled}
-                          onChange={(e) =>
-                            setRuntime({
-                              ...runtime,
-                              low_weather_timing_risk_enabled: e.target.checked,
-                            })
-                          }
-                          className="accent-sky-500"
-                        />
-                        启用日落/晨间时序风控
-                      </label>
-                    </div>
-
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                      <div>
-                        <label className="block text-slate-400 mb-1">风控动作</label>
-                        <select
-                          value={runtime.low_weather_risk_action}
-                          onChange={(e) =>
-                            setRuntime({
-                              ...runtime,
-                              low_weather_risk_action: e.target.value as WeatherRiskAction,
-                            })
-                          }
-                          className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        >
-                          <option value="prohibit">禁止买入</option>
-                          <option value="limit_amount">限额买入</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-slate-400 mb-1">限额上限 (USDC)</label>
-                        <input
-                          type="number"
-                          step="0.5"
-                          value={runtime.low_weather_risk_max_amount}
-                          onChange={(e) =>
-                            setRuntime({ ...runtime, low_weather_risk_max_amount: e.target.value })
-                          }
-                          className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-slate-400 mb-1">日落后延后 (分钟)</label>
-                        <input
-                          type="number"
-                          value={runtime.low_weather_timing_sunset_delay_minutes}
-                          onChange={(e) =>
-                            setRuntime({
-                              ...runtime,
-                              low_weather_timing_sunset_delay_minutes: Number(e.target.value),
-                            })
-                          }
-                          className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                </div>
+                <LowTempRiskPanel runtime={runtime} onUpdate={updateRuntime} />
               )}
 
-              {/* 高级增强开关（默认关闭，收纳 METAR 硬门控与 Position Guardian 止损） */}
-              <div className="rounded-lg border border-amber-500/30 bg-amber-950/15 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setAdvancedOpen((v) => !v)}
-                  className="w-full flex items-center justify-between px-3 py-2 text-xs font-semibold text-amber-300"
-                >
-                  <span className="flex items-center gap-1.5">
-                    <ShieldAlert className="h-4 w-4" />
-                    高级增强开关（Weabot 2.0 扩展，默认关闭以贴合原版行为）
-                  </span>
-                  {advancedOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-                </button>
-                {advancedOpen && (
-                  <div className="p-3 pt-1 space-y-2.5 border-t border-amber-500/20">
-                    <label className="flex items-center justify-between text-slate-200">
-                      <span>METAR 实测硬门控（强制要求最新 METAR 且实测降温回落 1°C/2°F）</span>
-                      <input
-                        type="checkbox"
-                        checked={runtime.metar_hard_gate_enabled}
-                        onChange={(e) =>
-                          setRuntime({ ...runtime, metar_hard_gate_enabled: e.target.checked })
-                        }
-                        className="accent-amber-500"
-                      />
-                    </label>
-                    <label className="flex items-center justify-between text-slate-200">
-                      <span>仅叠加 METAR 实测超温拦截（不强制要求降温回落）</span>
-                      <input
-                        type="checkbox"
-                        checked={runtime.metar_breach_guard_enabled}
-                        onChange={(e) =>
-                          setRuntime({ ...runtime, metar_breach_guard_enabled: e.target.checked })
-                        }
-                        className="accent-amber-500"
-                      />
-                    </label>
-                    <div className="flex items-center justify-between text-slate-200">
-                      <span>持续倒计时器算法</span>
-                      <select
-                        value={runtime.sustain_timer_mode}
-                        onChange={(e) =>
-                          setRuntime({
-                            ...runtime,
-                            sustain_timer_mode: e.target.value as 'debounce_8s' | 'duty_cycle',
-                          })
-                        }
-                        className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                      >
-                        <option value="debounce_8s">原版 8s 防抖连续计时 (默认)</option>
-                        <option value="duty_cycle">滚动占空比计时 (Weabot 2.0)</option>
-                      </select>
-                    </div>
-                    <div className="pt-2 border-t border-slate-800 space-y-2">
-                      <label className="flex items-center justify-between text-rose-300 font-semibold">
-                        <span>Position Guardian 自动市价止损（高风险，默认关闭）</span>
-                        <input
-                          type="checkbox"
-                          checked={runtime.guardian_enabled}
-                          onChange={(e) =>
-                            setRuntime({ ...runtime, guardian_enabled: e.target.checked })
-                          }
-                          className="accent-rose-500"
-                        />
-                      </label>
-                      {runtime.guardian_enabled && (
-                        <div className="grid grid-cols-3 gap-2">
-                          <div>
-                            <label className="block text-[10px] text-slate-400">上界温度缓冲 °C</label>
-                            <input
-                              type="number"
-                              step="0.1"
-                              value={runtime.stop_loss_temp_buffer_c}
-                              onChange={(e) =>
-                                setRuntime({ ...runtime, stop_loss_temp_buffer_c: e.target.value })
-                              }
-                              className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[10px] text-slate-400">邻档买一触发线</label>
-                            <input
-                              type="number"
-                              step="0.05"
-                              value={runtime.stop_loss_higher_bid_trigger}
-                              onChange={(e) =>
-                                setRuntime({
-                                  ...runtime,
-                                  stop_loss_higher_bid_trigger: e.target.value,
-                                })
-                              }
-                              className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[10px] text-slate-400">回撤比例线</label>
-                            <input
-                              type="number"
-                              step="0.02"
-                              value={runtime.stop_loss_price_ratio}
-                              onChange={(e) =>
-                                setRuntime({ ...runtime, stop_loss_price_ratio: e.target.value })
-                              }
-                              className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
-                            />
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
+              <AdvancedRiskPanel runtime={runtime} onUpdate={updateRuntime} />
             </div>
           )}
         </div>
@@ -1228,7 +769,14 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <div className="font-semibold text-slate-100">{s.name}</div>
-                  <div className="text-[11px] text-cyan-300 mt-0.5">{typeLabel(s.strategy_type)}</div>
+                  <div className="text-[11px] text-cyan-300 mt-0.5">
+                    {typeLabel(s.strategy_type)}
+                    {s.market_category === 'both' && (
+                      <span className="ml-1.5 rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                        高/低温通用
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <button
                   onClick={() => handleToggle(s)}

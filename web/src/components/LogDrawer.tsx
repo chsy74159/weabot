@@ -16,15 +16,16 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({ logs, onRefresh, onToast }
   const [filter, setFilter] = useState<LogFilter>('ALL');
 
   const filtered = useMemo(() => {
-    const items = [...logs].reverse();
-    if (filter === 'ALL') return items;
-    if (filter === 'FAST') return items.filter((l) => l.message.includes('迅捷下单'));
-    if (filter === 'REFLOW') return items.filter((l) => l.message.includes('资金回流'));
+    if (filter === 'ALL') return logs;
+    if (filter === 'FAST') return logs.filter((l) => l.message.includes('迅捷下单'));
+    if (filter === 'REFLOW') return logs.filter((l) => l.message.includes('资金回流'));
     if (filter === 'ORDER')
-      return items.filter(
+      return logs.filter(
         (l) => l.message.includes('下单') || l.message.includes('买入') || l.message.includes('挂单'),
       );
-    return items.filter((l) => l.level === 'ERROR' || l.level === 'WARNING');
+    return logs.filter(
+      (l) => l.level === 'ERROR' || l.level === 'CRITICAL' || l.level === 'WARNING',
+    );
   }, [logs, filter]);
 
   const handleDownload = async () => {
@@ -96,7 +97,7 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({ logs, onRefresh, onToast }
             filtered.map((entry, idx) => {
               const t = new Date(entry.ts * 1000).toLocaleTimeString('zh-CN', { hour12: false });
               const color =
-                entry.level === 'ERROR'
+                entry.level === 'ERROR' || entry.level === 'CRITICAL'
                   ? 'text-rose-400'
                   : entry.level === 'WARNING'
                   ? 'text-amber-300'
@@ -109,8 +110,8 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({ logs, onRefresh, onToast }
                 <div key={`${entry.ts}-${idx}`} className="flex gap-2 hover:bg-slate-900/60 px-1.5 rounded">
                   <span className="text-slate-500 shrink-0">[{t}]</span>
                   <span
-                    className={`shrink-0 w-12 font-semibold ${
-                      entry.level === 'ERROR'
+                    className={`shrink-0 w-16 font-semibold ${
+                      entry.level === 'ERROR' || entry.level === 'CRITICAL'
                         ? 'text-rose-400'
                         : entry.level === 'WARNING'
                         ? 'text-amber-400'

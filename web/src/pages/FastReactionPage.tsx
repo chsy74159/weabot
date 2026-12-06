@@ -335,13 +335,14 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                 onChange={(e) =>
                   setForm({
                     ...form,
-                    flash_target_side: e.target.value as 'BUY_NO' | 'BUY_YES',
+                    flash_target_side: e.target.value as 'BUY_NO' | 'BUY_YES' | 'BOTH',
                   })
                 }
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
               >
                 <option value="BUY_NO">闪崩顺势追空 (BUY_NO · 豁免气象)</option>
                 <option value="BUY_YES">假摔反弹抄底 (BUY_YES · 5重防护)</option>
+                <option value="BOTH">双向捕捉 (BOTH · 追空 + 抄底)</option>
               </select>
             </div>
             <div>
@@ -409,7 +410,7 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
             </div>
           </div>
 
-          {form.flash_target_side === 'BUY_NO' ? (
+          {(form.flash_target_side === 'BUY_NO' || form.flash_target_side === 'BOTH') && (
             <div className="rounded-lg border border-rose-500/30 bg-slate-950/60 p-3">
               <label className="block text-slate-300 mb-1">BUY_NO 最高买入价上限 (防追高)</label>
               <input
@@ -420,7 +421,9 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                 className="w-48 rounded border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
               />
             </div>
-          ) : (
+          )}
+
+          {(form.flash_target_side === 'BUY_YES' || form.flash_target_side === 'BOTH') && (
             <div className="rounded-lg border border-emerald-500/30 bg-slate-950/60 p-3 space-y-2.5">
               <div className="text-[11px] font-semibold text-emerald-300">
                 BUY_YES 假摔抄底 5 重安全防护与反弹确认
@@ -524,6 +527,8 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                       className={`ml-2 rounded px-1.5 py-0.5 text-[10px] font-bold ${
                         s.flash_target_side === 'BUY_NO'
                           ? 'bg-rose-500/20 text-rose-300'
+                          : s.flash_target_side === 'BOTH'
+                          ? 'bg-fuchsia-500/20 text-fuchsia-300'
                           : 'bg-emerald-500/20 text-emerald-300'
                       }`}
                     >
@@ -533,9 +538,14 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                   <button
                     onClick={async () => {
                       if (!s.id) return;
-                      await api.toggleStrategy(s.id);
-                      await loadData();
-                      onRefresh();
+                      try {
+                        await api.toggleStrategy(s.id);
+                        onToast(`迅捷策略「${s.name}」已${s.enabled ? '停用' : '启用'}`);
+                        await loadData();
+                        onRefresh();
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : '切换迅捷策略状态失败', true);
+                      }
                     }}
                     className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
                       s.enabled
@@ -568,9 +578,13 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                   <button
                     onClick={async () => {
                       if (!s.id) return;
-                      await api.cloneStrategy(s.id);
-                      onToast(`已克隆「${s.name}」`);
-                      await loadData();
+                      try {
+                        await api.cloneStrategy(s.id);
+                        onToast(`已克隆「${s.name}」`);
+                        await loadData();
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : '克隆迅捷策略失败', true);
+                      }
                     }}
                     className="inline-flex items-center gap-1 rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[11px] text-cyan-300"
                   >

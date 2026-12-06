@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import signal
 import socket
 import subprocess
 import sys
@@ -45,41 +48,189 @@ def validate_startup_security(env: EnvSettings) -> None:
         )
 
 
-def ensure_port_available(port: int) -> None:
-    """If an older local Weabot instance is still occupying the target port, stop it cleanly."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(0.4)
-            if s.connect_ex(("127.0.0.1", port)) != 0:
-                return
-    except Exception:
-        return
+def _is_port_in_use(port: int) -> bool:
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.settimeout(0.4)
+                if s.connect_ex((host, port)) == 0:
+                    return True
+        except OSError:
+            continue
+    return False
 
-    print(f"[Weabot] Port {port} is in use by a previous instance; stopping old process...")
-    my_pid = os.getpid()
+
+def _read_posix_cmdline(pid: int) -> str:
+    proc_cmdline = Path(f"/proc/{pid}/cmdline")
+    if proc_cmdline.is_file():
+        try:
+            raw = proc_cmdline.read_bytes()
+            return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+        except OSError:
+            pass
     try:
-        if sys.platform == "win32":
-            ps_cmd = (
-                f"$conns = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue; "
-                f"foreach ($c in $conns) {{ if ($c.OwningProcess -ne {my_pid}) {{ "
-                f"Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue }} }}"
-            )
-            subprocess.run(
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "args="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode == 0:
+            return (res.stdout or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _find_listening_processes(port: int, my_pid: int) -> list[tuple[int, str]]:
+    """Return [(pid, cmdline), ...] for processes listening on TCP `port`."""
+    results: list[tuple[int, str]] = []
+    if sys.platform == "win32":
+        ps_cmd = (
+            f"$procs = @(Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue "
+            f"| Select-Object -ExpandProperty OwningProcess -Unique "
+            f"| Where-Object {{ $_ -ne {my_pid} -and $_ -gt 0 }} "
+            f"| ForEach-Object {{ "
+            f"$p = Get-CimInstance Win32_Process -Filter \"ProcessId=$_\" -ErrorAction SilentlyContinue; "
+            f"[PSCustomObject]@{{ pid = [int]$_; cmd = if ($p) {{ [string]$p.CommandLine }} else {{ '' }} }} }}); "
+            f"ConvertTo-Json -InputObject $procs -Compress"
+        )
+        try:
+            res = subprocess.run(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
+                text=True,
                 timeout=8,
                 check=False,
             )
-        else:
-            subprocess.run(
-                ["fuser", "-k", f"{port}/tcp"],
+            raw = (res.stdout or "").strip()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    parsed = [parsed]
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        if isinstance(item, dict) and item.get("pid"):
+                            results.append((int(item["pid"]), str(item.get("cmd") or "")))
+        except Exception:
+            pass
+        return results
+
+    pids: set[int] = set()
+    try:
+        lsof_res = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if lsof_res.returncode == 0 and lsof_res.stdout.strip():
+            for line in lsof_res.stdout.splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    pid = int(line)
+                    if pid != my_pid and pid > 0:
+                        pids.add(pid)
+    except Exception:
+        pass
+
+    if not pids:
+        try:
+            ss_res = subprocess.run(
+                ["ss", "-ltnp", f"sport = :{port}"],
                 capture_output=True,
+                text=True,
                 timeout=5,
                 check=False,
             )
-        time.sleep(0.8)
-    except Exception:
+            if ss_res.returncode == 0 and ss_res.stdout:
+                for m in re.finditer(r"pid=(\d+)", ss_res.stdout):
+                    pid = int(m.group(1))
+                    if pid != my_pid and pid > 0:
+                        pids.add(pid)
+        except Exception:
+            pass
+
+    for pid in sorted(pids):
+        results.append((pid, _read_posix_cmdline(pid)))
+    return results
+
+
+def _terminate_pid_gracefully(pid: int, port: int) -> None:
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/PID", str(pid)],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if not _is_port_in_use(port):
+                return
+            time.sleep(0.2)
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue",
+            ],
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+        time.sleep(0.5)
+        return
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if not _is_port_in_use(port):
+            return
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.2)
+    try:
+        os.kill(pid, signal.SIGKILL)
+        time.sleep(0.5)
+    except OSError:
         pass
+
+
+def ensure_port_available(port: int) -> None:
+    """Stop a verified stale local Weabot instance on `port`, or fail fast if unrelated."""
+    if not _is_port_in_use(port):
+        return
+
+    my_pid = os.getpid()
+    listeners = _find_listening_processes(port, my_pid)
+    if not listeners:
+        raise SystemExit(
+            f"[Weabot] Port {port} is already in use and the listening process could not be verified as Weabot."
+        )
+
+    for pid, cmdline in listeners:
+        if "weabot.cli" not in cmdline.lower():
+            raise SystemExit(
+                f"[Weabot] Port {port} is in use by an unrelated process (pid={pid}): {cmdline or '<unknown>'}"
+            )
+
+    print(f"[Weabot] Port {port} is in use by a previous Weabot instance; stopping old process...")
+    for pid, _ in listeners:
+        _terminate_pid_gracefully(pid, port)
+
+    if _is_port_in_use(port):
+        raise SystemExit(
+            f"[Weabot] Port {port} is still in use after attempting to stop the old Weabot process."
+        )
 
 
 def main() -> None:

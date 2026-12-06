@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import shutil
 import sqlite3
 import time
@@ -26,6 +27,7 @@ from ..domain.orders import (
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
+logger = logging.getLogger("AsyncLedger")
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -160,13 +162,19 @@ class AsyncLedger:
     def __init__(self, *, db_path: Path):
         self.db_path = db_path
         self._conn: aiosqlite.Connection | None = None
+        self._read_conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
+
+    @property
+    def is_initialized(self) -> bool:
+        return self._conn is not None
 
     async def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         existed = self.db_path.exists()
         conn = await aiosqlite.connect(self.db_path, isolation_level=None)
         conn.row_factory = aiosqlite.Row
+        read_conn: aiosqlite.Connection | None = None
         try:
             if existed:
                 corrupted = False
@@ -211,8 +219,20 @@ class AsyncLedger:
             except Exception:
                 await conn.execute("ROLLBACK;")
                 raise
+
+            read_conn = await aiosqlite.connect(self.db_path, isolation_level=None)
+            read_conn.row_factory = aiosqlite.Row
+            await read_conn.execute("PRAGMA busy_timeout=5000;")
+            await read_conn.execute("PRAGMA query_only=ON;")
+
             self._conn = conn
+            self._read_conn = read_conn
         except Exception:
+            if self._read_conn is None and read_conn is not None:
+                try:
+                    await read_conn.close()
+                except Exception:
+                    pass
             if self._conn is None:
                 try:
                     await conn.close()
@@ -221,21 +241,34 @@ class AsyncLedger:
             raise
 
     async def close(self) -> None:
-        if self._conn is not None:
-            try:
-                await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            except Exception:
-                pass
-            await self._conn.close()
-            self._conn = None
+        async with self._write_lock:
+            if self._read_conn is not None:
+                try:
+                    await self._read_conn.close()
+                finally:
+                    self._read_conn = None
+            if self._conn is not None:
+                try:
+                    await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception:
+                    pass
+                try:
+                    await self._conn.close()
+                finally:
+                    self._conn = None
 
     def _require_conn(self) -> aiosqlite.Connection:
         if self._conn is None:
             raise RuntimeError("Live ledger is not initialized")
         return self._conn
 
+    def _require_read_conn(self) -> aiosqlite.Connection:
+        if self._read_conn is None:
+            raise RuntimeError("Live ledger read connection is not initialized")
+        return self._read_conn
+
     async def get_account_summary(self) -> dict[str, str]:
-        conn = self._require_conn()
+        conn = self._require_read_conn()
         async with conn.execute("SELECT * FROM account_state WHERE id = 1") as cur:
             row = await cur.fetchone()
         assert row is not None
@@ -246,7 +279,7 @@ class AsyncLedger:
         }
 
     async def get_city_daily_spend(self, station_local_date: str, city: str) -> Decimal:
-        conn = self._require_conn()
+        conn = self._require_read_conn()
         async with conn.execute(
             "SELECT spent_usdc FROM daily_city_spend WHERE station_local_date = ? AND city = ?",
             (station_local_date, city),
@@ -254,13 +287,26 @@ class AsyncLedger:
             row = await cur.fetchone()
         return _d(row["spent_usdc"]) if row else _ZERO
 
+    async def get_today_filled_spend_usdc(self, *, since_ts: float) -> Decimal:
+        """Sum USDC + fee across BUY fills recorded at or after since_ts."""
+        conn = self._require_read_conn()
+        async with conn.execute(
+            "SELECT usdc_amount, fee_usdc FROM fills WHERE side = 'BUY' AND ts >= ?",
+            (float(since_ts),),
+        ) as cur:
+            rows = await cur.fetchall()
+        total = _ZERO
+        for r in rows:
+            total += _d(r["usdc_amount"]) + _d(r["fee_usdc"])
+        return total
+
     async def list_orders(
         self,
         *,
         states: tuple[OrderState, ...] | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
-        conn = self._require_conn()
+        conn = self._require_read_conn()
         if states:
             placeholders = ",".join("?" for _ in states)
             sql = f"SELECT * FROM orders WHERE state IN ({placeholders}) ORDER BY created_ts DESC LIMIT ?"
@@ -273,13 +319,13 @@ class AsyncLedger:
         return [dict(r) for r in rows]
 
     async def get_order(self, order_id: str) -> dict[str, Any] | None:
-        conn = self._require_conn()
+        conn = self._require_read_conn()
         async with conn.execute("SELECT * FROM orders WHERE order_id = ?", (order_id,)) as cur:
             row = await cur.fetchone()
         return dict(row) if row else None
 
     async def list_open_positions(self) -> list[OpenPositionView]:
-        conn = self._require_conn()
+        conn = self._require_read_conn()
         async with conn.execute(
             "SELECT * FROM positions WHERE status = 'OPEN' ORDER BY opened_ts DESC"
         ) as cur:
@@ -310,7 +356,7 @@ class AsyncLedger:
         ]
 
     async def list_positions(self, *, limit: int = 200) -> list[dict[str, Any]]:
-        conn = self._require_conn()
+        conn = self._require_read_conn()
         async with conn.execute(
             "SELECT * FROM positions ORDER BY opened_ts DESC LIMIT ?", (limit,)
         ) as cur:
@@ -318,7 +364,7 @@ class AsyncLedger:
         return [dict(r) for r in rows]
 
     async def list_fills(self, *, limit: int = 200) -> list[dict[str, Any]]:
-        conn = self._require_conn()
+        conn = self._require_read_conn()
         async with conn.execute(
             """
             SELECT f.*, o.city, o.bucket_label, o.outcome, o.strategy_type, o.station_local_date
@@ -515,6 +561,36 @@ class AsyncLedger:
                     reserved_for_order = intent.amount_usdc
                 else:
                     # SELL intent: ensure sufficient open shares not already locked by pending SELL
+                    if intent.position_id:
+                        async with conn.execute(
+                            "SELECT shares FROM positions WHERE position_id = ? AND status = 'OPEN'",
+                            (intent.position_id,),
+                        ) as cur:
+                            pos_row = await cur.fetchone()
+                        pos_held = _d(pos_row["shares"]) if pos_row is not None else _ZERO
+                        async with conn.execute(
+                            f"""
+                            SELECT shares_requested, shares_filled FROM orders
+                            WHERE token_id = ? AND side = 'SELL' AND state IN ({open_ph})
+                              AND (position_id = ? OR position_id IS NULL)
+                            """,
+                            (intent.token_id, *open_states_list, intent.position_id),
+                        ) as cur:
+                            pos_locked = sum(
+                                (
+                                    max(_ZERO, _d(r["shares_requested"]) - _d(r["shares_filled"]))
+                                    for r in await cur.fetchall()
+                                ),
+                                _ZERO,
+                            )
+                        if pos_held - pos_locked < intent.shares:
+                            await conn.execute("ROLLBACK;")
+                            return ReserveResult(
+                                False,
+                                None,
+                                f"Insufficient unlocked shares on position {intent.position_id} ({pos_held - pos_locked} < {intent.shares})",
+                            )
+
                     async with conn.execute(
                         "SELECT shares FROM positions WHERE token_id = ? AND status = 'OPEN'",
                         (intent.token_id,),
@@ -525,7 +601,10 @@ class AsyncLedger:
                         (intent.token_id, *open_states_list),
                     ) as cur:
                         locked_sell = sum(
-                            (_d(r["shares_requested"]) - _d(r["shares_filled"]) for r in await cur.fetchall()),
+                            (
+                                max(_ZERO, _d(r["shares_requested"]) - _d(r["shares_filled"]))
+                                for r in await cur.fetchall()
+                            ),
                             _ZERO,
                         )
                     if total_held - locked_sell < intent.shares:
@@ -858,16 +937,37 @@ class AsyncLedger:
                         total_realized = _ZERO
                         pos_id_hint = ord_row["position_id"]
                         if pos_id_hint:
-                            q_sql = "SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'"
-                            q_params: tuple[Any, ...] = (pos_id_hint,)
+                            async with conn.execute(
+                                "SELECT * FROM positions WHERE position_id = ? AND status = 'OPEN'",
+                                (pos_id_hint,),
+                            ) as cur:
+                                open_pos = list(await cur.fetchall())
+                            async with conn.execute(
+                                "SELECT * FROM positions WHERE token_id = ? AND status = 'OPEN' AND position_id != ? ORDER BY opened_ts ASC",
+                                (ord_row["token_id"], pos_id_hint),
+                            ) as cur:
+                                spillover_pos = list(await cur.fetchall())
                         else:
-                            q_sql = "SELECT * FROM positions WHERE token_id = ? AND status = 'OPEN' ORDER BY opened_ts ASC"
-                            q_params = (ord_row["token_id"],)
-                        async with conn.execute(q_sql, q_params) as cur:
-                            open_pos = await cur.fetchall()
-                        for p in open_pos:
+                            async with conn.execute(
+                                "SELECT * FROM positions WHERE token_id = ? AND status = 'OPEN' ORDER BY opened_ts ASC",
+                                (ord_row["token_id"],),
+                            ) as cur:
+                                open_pos = list(await cur.fetchall())
+                            spillover_pos = []
+
+                        candidates = open_pos + spillover_pos
+                        primary_count = len(open_pos)
+                        for idx, p in enumerate(candidates):
                             if rem_to_close <= _ZERO:
                                 break
+                            if pos_id_hint and idx == primary_count:
+                                logger.warning(
+                                    "[Ledger] SELL order %s (position_id=%s) had %s remaining shares after primary position; spilling over FIFO on token %s",
+                                    order_id,
+                                    pos_id_hint,
+                                    rem_to_close,
+                                    ord_row["token_id"],
+                                )
                             p_sh = _d(p["shares"])
                             p_cost = _d(p["cost_basis_usdc"])
                             take = min(p_sh, rem_to_close)
@@ -1014,6 +1114,16 @@ class AsyncLedger:
                     await conn.execute("ROLLBACK;")
                     return False
 
+                open_states_list = tuple(OPEN_ORDER_STATES)
+                open_ph = ",".join("?" for _ in open_states_list)
+                async with conn.execute(
+                    f"SELECT 1 FROM orders WHERE token_id = ? AND side = 'SELL' AND state IN ({open_ph}) LIMIT 1",
+                    (pos["token_id"], *open_states_list),
+                ) as cur:
+                    if await cur.fetchone() is not None:
+                        await conn.execute("ROLLBACK;")
+                        return False
+
                 shares = _d(pos["shares"])
                 cost = _d(pos["cost_basis_usdc"])
                 won = pos["outcome"] == winning_outcome
@@ -1059,18 +1169,32 @@ class AsyncLedger:
                 async with conn.execute("SELECT * FROM positions WHERE status = 'OPEN'") as cur:
                     rows = await cur.fetchall()
                 closed_count = 0
+                total_dust_cost = _ZERO
                 for row in rows:
                     shares = _d(row["shares"])
                     if shares < threshold:
+                        dust_cost = _d(row["cost_basis_usdc"])
+                        new_pos_pnl = _d(row["realized_pnl_usdc"]) - dust_cost
+                        total_dust_cost += dust_cost
                         await conn.execute(
                             """
                             UPDATE positions
-                            SET shares = '0', cost_basis_usdc = '0', status = 'CLOSED', closed_ts = ?
+                            SET shares = '0', cost_basis_usdc = '0', realized_pnl_usdc = ?,
+                                status = 'CLOSED', closed_ts = ?
                             WHERE position_id = ?
                             """,
-                            (ts, row["position_id"]),
+                            (_s(new_pos_pnl), ts, row["position_id"]),
                         )
                         closed_count += 1
+                if total_dust_cost != _ZERO:
+                    async with conn.execute("SELECT realized_pnl_usdc FROM account_state WHERE id = 1") as cur:
+                        acct = await cur.fetchone()
+                    assert acct is not None
+                    new_acct_pnl = _d(acct["realized_pnl_usdc"]) - total_dust_cost
+                    await conn.execute(
+                        "UPDATE account_state SET realized_pnl_usdc = ?, updated_ts = ? WHERE id = 1",
+                        (_s(new_acct_pnl), ts),
+                    )
                 await conn.execute("COMMIT;")
                 return closed_count
             except Exception:

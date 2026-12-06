@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import ROUND_UP, Decimal
 from typing import Any, Awaitable, Callable
 
 from ..config import RuntimeSettings
 from ..domain.models import MarketOutcomeSpec, OpenPositionView, WeatherEventSpec
 from ..domain.orderbook import OrderBookHub
-from ..domain.orders import OrderIntent, quantize_price_to_tick
+from ..domain.orders import OrderIntent
 
 logger = logging.getLogger("ReflowEngine")
 _ZERO = Decimal("0")
@@ -23,6 +24,7 @@ class ReflowEngine:
     def __init__(self, *, book_hub: OrderBookHub) -> None:
         self._book_hub = book_hub
         self._lock = asyncio.Lock()
+        self._counter_lock = threading.Lock()
         self._last_trigger_ts: float = 0.0
         self._last_interval_ts: float = 0.0
         self._today_key: str = ""
@@ -51,6 +53,7 @@ class ReflowEngine:
         wallet_cash_usdc: Decimal | None,
         now_ts: float,
         force: bool = False,
+        has_open_positions: bool = True,
     ) -> tuple[bool, str]:
         if force:
             return True, "手动触发立即回流"
@@ -64,11 +67,10 @@ class ReflowEngine:
         mode = settings.reflow_trigger_mode
         interval_sec = float(settings.reflow_interval_hours) * 3600.0
         interval_due = (now_ts - self._last_interval_ts) >= interval_sec
-        # Original guard: cash == 0 or None does NOT trigger low_balance (avoids empty/unfunded loop)
         low_bal_due = (
             wallet_cash_usdc is not None
-            and wallet_cash_usdc > _ZERO
             and wallet_cash_usdc < settings.reflow_low_balance_threshold
+            and has_open_positions
         )
 
         if mode == "interval":
@@ -97,12 +99,14 @@ class ReflowEngine:
             return [], "回流任务执行中"
 
         async with self._lock:
-            self._roll_day_if_needed(now_ts)
+            with self._counter_lock:
+                self._roll_day_if_needed(now_ts)
             ok, reason = self.should_trigger(
                 settings=settings,
                 wallet_cash_usdc=wallet_cash_usdc,
                 now_ts=now_ts,
                 force=force,
+                has_open_positions=bool(positions),
             )
             if not ok:
                 return [], reason
@@ -136,13 +140,22 @@ class ReflowEngine:
                         await force_refresh_book(pos.token_id)
                         top = self._book_hub.top_of_book(pos.token_id)
                         best_bid = top.best_bid if top is not None else None
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning(
+                            "[Reflow] force_refresh_book failed for token %s: %s",
+                            pos.token_id,
+                            exc,
+                        )
 
                 if best_bid is None or best_bid < target_px:
                     continue
 
-                min_sell_p = quantize_price_to_tick(target_px, market.tick_size)
+                tick = market.tick_size if market.tick_size > _ZERO else Decimal("0.01")
+                min_sell_p = (target_px / tick).to_integral_value(rounding=ROUND_UP) * tick
+                if min_sell_p < tick:
+                    min_sell_p = tick
+                if min_sell_p >= Decimal("1"):
+                    continue
                 slot = int(now_ts // 15)
                 intents.append(
                     OrderIntent(
@@ -184,13 +197,19 @@ class ReflowEngine:
     def record_filled_reflow(
         self, *, proceeds_usdc: Decimal, cost_basis_usdc: Decimal, now_ts: float
     ) -> None:
-        self._roll_day_if_needed(now_ts)
-        self._today_count += 1
-        self._today_amount_usdc += proceeds_usdc
-        self._today_pnl_usdc += proceeds_usdc - cost_basis_usdc
+        with self._counter_lock:
+            self._roll_day_if_needed(now_ts)
+            self._today_count += 1
+            self._today_amount_usdc += proceeds_usdc
+            self._today_pnl_usdc += proceeds_usdc - cost_basis_usdc
 
     def get_status(self, settings: RuntimeSettings, now_ts: float) -> dict[str, Any]:
-        self._roll_day_if_needed(now_ts)
+        with self._counter_lock:
+            self._roll_day_if_needed(now_ts)
+            today_count = self._today_count
+            today_amount = self._today_amount_usdc
+            today_pnl = self._today_pnl_usdc
+            last_run_summary = self._last_run_summary
         return {
             "enabled": settings.reflow_enabled,
             "target_price": str(settings.reflow_target_price),
@@ -200,8 +219,8 @@ class ReflowEngine:
             "cooldown_seconds": settings.reflow_cooldown_seconds,
             "cooldown_remaining_seconds": round(self.cooldown_remaining(settings, now_ts), 1),
             "order_type": settings.reflow_order_type,
-            "today_count": self._today_count,
-            "today_amount_usdc": str(self._today_amount_usdc.quantize(Decimal("0.01"))),
-            "today_pnl_usdc": str(self._today_pnl_usdc.quantize(Decimal("0.01"))),
-            "last_run_summary": self._last_run_summary,
+            "today_count": today_count,
+            "today_amount_usdc": str(today_amount.quantize(Decimal("0.01"))),
+            "today_pnl_usdc": str(today_pnl.quantize(Decimal("0.01"))),
+            "last_run_summary": last_run_summary,
         }

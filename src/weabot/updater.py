@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -15,10 +16,58 @@ from typing import Any
 
 from . import __version__
 from .adapters.http_factory import HttpClientFactory
-from .config import EnvSettings
+from .config import EnvSettings, redact_url_credentials
 from .logging_utils import close_file_handlers, get_log_ring_buffer
 
 logger = logging.getLogger("Updater")
+
+_SENSITIVE_ENV_EXACT = frozenset(
+    {
+        "API_AUTH_TOKEN",
+        "AI_API_KEY",
+        "VPS_PASS",
+        "PRIVATE_KEY",
+    }
+)
+_SENSITIVE_ENV_PREFIXES = ("POLYMARKET_", "CLOB_")
+_SENSITIVE_ENV_SUBSTRINGS = ("SECRET", "PASSWORD", "TOKEN", "PRIVATE_KEY", "API_KEY", "PASSPHRASE")
+_BRANCH_FORBIDDEN_CHARS = frozenset("~^:?*[\\@{;|&$`<>()'\"!")
+
+
+def _validate_branch_name(branch: str) -> str:
+    """Validate git branch name to prevent option injection and ref/shell metacharacters."""
+    if not isinstance(branch, str) or not branch:
+        raise ValueError("分支名不能为空")
+    if branch.startswith("-"):
+        raise ValueError("分支名不能以 '-' 开头")
+    if ".." in branch or "//" in branch:
+        raise ValueError("分支名不能包含 '..' 或 '//'")
+    if branch.startswith(("/", ".")) or branch.endswith(("/", ".")):
+        raise ValueError("分支名不能以 '/' 或 '.' 开头或结尾")
+    if any(ch.isspace() for ch in branch):
+        raise ValueError("分支名不能包含空白字符")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in branch):
+        raise ValueError("分支名不能包含控制字符")
+    if any(ch in _BRANCH_FORBIDDEN_CHARS for ch in branch):
+        raise ValueError("分支名包含非法元字符")
+    return branch
+
+
+def _is_sensitive_env_key(key: str) -> bool:
+    upper = key.upper()
+    if upper in _SENSITIVE_ENV_EXACT:
+        return True
+    if any(upper.startswith(prefix) for prefix in _SENSITIVE_ENV_PREFIXES):
+        return True
+    return any(sub in upper for sub in _SENSITIVE_ENV_SUBSTRINGS)
+
+
+def _sanitized_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of os.environ with all secrets/credentials stripped for child processes."""
+    clean = {k: v for k, v in os.environ.items() if not _is_sensitive_env_key(k)}
+    if extra:
+        clean.update(extra)
+    return clean
 
 
 def resolve_repo_root() -> Path:
@@ -101,9 +150,14 @@ class SystemUpdater:
         self._on_before_restart = on_before_restart
         self.is_updating: bool = False
         self._update_lock = threading.Lock()
+        self._restart_lock = threading.Lock()
+        self._restart_scheduled: bool = False
+        self._update_owner_tid: int | None = None
 
     def _effective_proxy_url(self) -> str | None:
         if self._http_factory is not None:
+            if hasattr(self._http_factory, "raw_proxy_url"):
+                return self._http_factory.raw_proxy_url()
             cfg = self._http_factory.effective_proxy_dict()
             if cfg.get("enabled"):
                 url = str(cfg.get("url") or "").strip()
@@ -135,17 +189,18 @@ class SystemUpdater:
                 stderr="系统未检测到 git 命令，请先安装 Git",
             )
 
-        proxy_args: list[str] = []
+        cmd = [git_path, "-c", f"safe.directory={self.root_dir}", *args]
+        extra_env: dict[str, str] = {
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "",
+            "LC_ALL": "C.UTF-8",
+            "LANG": "C.UTF-8",
+        }
         proxy_url = self._effective_proxy_url()
         if proxy_url:
-            proxy_args = ["-c", f"http.proxy={proxy_url}", "-c", f"https.proxy={proxy_url}"]
-
-        cmd = [git_path, "-c", "safe.directory=*", *proxy_args, *args]
-        git_env = os.environ.copy()
-        git_env["GIT_TERMINAL_PROMPT"] = "0"
-        git_env["GIT_ASKPASS"] = ""
-        git_env["LC_ALL"] = "C.UTF-8"
-        git_env["LANG"] = "C.UTF-8"
+            extra_env["http_proxy"] = proxy_url
+            extra_env["https_proxy"] = proxy_url
+        git_env = _sanitized_subprocess_env(extra_env)
 
         try:
             return subprocess.run(
@@ -241,7 +296,11 @@ class SystemUpdater:
                 commit_short, author, msg, date = parts[0], parts[1], parts[2], parts[3]
 
         remote_res = self._run_git(["remote", "get-url", "origin"], timeout=5)
-        remote_url = remote_res.stdout.strip() if remote_res.returncode == 0 else ""
+        remote_url = (
+            redact_url_credentials(remote_res.stdout.strip())
+            if remote_res.returncode == 0
+            else ""
+        )
 
         status_res = self._run_git(["status", "--porcelain"], timeout=5)
         tracked_changes: list[str] = []
@@ -274,74 +333,94 @@ class SystemUpdater:
 
     def check_for_updates(self) -> dict[str, Any]:
         """Fetch origin and inspect commits behind and changelog."""
-        ver_info = self.get_version_info()
-        if not ver_info.get("is_git"):
-            return ver_info
-
-        branch = str(ver_info.get("branch") or "main")
-        remote_name = "origin"
-        logger.info(f"[Updater] 正在向远端 {remote_name}/{branch} 检查更新...")
-
-        fetch_res = self._run_git(["fetch", remote_name, branch], timeout=25)
-        if fetch_res.returncode != 0:
-            fetch_res = self._run_git(["fetch", remote_name], timeout=25)
-
-        if fetch_res.returncode != 0:
-            err_msg = fetch_res.stderr.strip() or fetch_res.stdout.strip() or "连接远端仓库失败"
-            logger.warning(f"[Updater] git fetch 失败: {err_msg}")
+        if not self._update_lock.acquire(blocking=False):
             return {
                 "success": False,
-                "is_git": True,
-                "error": f"检查更新失败 (git fetch 异常): {err_msg}",
-                "version_info": ver_info,
+                "error": "当前已有更新任务正在执行中，请稍后再检查更新",
             }
+        try:
+            ver_info = self.get_version_info()
+            if not ver_info.get("is_git"):
+                return ver_info
 
-        target_ref = f"{remote_name}/{branch}"
-        rev_count_res = self._run_git(["rev-list", "--count", f"HEAD..{target_ref}"], timeout=10)
-        if rev_count_res.returncode != 0:
-            target_ref = "FETCH_HEAD"
-            rev_count_res = self._run_git(["rev-list", "--count", "HEAD..FETCH_HEAD"], timeout=5)
-
-        commits_behind = 0
-        if rev_count_res.returncode == 0:
             try:
-                commits_behind = int(rev_count_res.stdout.strip())
-            except ValueError:
-                commits_behind = 0
+                branch = _validate_branch_name(str(ver_info.get("branch") or "main"))
+            except ValueError as exc:
+                return {
+                    **ver_info,
+                    "success": False,
+                    "is_git": True,
+                    "error": f"非法分支名: {exc}",
+                    "version_info": ver_info,
+                }
+            remote_name = "origin"
+            logger.info(f"[Updater] 正在向远端 {remote_name}/{branch} 检查更新...")
 
-        remote_commit_res = self._run_git(["rev-parse", "--short", target_ref], timeout=5)
-        remote_commit = remote_commit_res.stdout.strip() if remote_commit_res.returncode == 0 else ""
+            fetch_res = self._run_git(["fetch", remote_name, branch], timeout=25)
+            if fetch_res.returncode != 0:
+                fetch_res = self._run_git(["fetch", remote_name], timeout=25)
 
-        changelog: list[dict[str, str]] = []
-        if commits_behind > 0:
-            log_res = self._run_git(
-                ["log", f"HEAD..{target_ref}", "--format=%h|%an|%s|%ci", "-n", "20"],
-                timeout=10,
+            if fetch_res.returncode != 0:
+                err_msg = fetch_res.stderr.strip() or fetch_res.stdout.strip() or "连接远端仓库失败"
+                logger.warning(f"[Updater] git fetch 失败: {err_msg}")
+                return {
+                    **ver_info,
+                    "success": False,
+                    "is_git": True,
+                    "error": f"检查更新失败 (git fetch 异常): {err_msg}",
+                    "version_info": ver_info,
+                }
+
+            target_ref = f"{remote_name}/{branch}"
+            rev_count_res = self._run_git(["rev-list", "--count", f"HEAD..{target_ref}"], timeout=10)
+            if rev_count_res.returncode != 0:
+                target_ref = "FETCH_HEAD"
+                rev_count_res = self._run_git(["rev-list", "--count", "HEAD..FETCH_HEAD"], timeout=5)
+
+            commits_behind = 0
+            if rev_count_res.returncode == 0:
+                try:
+                    commits_behind = int(rev_count_res.stdout.strip())
+                except ValueError:
+                    commits_behind = 0
+
+            remote_commit_res = self._run_git(["rev-parse", "--short", target_ref], timeout=5)
+            remote_commit = remote_commit_res.stdout.strip() if remote_commit_res.returncode == 0 else ""
+
+            changelog: list[dict[str, str]] = []
+            if commits_behind > 0:
+                log_res = self._run_git(
+                    ["log", f"HEAD..{target_ref}", "--format=%h|%an|%s|%ci", "-n", "20"],
+                    timeout=10,
+                )
+                if log_res.returncode == 0 and log_res.stdout.strip():
+                    for line in log_res.stdout.strip().splitlines():
+                        pts = line.strip().split("|", 3)
+                        if len(pts) >= 4:
+                            changelog.append(
+                                {
+                                    "hash": pts[0],
+                                    "author": pts[1],
+                                    "message": pts[2],
+                                    "date": pts[3],
+                                }
+                            )
+
+            has_update = commits_behind > 0
+            logger.info(
+                f"[Updater] 远端检查完成: 落后 {commits_behind} 个提交 (has_update={has_update})"
             )
-            if log_res.returncode == 0 and log_res.stdout.strip():
-                for line in log_res.stdout.strip().splitlines():
-                    pts = line.strip().split("|", 3)
-                    if len(pts) >= 4:
-                        changelog.append(
-                            {
-                                "hash": pts[0],
-                                "author": pts[1],
-                                "message": pts[2],
-                                "date": pts[3],
-                            }
-                        )
 
-        has_update = commits_behind > 0
-        logger.info(f"[Updater] 远端检查完成: 落后 {commits_behind} 个提交 (has_update={has_update})")
-
-        return {
-            **ver_info,
-            "success": True,
-            "remote_commit": remote_commit,
-            "has_update": has_update,
-            "commits_behind": commits_behind,
-            "changelog": changelog,
-        }
+            return {
+                **ver_info,
+                "success": True,
+                "remote_commit": remote_commit,
+                "has_update": has_update,
+                "commits_behind": commits_behind,
+                "changelog": changelog,
+            }
+        finally:
+            self._update_lock.release()
 
     def _has_changed_between(self, prev_commit: str, new_commit: str, rel_path: str) -> bool:
         if not prev_commit or prev_commit == "unknown" or not new_commit:
@@ -363,26 +442,30 @@ class SystemUpdater:
         new_commit_full: str,
         force: bool,
         log_step: Callable[[str], None],
-    ) -> None:
+    ) -> str | None:
         pyproject_path = self.root_dir / "pyproject.toml"
         if not pyproject_path.exists():
-            return
+            return None
 
         changed = self._has_changed_between(prev_commit_full, new_commit_full, "pyproject.toml")
         if not changed and not force:
             log_step("依赖清单 pyproject.toml 未发生变化，跳过 pip 安装")
-            return
+            return None
 
         log_step("正在同步 Python 依赖 (pip install --prefer-binary -e .)...")
         pip_cmd = [sys.executable, "-m", "pip", "install", "--prefer-binary", "-e", "."]
-        if sys.prefix == sys.base_prefix:
+        allow_break = (
+            os.environ.get("WEABOT_ALLOW_BREAK_SYSTEM_PACKAGES", "").strip().lower() == "true"
+        )
+        if sys.prefix == sys.base_prefix and allow_break:
             pip_cmd.append("--break-system-packages")
 
-        pip_env = os.environ.copy()
+        extra_env: dict[str, str] = {}
         proxy_url = self._effective_proxy_url()
         if proxy_url:
-            pip_env["HTTP_PROXY"] = proxy_url
-            pip_env["HTTPS_PROXY"] = proxy_url
+            extra_env["HTTP_PROXY"] = proxy_url
+            extra_env["HTTPS_PROXY"] = proxy_url
+        pip_env = _sanitized_subprocess_env(extra_env)
 
         try:
             pip_res = subprocess.run(
@@ -397,13 +480,16 @@ class SystemUpdater:
             )
             if pip_res.returncode == 0:
                 log_step("Python 依赖检查与同步完成")
-            else:
-                detail = (pip_res.stderr or pip_res.stdout or "").strip()[:200]
-                log_step(f"⚠️ pip 安装依赖提示警告: {detail}")
+                return None
+            detail = (pip_res.stderr or pip_res.stdout or "").strip()[:200]
+            log_step(f"❌ pip 安装依赖失败: {detail}")
+            return f"Python 依赖安装失败: {detail}"
         except subprocess.TimeoutExpired:
-            log_step("⚠️ pip 安装依赖超时，跳过依赖安装继续后续步骤")
+            log_step("❌ pip 安装依赖超时")
+            return "Python 依赖安装超时"
         except Exception as exc:
-            log_step(f"⚠️ 执行 pip 异常: {exc}")
+            log_step(f"❌ 执行 pip 异常: {exc}")
+            return f"Python 依赖安装异常: {exc}"
 
     def _build_frontend_bundle(
         self,
@@ -430,7 +516,7 @@ class SystemUpdater:
             log_step("⚠️ 未检测到 npm 命令，跳过前端自动构建（请手动执行 npm run build）")
             return None
 
-        npm_env = os.environ.copy()
+        npm_env = _sanitized_subprocess_env()
         npm_bin_dir = str(Path(npm_cmd).parent)
         npm_env["PATH"] = f"{npm_bin_dir}{os.pathsep}{npm_env.get('PATH', '')}"
         proxy_url = self._effective_proxy_url()
@@ -445,10 +531,11 @@ class SystemUpdater:
         node_modules_missing = not (web_dir / "node_modules").exists()
 
         if pkg_changed or node_modules_missing:
-            log_step("正在同步前端 npm 依赖 (npm install)...")
+            npm_subcmd = "ci" if (web_dir / "package-lock.json").exists() else "install"
+            log_step(f"正在同步前端 npm 依赖 (npm {npm_subcmd})...")
             try:
                 install_res = subprocess.run(
-                    [npm_cmd, "install"],
+                    [npm_cmd, npm_subcmd],
                     cwd=str(web_dir),
                     capture_output=True,
                     text=True,
@@ -459,13 +546,13 @@ class SystemUpdater:
                 )
                 if install_res.returncode != 0:
                     detail = (install_res.stderr or install_res.stdout or "").strip()[:240]
-                    log_step(f"❌ npm install 失败: {detail}")
+                    log_step(f"❌ npm {npm_subcmd} 失败: {detail}")
                     return f"前端依赖安装失败，已取消重启: {detail}"
             except subprocess.TimeoutExpired:
-                log_step("❌ npm install 超时")
+                log_step(f"❌ npm {npm_subcmd} 超时")
                 return "前端依赖安装超时，已取消重启"
             except Exception as exc:
-                log_step(f"❌ npm install 执行异常: {exc}")
+                log_step(f"❌ npm {npm_subcmd} 执行异常: {exc}")
                 return f"前端依赖安装异常: {exc}"
 
         log_step("正在构建前端控制台产物 (npm run build)...")
@@ -493,6 +580,22 @@ class SystemUpdater:
             log_step(f"❌ 前端构建异常: {exc}")
             return f"前端构建异常: {exc}"
 
+    def _rollback_if_head_moved(
+        self, prev_commit_full: str, log_step: Callable[[str], None]
+    ) -> None:
+        if not prev_commit_full:
+            return
+        head_res = self._run_git(["rev-parse", "HEAD"], timeout=5)
+        cur_head = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
+        if cur_head and cur_head == prev_commit_full:
+            return
+        rb_res = self._run_git(["reset", "--hard", prev_commit_full], timeout=15)
+        if rb_res.returncode == 0:
+            log_step(f"已回滚代码至更新前提交: {prev_commit_full[:8]}")
+        else:
+            rb_err = (rb_res.stderr or rb_res.stdout or "").strip()
+            log_step(f"⚠️ 代码回滚失败: {rb_err}")
+
     def execute_update(
         self,
         *,
@@ -511,6 +614,7 @@ class SystemUpdater:
             }
 
         self.is_updating = True
+        self._update_owner_tid = threading.get_ident()
         execution_logs: list[str] = []
 
         def log_step(msg: str) -> None:
@@ -527,7 +631,14 @@ class SystemUpdater:
                     "logs": execution_logs,
                 }
 
-            branch = str(ver_info.get("branch") or "main")
+            try:
+                branch = _validate_branch_name(str(ver_info.get("branch") or "main"))
+            except ValueError as exc:
+                return {
+                    "success": False,
+                    "error": f"非法分支名: {exc}",
+                    "logs": execution_logs,
+                }
             prev_commit = str(ver_info.get("current_commit") or "unknown")
             prev_commit_full = str(ver_info.get("current_commit_full") or "")
             remote_name = "origin"
@@ -687,11 +798,13 @@ class SystemUpdater:
                         capture_output=True,
                         text=True,
                         timeout=20,
+                        env=_sanitized_subprocess_env(),
                     )
                     if compile_res.returncode != 0:
                         comp_err = (compile_res.stderr or compile_res.stdout or "").strip()
                         log_step(f"❌ Python 代码语法检查未通过: {comp_err[:200]}")
                         log_step("⚠️ 已取消自动重启以保护在线服务！")
+                        self._rollback_if_head_moved(prev_commit_full, log_step)
                         return {
                             "success": False,
                             "error": f"代码语法检查未通过，取消重启: {comp_err[:120]}",
@@ -707,12 +820,19 @@ class SystemUpdater:
 
             # Step 5: Sync Python dependencies if pyproject.toml changed
             if install_deps:
-                self._install_python_deps(
+                deps_err = self._install_python_deps(
                     prev_commit_full=prev_commit_full,
                     new_commit_full=new_commit_full,
                     force=force,
                     log_step=log_step,
                 )
+                if deps_err:
+                    self._rollback_if_head_moved(prev_commit_full, log_step)
+                    return {
+                        "success": False,
+                        "error": deps_err,
+                        "logs": execution_logs,
+                    }
 
             # Step 6: Rebuild frontend Vite bundle if web/ changed
             if build_frontend:
@@ -723,6 +843,7 @@ class SystemUpdater:
                     log_step=log_step,
                 )
                 if build_err:
+                    self._rollback_if_head_moved(prev_commit_full, log_step)
                     return {
                         "success": False,
                         "error": build_err,
@@ -763,10 +884,19 @@ class SystemUpdater:
             }
         finally:
             self.is_updating = False
+            self._update_owner_tid = None
             self._update_lock.release()
 
-    def schedule_restart(self, delay: float = 1.5) -> None:
+    def schedule_restart(
+        self, delay: float = 1.5, *, _from_update: bool = False
+    ) -> tuple[bool, str]:
         """Schedule a delayed service restart so HTTP response finishes flushing first."""
+        is_from_update = _from_update or (self._update_owner_tid == threading.get_ident())
+        with self._restart_lock:
+            if (not is_from_update and self._update_lock.locked()) or self._restart_scheduled:
+                return False, "系统正在更新或已安排重启，请勿重复操作"
+            self._restart_scheduled = True
+
         clamped_delay = max(0.5, min(float(delay), 10.0))
 
         def _worker() -> None:
@@ -775,6 +905,7 @@ class SystemUpdater:
 
         t = threading.Thread(target=_worker, daemon=True, name="ServiceRestarter")
         t.start()
+        return True, "服务平滑重启信号已下发"
 
     def _perform_restart(self) -> None:
         mode = self._detect_restart_mode()
@@ -791,11 +922,19 @@ class SystemUpdater:
             except Exception as exc:
                 logger.warning(f"[Updater] 重启前回调执行异常: {exc}")
 
-        close_file_handlers()
-
         if mode in {"exit", "docker", "systemd"}:
             logger.info(f"[Updater] 当前处于 {mode} 托管模式，退出进程等待守护程序拉起...")
-            os._exit(0)
+            close_file_handlers()
+            if sys.platform != "win32":
+                fallback = threading.Timer(15.0, lambda: os._exit(0))
+                fallback.daemon = True
+                fallback.start()
+                try:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                except Exception:
+                    os._exit(0)
+            else:
+                os._exit(0)
             return
 
         # Standalone mode: spawn a detached mini-launcher that waits briefly, then launches python -m weabot.cli
@@ -843,5 +982,6 @@ class SystemUpdater:
         except Exception as exc:
             logger.error(f"[Updater] 启动独立重启守护进程失败: {exc}")
 
+        close_file_handlers()
         time.sleep(0.2)
         os._exit(0)

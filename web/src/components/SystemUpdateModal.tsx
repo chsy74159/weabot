@@ -56,8 +56,14 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
   const logsEndRef = useRef<HTMLDivElement | null>(null);
   const pollDelayTimer = useRef<number | null>(null);
   const pollInterval = useRef<number | null>(null);
+  const reloadTimer = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const pollSessionRef = useRef(0);
+  const healthInFlightRef = useRef(false);
 
   const clearPollTimers = useCallback(() => {
+    pollSessionRef.current += 1;
+    healthInFlightRef.current = false;
     if (pollDelayTimer.current !== null) {
       window.clearTimeout(pollDelayTimer.current);
       pollDelayTimer.current = null;
@@ -66,10 +72,18 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
       window.clearInterval(pollInterval.current);
       pollInterval.current = null;
     }
+    if (reloadTimer.current !== null) {
+      window.clearTimeout(reloadTimer.current);
+      reloadTimer.current = null;
+    }
   }, []);
 
   useEffect(() => {
-    return () => clearPollTimers();
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearPollTimers();
+    };
   }, [clearPollTimers]);
 
   useEffect(() => {
@@ -123,6 +137,7 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
   const startPollOnlineAndReload = useCallback(
     (prevPid?: number) => {
       clearPollTimers();
+      const session = pollSessionRef.current;
       setRestarting(true);
       setRestartReady(false);
       setRestartTimedOut(false);
@@ -133,14 +148,23 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
       let consecutiveOk = 0;
 
       pollDelayTimer.current = window.setTimeout(() => {
+        if (!mountedRef.current || pollSessionRef.current !== session) return;
         pollInterval.current = window.setInterval(async () => {
+          if (!mountedRef.current || pollSessionRef.current !== session) {
+            clearPollTimers();
+            return;
+          }
+          if (healthInFlightRef.current) return;
+          healthInFlightRef.current = true;
           attempt += 1;
           setRestartSeconds(Math.max(1, Math.round(attempt * 1.5)));
 
           try {
             const resp = await fetch('/api/health', { cache: 'no-store' });
+            if (!mountedRef.current || pollSessionRef.current !== session) return;
             if (resp.ok) {
               const data = (await resp.json()) as { pid?: number };
+              if (!mountedRef.current || pollSessionRef.current !== session) return;
               consecutiveOk += 1;
               const pidChanged =
                 typeof data.pid === 'number' &&
@@ -149,9 +173,13 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
                 data.pid !== prevPid;
               if (sawDrop || pidChanged || consecutiveOk >= 3) {
                 clearPollTimers();
+                if (!mountedRef.current) return;
                 setRestartReady(true);
-                window.setTimeout(() => {
-                  window.location.reload();
+                reloadTimer.current = window.setTimeout(() => {
+                  reloadTimer.current = null;
+                  if (mountedRef.current) {
+                    window.location.reload();
+                  }
                 }, 700);
                 return;
               }
@@ -160,11 +188,16 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
               consecutiveOk = 0;
             }
           } catch {
+            if (!mountedRef.current || pollSessionRef.current !== session) return;
             sawDrop = true;
             consecutiveOk = 0;
+          } finally {
+            if (pollSessionRef.current === session) {
+              healthInFlightRef.current = false;
+            }
           }
 
-          if (attempt >= 40) {
+          if (attempt >= 40 && mountedRef.current && pollSessionRef.current === session) {
             clearPollTimers();
             setRestartTimedOut(true);
           }
@@ -174,6 +207,15 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
     [clearPollTimers],
   );
 
+  const handleClose = useCallback(() => {
+    if (updating || (restarting && !restartTimedOut)) return;
+    clearPollTimers();
+    setRestarting(false);
+    setRestartReady(false);
+    setRestartTimedOut(false);
+    onClose();
+  }, [clearPollTimers, onClose, restartTimedOut, restarting, updating]);
+
   const runExecuteUpdate = async () => {
     setForceConfirmOpen(false);
     setUpdating(true);
@@ -181,7 +223,8 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
     setTerminalStatus('执行中...');
     setLogs(['> 正在启动版本升级引擎...']);
 
-    const prevPid = checkResult?.pid ?? versionInfo?.pid;
+    const prevPid =
+      checkResult?.version_info?.pid ?? checkResult?.pid ?? versionInfo?.pid;
 
     try {
       const res = await api.systemUpdate({
@@ -235,7 +278,8 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
 
   const handleConfirmRestartOnly = async () => {
     setRestartConfirmOpen(false);
-    const prevPid = checkResult?.pid ?? versionInfo?.pid;
+    const prevPid =
+      checkResult?.version_info?.pid ?? checkResult?.pid ?? versionInfo?.pid;
     try {
       const res = await api.systemRestart(1.5);
       if (res.success) {
@@ -252,7 +296,8 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
 
   if (!open) return null;
 
-  const info = checkResult?.is_git ? checkResult : versionInfo;
+  const info =
+    checkResult?.version_info ?? (checkResult?.current_commit ? checkResult : versionInfo);
   const shortCommit = info?.current_commit || 'unknown';
   const branch = info?.branch || 'main';
   const hasUpdate = Boolean(checkResult?.success && checkResult?.has_update);
@@ -283,8 +328,8 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
               </div>
             </div>
             <button
-              onClick={onClose}
-              disabled={updating}
+              onClick={handleClose}
+              disabled={updating || (restarting && !restartTimedOut)}
               className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200 disabled:opacity-40"
             >
               <X className="h-4 w-4" />
@@ -556,8 +601,8 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={onClose}
-                disabled={updating}
+                onClick={handleClose}
+                disabled={updating || (restarting && !restartTimedOut)}
                 className="rounded-xl bg-slate-800 hover:bg-slate-700 px-4 py-2 text-xs font-semibold text-slate-300 disabled:opacity-50"
               >
                 关闭
@@ -587,7 +632,9 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
       <ConfirmModal
         open={forceConfirmOpen}
         title="确认强制覆盖更新"
-        description="强制覆盖模式会先将当前工作区改动（含未追踪文件）安全备份到 git stash，然后将本地代码重置为远端最新提交并重建前端。\n\n确认继续执行吗？"
+        description={
+          '强制覆盖模式会先将当前工作区改动（含未追踪文件）安全备份到 git stash，然后将本地代码重置为远端最新提交并重建前端。\n\n确认继续执行吗？'
+        }
         confirmLabel="确认强制更新"
         onConfirm={() => void runExecuteUpdate()}
         onCancel={() => setForceConfirmOpen(false)}
@@ -596,7 +643,9 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
       <ConfirmModal
         open={restartConfirmOpen}
         title="确认平滑重启后台服务"
-        description="重启前会先暂停自动策略触发，服务将短暂中断 2~5 秒并在就绪后自动刷新控制台页面。\n\n确认立即重启吗？"
+        description={
+          '重启前会先暂停自动策略触发，服务将短暂中断 2~5 秒并在就绪后自动刷新控制台页面。\n\n确认立即重启吗？'
+        }
         confirmLabel="立即重启"
         danger={false}
         onConfirm={() => void handleConfirmRestartOnly()}

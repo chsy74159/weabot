@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertOctagon,
+  AlertTriangle,
   CloudDownload,
   CloudSun,
   Layers,
@@ -14,13 +15,16 @@ import {
   Repeat,
   Settings,
   Sliders,
+  WifiOff,
+  X,
   Zap,
 } from 'lucide-react';
 import type { DashboardSnapshot, RuntimeSettingsData, SystemVersionInfo } from './types/api';
-import { api, getStoredToken, setStoredToken, UnauthorizedError } from './lib/apiClient';
+import { api, clearStoredToken, getStoredToken, UnauthorizedError } from './lib/apiClient';
 import { WeabotWsClient, type WsConnectionStatus } from './lib/wsClient';
 import { AuthGate } from './components/AuthGate';
 import { ConfirmModal } from './components/ConfirmModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { KpiStrip } from './components/KpiStrip';
 import { CountdownSpotlight } from './components/CountdownSpotlight';
 import { LogDrawer } from './components/LogDrawer';
@@ -39,6 +43,8 @@ export const App: React.FC = () => {
   const [authChecking, setAuthChecking] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
+  const [authInitError, setAuthInitError] = useState<string | null>(null);
+  const [authRetrying, setAuthRetrying] = useState(false);
 
   const [tab, setTab] = useState<TabKey>('markets');
   const [weatherJumpCity, setWeatherJumpCity] = useState<string | null>(null);
@@ -52,6 +58,7 @@ export const App: React.FC = () => {
 
   const [estopConfirmOpen, setEstopConfirmOpen] = useState(false);
   const [clearHaltOpen, setClearHaltOpen] = useState(false);
+  const [remoteCancelWarning, setRemoteCancelWarning] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [refreshingAccount, setRefreshingAccount] = useState(false);
 
@@ -62,17 +69,35 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
   const toastTimer = useRef<number | null>(null);
   const wsClientRef = useRef<WeabotWsClient | null>(null);
+  const prevOpenOrdersCountRef = useRef<number>(0);
 
   const showToast = useCallback((msg: string, isError = false) => {
     setToast({ msg, isError });
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 4500);
+    toastTimer.current = window.setTimeout(() => {
+      toastTimer.current = null;
+      setToast(null);
+    }, 4500);
   }, []);
 
-  const checkAuth = useCallback(async () => {
-    setAuthChecking(true);
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current !== null) {
+        window.clearTimeout(toastTimer.current);
+        toastTimer.current = null;
+      }
+    };
+  }, []);
+
+  const checkAuth = useCallback(async (isRetry = false) => {
+    if (isRetry) {
+      setAuthRetrying(true);
+    } else {
+      setAuthChecking(true);
+    }
     try {
       const st = await api.authStatus();
+      setAuthInitError(null);
       setAuthRequired(st.auth_required);
       if (!st.auth_required) {
         setAuthenticated(true);
@@ -89,30 +114,56 @@ export const App: React.FC = () => {
           setAuthenticated(false);
         }
       }
-    } catch {
+    } catch (err) {
       setAuthenticated(false);
+      const detail = err instanceof Error ? err.message.trim() : '';
+      setAuthInitError(
+        detail
+          ? `无法连接后端服务（${detail}），请检查服务是否启动或网络代理状态`
+          : '无法连接后端服务，请检查服务是否启动或网络代理状态',
+      );
     } finally {
       setAuthChecking(false);
+      setAuthRetrying(false);
     }
   }, []);
 
   useEffect(() => {
-    void checkAuth();
+    void checkAuth(false);
   }, [checkAuth]);
 
-  const refreshAll = useCallback(async (forceBalanceRefresh = false) => {
-    if (forceBalanceRefresh) setRefreshingAccount(true);
-    try {
-      const snap = await api.dashboard(forceBalanceRefresh);
-      setSnapshot(snap);
-      setServerOffsetSec(snap.ts - Date.now() / 1000);
-    } catch (err) {
-      if (err instanceof UnauthorizedError) {
-        setAuthenticated(false);
+  useEffect(() => {
+    if (!authInitError || authRetrying) return;
+    const timer = window.setTimeout(() => {
+      void checkAuth(true);
+    }, 5000);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [authInitError, authRetrying, checkAuth]);
+
+  const refreshAll = useCallback(
+    async (forceBalanceRefresh = false, showErrorToast = forceBalanceRefresh) => {
+      if (forceBalanceRefresh) setRefreshingAccount(true);
+      try {
+        const snap = await api.dashboard(forceBalanceRefresh);
+        setSnapshot(snap);
+        setServerOffsetSec(snap.ts - Date.now() / 1000);
+      } catch (err) {
+        if (err instanceof UnauthorizedError) {
+          setAuthenticated(false);
+        } else if (showErrorToast) {
+          showToast(err instanceof Error ? err.message : '刷新账户与盘口数据失败', true);
+        }
+      } finally {
+        if (forceBalanceRefresh) setRefreshingAccount(false);
       }
-    } finally {
-      if (forceBalanceRefresh) setRefreshingAccount(false);
-    }
+    },
+    [showToast],
+  );
+
+  const handleConsumeJumpCity = useCallback(() => {
+    setWeatherJumpCity(null);
   }, []);
 
   const openReflowModal = useCallback(async () => {
@@ -155,6 +206,15 @@ export const App: React.FC = () => {
     };
   }, [authenticated, refreshAll, refreshSystemVersion]);
 
+  useEffect(() => {
+    if (!snapshot) return;
+    const currentOpenOrders = snapshot.open_orders.length;
+    if (remoteCancelWarning && prevOpenOrdersCountRef.current > 0 && currentOpenOrders === 0) {
+      setRemoteCancelWarning(null);
+    }
+    prevOpenOrdersCountRef.current = currentOpenOrders;
+  }, [snapshot, remoteCancelWarning]);
+
   const handleToggleBot = async () => {
     if (!snapshot) return;
     setActionBusy(true);
@@ -164,6 +224,7 @@ export const App: React.FC = () => {
         showToast('实盘自动交易已暂停');
       } else {
         await api.startBot(false);
+        setRemoteCancelWarning(null);
         showToast('实盘自动交易已启动');
       }
       await refreshAll();
@@ -191,7 +252,15 @@ export const App: React.FC = () => {
     setActionBusy(true);
     try {
       const res = await api.emergencyHalt();
-      showToast(`紧急熔断已激活，已撤销 ${res.cancelled_orders} 笔挂单`, true);
+      if (res.remote_cancel_ok === false) {
+        const warnMsg =
+          '紧急熔断已激活，但远端 CLOB 撤单失败！交易所可能仍有活跃挂单，系统正逐笔对账，请立即核查订单页或交易所。';
+        setRemoteCancelWarning(warnMsg);
+        showToast(warnMsg, true);
+      } else {
+        setRemoteCancelWarning(null);
+        showToast(`紧急熔断已激活，已撤销 ${res.cancelled_orders} 笔挂单`);
+      }
       setEstopConfirmOpen(false);
       await refreshAll();
     } catch (err) {
@@ -205,6 +274,7 @@ export const App: React.FC = () => {
     setActionBusy(true);
     try {
       await api.startBot(true);
+      setRemoteCancelWarning(null);
       showToast('已解除紧急熔断并恢复实盘策略');
       setClearHaltOpen(false);
       await refreshAll();
@@ -215,15 +285,17 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSaveReflow = async (patch: Record<string, unknown>) => {
+  const handleSaveReflow = async (patch: Record<string, unknown>): Promise<boolean> => {
     setSavingReflow(true);
     try {
       const res = await api.updateSettings(patch);
       setRuntimeSettings(res.runtime);
       showToast('资金回流配置已保存');
       await refreshAll();
+      return true;
     } catch (err) {
       showToast(err instanceof Error ? err.message : '保存回流配置失败', true);
+      return false;
     } finally {
       setSavingReflow(false);
     }
@@ -233,6 +305,42 @@ export const App: React.FC = () => {
     return (
       <div className="min-h-screen bg-[#0b0f19] flex items-center justify-center text-sm text-slate-400">
         正在连接 Weabot 2.0 引擎...
+      </div>
+    );
+  }
+
+  if (authInitError) {
+    return (
+      <div className="min-h-screen bg-[#0b0f19] flex items-center justify-center p-4">
+        <div className="w-full max-w-md rounded-2xl border border-rose-500/35 bg-[#131b2b] p-6 shadow-2xl">
+          <div className="flex items-center gap-3 mb-4">
+            <div className="h-10 w-10 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center text-rose-400">
+              <WifiOff className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-semibold text-slate-100">无法连接 Weabot 2.0 后端服务</h1>
+              <p className="text-xs text-slate-400">初始化鉴权状态探测失败，控制台暂未就绪</p>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-rose-500/35 bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-200 leading-relaxed mb-4">
+            {authInitError}
+          </div>
+
+          <p className="text-xs text-slate-400 mb-4">
+            系统将每 5 秒自动尝试重连，您也可以确认后端进程或代理状态后点击下方按钮立即重试。
+          </p>
+
+          <button
+            type="button"
+            onClick={() => void checkAuth(true)}
+            disabled={authRetrying}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 px-4 py-2.5 text-sm font-medium text-white transition"
+          >
+            <RefreshCw className={`h-4 w-4 ${authRetrying ? 'animate-spin' : ''}`} />
+            <span>{authRetrying ? '正在重新连接...' : '重新连接'}</span>
+          </button>
+        </div>
       </div>
     );
   }
@@ -393,7 +501,7 @@ export const App: React.FC = () => {
             {authRequired && (
               <button
                 onClick={() => {
-                  setStoredToken('');
+                  clearStoredToken();
                   setAuthenticated(false);
                 }}
                 title="退出登录"
@@ -412,7 +520,10 @@ export const App: React.FC = () => {
             return (
               <button
                 key={item.key}
-                onClick={() => setTab(item.key)}
+                onClick={() => {
+                  if (item.key !== 'weather') setWeatherJumpCity(null);
+                  setTab(item.key);
+                }}
                 className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium whitespace-nowrap border-b-2 transition ${
                   active
                     ? 'border-cyan-400 text-cyan-300 bg-cyan-500/5'
@@ -437,6 +548,36 @@ export const App: React.FC = () => {
           })}
         </div>
       </header>
+
+      {/* 远端撤单失败持久告警横幅 */}
+      {remoteCancelWarning && (
+        <div role="alert" className="bg-red-950/95 border-b-2 border-red-500 shadow-lg">
+          <div className="max-w-[1440px] mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2.5 text-red-100 font-semibold">
+              <AlertTriangle className="h-4 w-4 text-red-400 shrink-0 animate-pulse" />
+              <span>{remoteCancelWarning}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setTab('trading')}
+                className="rounded-lg border border-red-400/50 bg-red-900/70 hover:bg-red-800 px-2.5 py-1 font-medium text-red-100 transition"
+              >
+                核查订单页
+              </button>
+              <button
+                type="button"
+                onClick={() => setRemoteCancelWarning(null)}
+                aria-label="忽略远端撤单告警"
+                className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-950 hover:bg-red-900 px-2.5 py-1 text-red-200 transition"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>忽略</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 紧急熔断横幅 */}
       {emergencyHalted && (
@@ -471,56 +612,74 @@ export const App: React.FC = () => {
         />
 
         {tab === 'markets' && (
-          <MarketsPage
-            events={snapshot?.markets ?? []}
-            signerReady={signerReady}
-            serverOffsetSec={serverOffsetSec}
-            onRefresh={() => void refreshAll()}
-            onJumpToWeather={(city) => {
-              setWeatherJumpCity(city);
-              setTab('weather');
-            }}
-            onToast={showToast}
-          />
+          <ErrorBoundary fallbackTitle="实时气温盘口大厅渲染异常" onReset={() => void refreshAll(false, true)}>
+            <MarketsPage
+              events={snapshot?.markets ?? []}
+              signerReady={signerReady}
+              serverOffsetSec={serverOffsetSec}
+              onRefresh={() => void refreshAll(false, true)}
+              onJumpToWeather={(city) => {
+                setWeatherJumpCity(city);
+                setTab('weather');
+              }}
+              onToast={showToast}
+            />
+          </ErrorBoundary>
         )}
 
         {tab === 'trading' && (
-          <TradingPositionsPage
-            snapshot={snapshot}
-            serverOffsetSec={serverOffsetSec}
-            onRefresh={() => void refreshAll()}
-            onOpenReflowModal={() => void openReflowModal()}
-            onToast={showToast}
-          />
+          <ErrorBoundary fallbackTitle="交易记录与持仓页面渲染异常" onReset={() => void refreshAll(false, true)}>
+            <TradingPositionsPage
+              snapshot={snapshot}
+              serverOffsetSec={serverOffsetSec}
+              onRefresh={() => void refreshAll(false, true)}
+              onOpenReflowModal={() => void openReflowModal()}
+              onToast={showToast}
+            />
+          </ErrorBoundary>
         )}
 
         {tab === 'weather' && (
-          <WeatherOraclePage initialCity={weatherJumpCity} onToast={showToast} />
+          <ErrorBoundary fallbackTitle="城市气象雷达页面渲染异常" onReset={() => void refreshAll(false, true)}>
+            <WeatherOraclePage
+              initialCity={weatherJumpCity}
+              onInitialCityConsumed={handleConsumeJumpCity}
+              onToast={showToast}
+            />
+          </ErrorBoundary>
         )}
 
-        {tab === 'strategies' && <StrategiesPage onToast={showToast} />}
+        {tab === 'strategies' && (
+          <ErrorBoundary fallbackTitle="策略设置页面渲染异常" onReset={() => void refreshAll(false, true)}>
+            <StrategiesPage onToast={showToast} />
+          </ErrorBoundary>
+        )}
 
         {tab === 'fast' && (
-          <FastReactionPage
-            fastStatus={snapshot?.fast_reaction ?? null}
-            onRefresh={() => void refreshAll()}
-            onToast={showToast}
-          />
+          <ErrorBoundary fallbackTitle="迅捷下单页面渲染异常" onReset={() => void refreshAll(false, true)}>
+            <FastReactionPage
+              fastStatus={snapshot?.fast_reaction ?? null}
+              onRefresh={() => void refreshAll(false, true)}
+              onToast={showToast}
+            />
+          </ErrorBoundary>
         )}
 
         {tab === 'settings' && (
-          <SettingsPage
-            onToast={showToast}
-            systemVersion={systemVersion}
-            commitsBehind={commitsBehind}
-            onOpenUpdateModal={() => setUpdateModalOpen(true)}
-            onRefreshVersion={refreshSystemVersion}
-          />
+          <ErrorBoundary fallbackTitle="系统与网络配置页面渲染异常" onReset={() => void refreshAll(false, true)}>
+            <SettingsPage
+              onToast={showToast}
+              systemVersion={systemVersion}
+              commitsBehind={commitsBehind}
+              onOpenUpdateModal={() => setUpdateModalOpen(true)}
+              onRefreshVersion={refreshSystemVersion}
+            />
+          </ErrorBoundary>
         )}
 
         <LogDrawer
           logs={snapshot?.logs ?? []}
-          onRefresh={() => void refreshAll()}
+          onRefresh={() => void refreshAll(false, true)}
           onToast={showToast}
         />
       </main>
@@ -537,7 +696,9 @@ export const App: React.FC = () => {
       <ConfirmModal
         open={estopConfirmOpen}
         title="确认触发紧急熔断 (E-STOP)"
-        description="紧急熔断将立即停止所有自动策略、撤销全部未成交挂单，并锁定 Fail-Closed 状态直至手动解除。\n\n确认立即执行吗？"
+        description={
+          '紧急熔断将立即停止所有自动策略、撤销全部未成交挂单，并锁定 Fail-Closed 状态直至手动解除。\n\n确认立即执行吗？'
+        }
         confirmLabel="立即熔断"
         loading={actionBusy}
         onConfirm={handleConfirmEstop}

@@ -16,7 +16,10 @@ web/dist/
 data/*.db
 data/*.db-*
 data/*.sqlite*
+data/*.bak
+data/*.tmp
 data/runtime_config.json
+data/runtime_config.json.tmp
 logs/
 backups/
 .cache/

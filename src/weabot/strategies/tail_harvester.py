@@ -60,11 +60,12 @@ class CandidateEvaluation:
 
 
 def resolve_tick_step(strategy: StrategyConfig, market: MarketOutcomeSpec, top: BinaryTopOfBook) -> Decimal:
-    """Match original Weatherbot tick_step_mode ('auto' | '0.001' | '0.01')."""
+    """Match original Weatherbot tick_step_mode ('auto' | '0.001' | '0.01'), respecting market.tick_size."""
+    min_tick = market.tick_size if market.tick_size > Decimal("0") else Decimal("0.001")
     if strategy.tick_step_mode == "0.001":
-        return Decimal("0.001")
+        return max(Decimal("0.001"), min_tick)
     if strategy.tick_step_mode == "0.01":
-        return Decimal("0.01")
+        return max(Decimal("0.01"), min_tick)
     # auto: inspect market tick_size & orderbook decimal precision
     if market.tick_size > Decimal("0"):
         return market.tick_size
@@ -73,8 +74,8 @@ def resolve_tick_step(strategy: StrategyConfig, market: MarketOutcomeSpec, top: 
             norm = px.normalize()
             exp = -norm.as_tuple().exponent if isinstance(norm.as_tuple().exponent, int) else 0
             if exp >= 3:
-                return Decimal("0.001")
-    return Decimal("0.001")
+                return max(Decimal("0.001"), min_tick)
+    return max(Decimal("0.001"), min_tick)
 
 
 def compute_order_sizing(
@@ -126,6 +127,12 @@ def compute_maker_limit_price(
     if top.best_bid is None or top.best_ask is None:
         return None, "缺少买卖一报价"
     tick = resolve_tick_step(strategy, market, top)
+    if market.tick_size > Decimal("0"):
+        tick = max(tick, market.tick_size)
+    max_limit_q = quantize_price_to_tick(
+        strategy.max_limit_price,
+        market.tick_size if market.tick_size > Decimal("0") else tick,
+    )
     calc_price = quantize_price_to_tick(top.best_bid + tick, tick)
 
     if strategy.strict_maker and calc_price >= top.best_ask:
@@ -135,9 +142,7 @@ def compute_maker_limit_price(
         else:
             return None, "点差仅 1 tick，严格挂单模式放弃防吃单"
 
-    final_price = min(calc_price, strategy.max_limit_price)
-    if final_price <= top.best_bid and not strategy.strict_maker:
-        final_price = min(quantize_price_to_tick(top.best_bid + tick, tick), Decimal("0.999"))
+    final_price = quantize_price_to_tick(min(calc_price, max_limit_q), tick)
 
     if final_price >= Decimal("1") or final_price <= Decimal("0.01"):
         return None, f"计算挂单价 {final_price} 超出有效范围"
@@ -240,12 +245,24 @@ def evaluate_tail_harvester(
             continue
 
         # Keep spotlight focused on relevant candidates
+        timer_key = f"{strategy.id}:{m.yes_token_id}"
         ref_price = top.best_bid if is_maker else top.best_ask
         if ref_price < min(strategy.min_price, Decimal("0.85")) - Decimal("0.08"):
+            timer.record(
+                timer_key,
+                now_ts=now_ts,
+                passed=False,
+                sustain_seconds=strategy.sustain_seconds,
+                required_ratio=strategy.duty_cycle_ratio,
+            )
             continue
 
         s_state = evaluate_bucket_settlement_state(m.bound, truth, event.category)
         reasons: list[str] = []
+
+        cond_book_fresh = not (top.updated_ts > 0 and (now_ts - top.updated_ts) > 120.0)
+        if not cond_book_fresh:
+            reasons.append("订单簿行情已过期")
 
         # 1. Peak / Trough check (original 4-mode check by default)
         if event.category == "highest":
@@ -328,24 +345,49 @@ def evaluate_tail_harvester(
                 if strategy.min_bid_price_enabled
                 else (top.best_bid > Decimal("0"))
             )
+            maker_floor_ok = fill_price is not None and fill_price >= strategy.min_price
             cond_price = (
                 fill_price is not None
                 and top.best_bid <= strategy.max_limit_price
                 and bid_min_ok
+                and maker_floor_ok
             )
             if not cond_price:
                 reasons.append(
                     maker_err
-                    or f"买一价 {top.best_bid:.3f} 不满足限价条件 (上限 {strategy.max_limit_price})"
+                    or f"买一价 {top.best_bid:.3f} 不满足限价条件 (区间 [{strategy.min_price}, {strategy.max_limit_price}])"
                 )
             cond_spread = strategy.min_spread <= top.spread <= strategy.max_spread
             if not cond_spread:
                 reasons.append(
                     f"点差 {top.spread:.4f} 超出 [{strategy.min_spread}, {strategy.max_spread}]"
                 )
-            cond_liquidity = cond_solidity
+            bid_depth_ok = top.bid_depth_usdc >= strategy.min_bid_depth_usdc
+            if not bid_depth_ok:
+                reasons.append(
+                    f"买盘深度 ${top.bid_depth_usdc:.1f} < 最低要求 ${strategy.min_bid_depth_usdc}"
+                )
+            bid2_price_ok = (
+                not strategy.min_bid2_price_enabled
+                or top.best_bid2 is None
+                or top.best_bid2 >= strategy.min_bid2_price
+            )
+            if not bid2_price_ok:
+                reasons.append(
+                    f"买二支撑价 {top.best_bid2:.3f} < {strategy.min_bid2_price}"
+                )
+            bid2_depth_ok = (
+                strategy.min_bid2_depth_usdc <= Decimal("0")
+                or top.bid2_depth_usdc >= strategy.min_bid2_depth_usdc
+            )
+            if not bid2_depth_ok:
+                reasons.append(
+                    f"买二深度 ${top.bid2_depth_usdc:.1f} < 最低要求 ${strategy.min_bid2_depth_usdc}"
+                )
+            cond_liquidity = cond_solidity and bid_depth_ok and bid2_price_ok and bid2_depth_ok
             if fill_price is None:
                 fill_price = quantize_price_to_tick(top.best_bid, m.tick_size)
+            submit_price = fill_price
         else:
             fill_price = quantize_price_to_tick(top.best_ask, m.tick_size)
             bid_min_ok = (
@@ -361,19 +403,24 @@ def evaluate_tail_harvester(
             cond_spread = top.spread <= strategy.max_spread
             if not cond_spread:
                 reasons.append(f"点差 {top.spread:.4f} > {strategy.max_spread}")
-            # Original market_taker checks bid_depth >= min_liquidity_usdc (fallback ask_depth)
-            eff_depth = max(top.bid_depth_usdc, top.ask_depth_usdc)
+            eff_depth = top.ask_depth_usdc
             cond_liquidity = eff_depth >= strategy.min_ask_depth_usdc and cond_solidity
             if eff_depth < strategy.min_ask_depth_usdc:
                 reasons.append(
-                    f"盘口深度 ${eff_depth:.1f} < 最低要求 ${strategy.min_ask_depth_usdc}"
+                    f"卖盘深度 ${eff_depth:.1f} < 最低要求 ${strategy.min_ask_depth_usdc}"
                 )
+            max_taker_cap = quantize_price_to_tick(strategy.max_price, m.tick_size)
+            submit_price = min(
+                quantize_price_to_tick(fill_price + eff_settings.max_slippage, m.tick_size),
+                max_taker_cap,
+                Decimal("0.999"),
+            )
 
         # 6. Optional Net EV gate (disabled by default when min_net_ev_per_usdc <= 0)
         win_prob = Decimal("0.998") if s_state == "LOCKED_WIN" else Decimal("0.992")
         net_ev = m.fee_schedule.net_ev_per_usdc(
             win_prob=win_prob,
-            fill_price=fill_price,
+            fill_price=submit_price,
             is_maker=is_maker,
         )
         cond_ev = (
@@ -384,15 +431,16 @@ def evaluate_tail_harvester(
         if not cond_ev:
             reasons.append(f"费后净 EV {net_ev:.4f} < {strategy.min_net_ev_per_usdc}")
 
-        # 7. Sizing (apply weather limit cap if applicable)
+        # 7. Sizing at submission price (apply weather limit cap if applicable)
         weather_cap = weather_gate.max_amount_usdc if weather_gate.should_limit else None
-        order_amount, shares = compute_order_sizing(strategy, fill_price, max_usdc_cap=weather_cap)
+        order_amount, shares = compute_order_sizing(strategy, submit_price, max_usdc_cap=weather_cap)
         cond_min_shares = shares >= m.min_order_size and order_amount >= Decimal("1")
         if not cond_min_shares:
             reasons.append(f"下单份额 {shares} < 最小要求 {m.min_order_size}")
 
         cond_passed = (
-            cond_peak
+            cond_book_fresh
+            and cond_peak
             and cond_temp_ok
             and cond_weather_ok
             and cond_price
@@ -407,7 +455,6 @@ def evaluate_tail_harvester(
             if (eff_settings.metar_hard_gate_enabled and s_state == "LOCKED_WIN")
             else strategy.sustain_seconds
         )
-        timer_key = f"{strategy.id}:{m.yes_token_id}"
         t_snap = timer.record(
             timer_key,
             now_ts=now_ts,
@@ -422,14 +469,6 @@ def evaluate_tail_harvester(
                 ("LIMIT_GTD" if strategy.limit_timeout_seconds > 0 else "LIMIT_GTC")
                 if is_maker
                 else ("MARKET_FOK" if strategy.taker_order_type == "FOK" else "MARKET_IOC")
-            )
-            submit_price = (
-                fill_price
-                if is_maker
-                else min(
-                    quantize_price_to_tick(fill_price + eff_settings.max_slippage, m.tick_size),
-                    Decimal("0.999"),
-                )
             )
             bucket_slot = int(now_ts // max(60, strategy.sustain_seconds or 60))
             intent = OrderIntent(
@@ -476,7 +515,7 @@ def evaluate_tail_harvester(
                 best_bid=top.best_bid,
                 best_ask=top.best_ask,
                 spread=top.spread,
-                ask_depth_usdc=max(top.bid_depth_usdc, top.ask_depth_usdc),
+                ask_depth_usdc=top.ask_depth_usdc,
                 net_ev_per_usdc=net_ev,
                 peak_passed=cond_peak and cond_temp_ok and cond_weather_ok,
                 peak_reasons=tuple(reasons) if reasons else ("所有入场条件满足",),

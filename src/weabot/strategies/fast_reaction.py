@@ -13,14 +13,16 @@ from zoneinfo import ZoneInfo
 
 from ..config import RuntimeSettings
 from ..domain.models import MarketOutcomeSpec, WeatherEventSpec
+from ..domain.oracle import StationDailyTruth, evaluate_bucket_settlement_state
 from ..domain.orderbook import OrderBookHub
-from ..domain.orders import OrderIntent, quantize_price_to_tick, quantize_shares
+from ..domain.orders import OrderIntent, quantize_price_to_tick
 from ..domain.weather_risk import (
     CityWeatherSummary,
     margin_c_to_unit,
     temp_c_to_unit,
 )
 from .models import StrategyConfig
+from .tail_harvester import compute_order_sizing
 
 logger = logging.getLogger("FastReactionEngine")
 _ONE = Decimal("1")
@@ -48,7 +50,7 @@ FAST_REACTION_TEMPLATES: list[dict[str, Any]] = [
     {
         "key": "standard_balanced",
         "name": "标准平衡 (BUY_NO)",
-        "description": "原版推荐默认参数：买一 >= 0.80 盯盘，1秒骤降 >= 0.50 追空买 NO（上限 0.40）",
+        "description": "原版推荐默认参数：买一 >= 0.80 盯盘，1秒骤降 >= 0.50 追空买 NO（上限 0.70）",
         "config": {
             "strategy_type": "flash_dislocation",
             "market_category": "highest",
@@ -58,7 +60,7 @@ FAST_REACTION_TEMPLATES: list[dict[str, Any]] = [
             "fast_timeout_release_seconds": 300,
             "flash_window_seconds": 1.0,
             "flash_drop_threshold": "0.50",
-            "fast_no_max_price": "0.40",
+            "fast_no_max_price": "0.70",
             "order_amount_usdc": "5",
             "taker_order_type": "IOC",
         },
@@ -76,7 +78,7 @@ FAST_REACTION_TEMPLATES: list[dict[str, Any]] = [
             "fast_timeout_release_seconds": 300,
             "flash_window_seconds": 1.5,
             "flash_drop_threshold": "0.65",
-            "fast_no_max_price": "0.35",
+            "fast_no_max_price": "0.80",
             "order_amount_usdc": "5",
             "taker_order_type": "IOC",
         },
@@ -225,6 +227,7 @@ class FastReactionEngine:
         self._token_to_event: dict[str, str] = {}  # yes_token_id -> event_id
         self._events_by_id: dict[str, WeatherEventSpec] = {}
         self._summaries_by_event: dict[str, CityWeatherSummary] = {}
+        self._truths_by_event: dict[str, StationDailyTruth] = {}
         self._strategies: list[StrategyConfig] = []
         self._settings: RuntimeSettings = RuntimeSettings()
         self._pending_rebounds: dict[str, dict[str, Any]] = {}  # key -> obs state
@@ -234,6 +237,7 @@ class FastReactionEngine:
         self._triggered_keys: set[str] = set()
         self._inflight_keys: set[str] = set()
         self._cooldown_until: dict[str, float] = {}
+        self._rebound_tasks: set[asyncio.Task[Any]] = set()
 
     def set_intent_callback(self, cb: Callable[[OrderIntent], Awaitable[None]]) -> None:
         self._on_intent_cb = cb
@@ -243,7 +247,6 @@ class FastReactionEngine:
         for obs in self._pending_rebounds.values():
             obs["cancelled"] = True
         self._pending_rebounds.clear()
-        self._inflight_keys.clear()
         logger.info("[迅捷下单] WS 重连已清空滑窗价格历史，防止跨断线误触发")
 
     def complete_trigger(
@@ -290,6 +293,7 @@ class FastReactionEngine:
         strategies: list[StrategyConfig],
         settings: RuntimeSettings,
         now_ts: float,
+        truths_by_event: dict[str, StationDailyTruth] | None = None,
     ) -> set[str]:
         """Synchronize high-temp ladders and decide WS subscriptions (returns desired token set)."""
         self._settings = settings
@@ -297,26 +301,30 @@ class FastReactionEngine:
             s for s in strategies if s.enabled and s.strategy_type == "flash_dislocation"
         ]
         self._summaries_by_event = dict(summaries_by_event)
+        self._truths_by_event = dict(truths_by_event or {})
 
-        if not settings.fast_reaction_enabled or not self._strategies:
+        matching_strats = [
+            s for s in self._strategies if s.market_category in ("highest", "both")
+        ]
+        if not settings.fast_reaction_enabled or not matching_strats:
             for t in self._targets.values():
                 if t.status == "MONITORING":
                     t.status = "IDLE"
                     t.status_reason = "迅捷引擎未开启或无启用策略"
             return set()
 
-        min_trigger = min(s.fast_trigger_price for s in self._strategies)
-        max_release = max(s.fast_max_price_release for s in self._strategies)
-        max_timeout = max(s.fast_timeout_release_seconds for s in self._strategies)
+        min_trigger = min(s.fast_trigger_price for s in matching_strats)
+        max_release = max(s.fast_max_price_release for s in matching_strats)
+        max_timeout = max(s.fast_timeout_release_seconds for s in matching_strats)
 
         valid_event_ids: set[str] = set()
         for ev in events:
-            # Original FastReactionEngine operates strictly on highest-temp today/future events
+            # Original FastReactionEngine operates strictly on highest-temp today events
             if ev.category != "highest" or not ev.is_tradable or ev.verification.station is None:
                 continue
             tz = ZoneInfo(ev.verification.station.tz_name)
             local_today = datetime.fromtimestamp(now_ts, tz=tz).date()
-            if ev.target_date < local_today:
+            if ev.target_date != local_today:
                 continue
 
             city_ov = settings.city_overrides.get(ev.verification.station.city)
@@ -516,6 +524,8 @@ class FastReactionEngine:
         tick_win_max = cur_price
         tick_max_drop = _ZERO
         for strat in self._strategies:
+            if strat.market_category not in ("both", event.category):
+                continue
             if target.city in strat.disabled_cities:
                 continue
             is_trig, win_max, drop = self._detector.check(
@@ -610,12 +620,18 @@ class FastReactionEngine:
         drop: Decimal,
         now_ts: float,
     ) -> OrderIntent | None:
-        implied_no = (_ONE - price_after).quantize(Decimal("0.0001"))
-        no_ask = max(no_book_ask, implied_no)
+        no_top = self._book_hub.top_of_book(market.no_token_id)
+        if no_top is not None and no_top.best_ask is not None and no_top.best_ask > _ZERO:
+            no_ask = no_top.best_ask
+        elif no_book_ask > _ZERO:
+            no_ask = no_book_ask
+        else:
+            no_ask = (_ONE - price_after).quantize(Decimal("0.0001"))
         if no_ask <= _ZERO or no_ask > strat.fast_no_max_price:
             return None
         fill_p = quantize_price_to_tick(no_ask, market.tick_size)
-        shares = quantize_shares(strat.order_amount_usdc, fill_p)
+        limit_p = min(strat.fast_no_max_price, fill_p)
+        amount_usdc, shares = compute_order_sizing(strat, limit_p)
         if shares < market.min_order_size:
             return None
         order_kind = "MARKET_FOK" if strat.taker_order_type == "FOK" else "MARKET_IOC"
@@ -635,8 +651,8 @@ class FastReactionEngine:
             outcome="NO",
             side="BUY",
             order_kind=order_kind,
-            limit_price=min(strat.fast_no_max_price, fill_p),
-            amount_usdc=strat.order_amount_usdc,
+            limit_price=limit_p,
+            amount_usdc=amount_usdc,
             shares=shares,
             tick_size=market.tick_size,
             min_order_size=market.min_order_size,
@@ -666,7 +682,8 @@ class FastReactionEngine:
         if ask_p < strat.fast_yes_min_price or ask_p > strat.fast_yes_max_price:
             return None
         fill_p = quantize_price_to_tick(ask_p, market.tick_size)
-        shares = quantize_shares(strat.order_amount_usdc, fill_p)
+        limit_p = min(strat.fast_yes_max_price, fill_p)
+        amount_usdc, shares = compute_order_sizing(strat, limit_p)
         if shares < market.min_order_size:
             return None
         order_kind = "MARKET_FOK" if strat.taker_order_type == "FOK" else "MARKET_IOC"
@@ -686,8 +703,8 @@ class FastReactionEngine:
             outcome="YES",
             side="BUY",
             order_kind=order_kind,
-            limit_price=min(strat.fast_yes_max_price, fill_p),
-            amount_usdc=strat.order_amount_usdc,
+            limit_price=limit_p,
+            amount_usdc=amount_usdc,
             shares=shares,
             tick_size=market.tick_size,
             min_order_size=market.min_order_size,
@@ -720,31 +737,39 @@ class FastReactionEngine:
                 f"当前价 {cur_price:.3f} 不在抄底区间 [{strat.fast_yes_min_price}, {strat.fast_yes_max_price}]",
             )
 
+        # 2. Golden Ticket Exemption (strictly open-top buckets confirmed LOCKED_WIN by fresh METAR truth)
+        truth = self._truths_by_event.get(event.event_id)
+        if (
+            market.bound.hi_int is None
+            and market.bound.lo_int is not None
+            and truth is not None
+            and truth.is_fresh
+            and evaluate_bucket_settlement_state(market.bound, truth, event.category) == "LOCKED_WIN"
+        ):
+            return True, "金牌豁免(METAR实测已锁定开放顶档必胜)"
+
+        if truth is not None:
+            s_state = evaluate_bucket_settlement_state(market.bound, truth, event.category)
+            if s_state in ("ELIMINATED", "QUANTIZATION_AMBIGUOUS"):
+                return False, f"METAR实测已否定该档位 ({s_state})"
+
         if summary is None:
             return False, "缺少城市气象汇总数据"
 
-        # Determine target temperature value in station unit
-        target_temp = (
-            Decimal(market.bound.lo_int)
-            if market.bound.lo_int is not None
-            else (Decimal(market.bound.hi_int) if market.bound.hi_int is not None else None)
-        )
         actual_max_u = (
             temp_c_to_unit(summary.observed_max_c, summary.unit)
             if summary.observed_max_c is not None
             else None
         )
 
-        # 2. Golden Ticket Exemption (physically guaranteed winner for open-top or reached bucket)
-        if target_temp is not None and actual_max_u is not None:
-            gold_margin = margin_c_to_unit(Decimal("0.2"), summary.unit)
-            # Only golden ticket if upper bound isn't breached
-            upper_ok = (
-                market.bound.hi_int is None
-                or actual_max_u < Decimal(market.bound.hi_int) + margin_c_to_unit(Decimal("0.5"), summary.unit)
-            )
-            if upper_ok and actual_max_u >= target_temp - gold_margin:
-                return True, "金牌豁免(实测最高温已达标)"
+        # Native-unit 0.5 rounding upper-bound check for middle and open-bottom buckets
+        if market.bound.hi_int is not None and actual_max_u is not None:
+            upper_boundary = Decimal(market.bound.hi_int) + Decimal("0.5")
+            if actual_max_u >= upper_boundary:
+                return (
+                    False,
+                    f"最高温 {actual_max_u:.2f}°{summary.unit} 已突破档位上限 {upper_boundary:.1f}°{summary.unit}",
+                )
 
         # 3. Weather check
         if strat.safety_weather_check:
@@ -758,7 +783,7 @@ class FastReactionEngine:
             ):
                 return False, f"气象防护拦截 (风险={summary.weather_risk_level}, 降雨={summary.has_rain})"
 
-        # 4. Peak-time check (block if past peak hour without reaching target)
+        # 4. Peak-time check (block if past peak hour without Golden Ticket exemption)
         if strat.safety_peak_time_check:
             station = event.verification.station
             assert station is not None
@@ -772,12 +797,16 @@ class FastReactionEngine:
             if local_dt.hour >= peak_h:
                 return False, f"已过达峰时间 {peak_h:02d}:00 且未触发金牌豁免"
 
-        # 5. Temp-gap check
-        if actual_max_u is None or target_temp is None:
-            return False, "缺少实测最高温或目标温度"
-        gap_limit = margin_c_to_unit(strat.safety_temp_gap, summary.unit)
-        if (target_temp - actual_max_u) > gap_limit:
-            return False, f"温差 {(target_temp - actual_max_u):.2f}°{summary.unit} > 上限 {gap_limit:.2f}"
+        # 5. Temp-gap / lower-activation check (open-bottom buckets have no activation floor)
+        if actual_max_u is None:
+            return False, "缺少实测最高温"
+        if market.bound.lo_int is None and market.bound.hi_int is None:
+            return False, "缺少有效目标温度边界"
+        if market.bound.lo_int is not None:
+            target_floor = Decimal(market.bound.lo_int)
+            gap_limit = margin_c_to_unit(strat.safety_temp_gap, summary.unit)
+            if (target_floor - actual_max_u) > gap_limit:
+                return False, f"温差 {(target_floor - actual_max_u):.2f}°{summary.unit} > 上限 {gap_limit:.2f}"
 
         return True, "5重抄底防护通过"
 
@@ -802,7 +831,7 @@ class FastReactionEngine:
         self._pending_rebounds[key] = obs
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(
+            task = loop.create_task(
                 self._wait_and_confirm_rebound(
                     key=key,
                     obs=obs,
@@ -815,6 +844,8 @@ class FastReactionEngine:
                     start_ts=now_ts,
                 )
             )
+            self._rebound_tasks.add(task)
+            task.add_done_callback(self._rebound_tasks.discard)
         except RuntimeError:
             self._pending_rebounds.pop(key, None)
 
@@ -835,6 +866,10 @@ class FastReactionEngine:
             await asyncio.sleep(confirm_seconds)
             if obs.get("cancelled"):
                 logger.info(f"[迅捷下单 BUY_YES] {target.city} {market.bound.label} 确认期间继续击穿，熔断取消")
+                return
+            if not self._settings.fast_reaction_enabled:
+                return
+            if target.active_market is None or target.active_market.market_id != market.market_id:
                 return
             top = self._book_hub.top_of_book(market.yes_token_id)
             if top is None or top.best_bid is None:

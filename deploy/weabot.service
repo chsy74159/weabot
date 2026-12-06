@@ -3,6 +3,8 @@ Description=Weabot 2.0 Polymarket Weather Quant Engine & Console
 Documentation=https://github.com/
 After=network-online.target time-sync.target
 Wants=network-online.target time-sync.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple

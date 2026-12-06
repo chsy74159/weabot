@@ -9,8 +9,15 @@ from ..domain.models import MarketOutcomeSpec, OpenPositionView, WeatherEventSpe
 from ..domain.oracle import StationDailyTruth, evaluate_bucket_settlement_state
 from ..domain.orderbook import OrderBookHub
 from ..domain.orders import OrderIntent, quantize_price_to_tick
+from ..domain.units import TempUnit, f_to_c_exact
 
 _MIN_SELLABLE_SHARES = Decimal("0.01")
+_MIN_RIVAL_BID_DEPTH_USDC = Decimal("5")
+_MAX_RIVAL_BOOK_AGE_SECONDS = 120.0
+
+
+def _bound_in_celsius(bound_val: Decimal, unit: TempUnit) -> Decimal:
+    return bound_val if unit == "C" else f_to_c_exact(bound_val)
 
 
 def evaluate_position_guardian(
@@ -36,7 +43,7 @@ def evaluate_position_guardian(
         market: MarketOutcomeSpec | None = next(
             (m for m in event.markets if m.market_id == pos.market_id), None
         )
-        if market is None or market.resolved or market.closed:
+        if market is None or market.resolved or market.closed or not market.accepting_orders:
             continue
         if pos.shares < max(market.min_order_size, _MIN_SELLABLE_SHARES):
             continue
@@ -67,17 +74,31 @@ def evaluate_position_guardian(
                     and truth.latest_reading.temp_c > truth.previous_reading.temp_c
                 ):
                     # Rising thermal slope approaching upper bound
-                    boundary_c = (
-                        Decimal(market.bound.hi_int) + Decimal("0.5")
-                        if truth.unit == "C"
-                        else (Decimal(market.bound.hi_int) + Decimal("0.5") - Decimal("32"))
-                        * Decimal("5")
-                        / Decimal("9")
+                    boundary_c = _bound_in_celsius(
+                        Decimal(market.bound.hi_int) + Decimal("0.5"), truth.unit
                     )
                     if truth.latest_reading.temp_c >= boundary_c - settings.stop_loss_temp_buffer_c:
                         exit_reason = (
                             f"Stop-loss: station temp {truth.latest_reading.temp_c}°C rising into "
                             f"upper boundary {market.bound.label}"
+                        )
+                        is_stop_loss = True
+                elif (
+                    pos.outcome == "YES"
+                    and event.category == "lowest"
+                    and market.bound.lo_int is not None
+                    and truth.latest_reading is not None
+                    and truth.previous_reading is not None
+                    and truth.latest_reading.temp_c < truth.previous_reading.temp_c
+                ):
+                    # Falling thermal slope approaching lower bound
+                    boundary_c = _bound_in_celsius(
+                        Decimal(market.bound.lo_int) - Decimal("0.5"), truth.unit
+                    )
+                    if truth.latest_reading.temp_c <= boundary_c + settings.stop_loss_temp_buffer_c:
+                        exit_reason = (
+                            f"Stop-loss: station temp {truth.latest_reading.temp_c}°C falling into "
+                            f"lower boundary {market.bound.label}"
                         )
                         is_stop_loss = True
 
@@ -94,14 +115,22 @@ def evaluate_position_guardian(
                         if not is_rival:
                             continue
                         other_top = book_hub.top_of_book(other_m.yes_token_id)
-                        if other_top and other_top.best_bid is not None:
-                            if other_top.best_bid >= settings.stop_loss_higher_bid_trigger:
-                                exit_reason = (
-                                    f"Stop-loss: rival bucket {other_m.bound.label} bid "
-                                    f"{other_top.best_bid} >= {settings.stop_loss_higher_bid_trigger}"
-                                )
-                                is_stop_loss = True
-                                break
+                        if (
+                            other_top
+                            and other_top.best_bid is not None
+                            and other_top.bid_depth_usdc >= _MIN_RIVAL_BID_DEPTH_USDC
+                            and (
+                                other_top.updated_ts == 0
+                                or (now_ts - other_top.updated_ts) <= _MAX_RIVAL_BOOK_AGE_SECONDS
+                            )
+                            and other_top.best_bid >= settings.stop_loss_higher_bid_trigger
+                        ):
+                            exit_reason = (
+                                f"Stop-loss: rival bucket {other_m.bound.label} bid "
+                                f"{other_top.best_bid} >= {settings.stop_loss_higher_bid_trigger}"
+                            )
+                            is_stop_loss = True
+                            break
 
             if not is_stop_loss and pos.avg_entry_price > Decimal("0"):
                 ratio_floor = pos.avg_entry_price * settings.stop_loss_price_ratio

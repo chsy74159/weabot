@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import aiosqlite
@@ -128,64 +129,144 @@ class StrategyStore:
         self._db_path = db_path
         self._lock = asyncio.Lock()
         self._conn: aiosqlite.Connection | None = None
+        self._read_conn: aiosqlite.Connection | None = None
 
     async def init(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(self._db_path)
-        await self._conn.execute("PRAGMA journal_mode=WAL;")
-        await self._conn.execute("PRAGMA busy_timeout=5000;")
-        await self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS strategies (
-                id TEXT PRIMARY KEY,
-                payload TEXT NOT NULL,
-                updated_ts REAL NOT NULL DEFAULT (unixepoch('now'))
+        conn = await aiosqlite.connect(self._db_path)
+        read_conn: aiosqlite.Connection | None = None
+        try:
+            await conn.execute("PRAGMA journal_mode=WAL;")
+            await conn.execute("PRAGMA busy_timeout=5000;")
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS strategies (
+                    id TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    updated_ts REAL NOT NULL DEFAULT (unixepoch('now'))
+                )
+                """
             )
-            """
-        )
-        await self._conn.commit()
+            await conn.commit()
+
+            read_conn = await aiosqlite.connect(self._db_path)
+            await read_conn.execute("PRAGMA busy_timeout=5000;")
+            await read_conn.execute("PRAGMA query_only=ON;")
+
+            self._conn = conn
+            self._read_conn = read_conn
+        except Exception:
+            if self._read_conn is None and read_conn is not None:
+                try:
+                    await read_conn.close()
+                except Exception:
+                    pass
+            if self._conn is None:
+                try:
+                    await conn.close()
+                except Exception:
+                    pass
+            raise
+
         existing = await self.list_all()
         if not existing:
             for s in default_strategies():
                 await self.upsert(s)
 
     async def close(self) -> None:
-        if self._conn is not None:
-            await self._conn.close()
-            self._conn = None
+        async with self._lock:
+            if self._read_conn is not None:
+                try:
+                    await self._read_conn.close()
+                finally:
+                    self._read_conn = None
+            if self._conn is not None:
+                try:
+                    await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception:
+                    pass
+                try:
+                    await self._conn.close()
+                finally:
+                    self._conn = None
+
+    def _require_conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("StrategyStore write connection is not initialized")
+        return self._conn
+
+    def _require_read_conn(self) -> aiosqlite.Connection:
+        if self._read_conn is None:
+            raise RuntimeError("StrategyStore read connection is not initialized")
+        return self._read_conn
 
     async def list_all(self) -> list[StrategyConfig]:
-        assert self._conn is not None
-        async with self._conn.execute("SELECT payload FROM strategies ORDER BY rowid ASC") as cur:
+        conn = self._require_read_conn()
+        async with conn.execute("SELECT payload FROM strategies ORDER BY rowid ASC") as cur:
             rows = await cur.fetchall()
         return [StrategyConfig.model_validate(json.loads(r[0])) for r in rows]
 
     async def get(self, strategy_id: str) -> StrategyConfig | None:
-        assert self._conn is not None
-        async with self._conn.execute(
+        conn = self._require_read_conn()
+        async with conn.execute(
             "SELECT payload FROM strategies WHERE id = ?", (strategy_id,)
         ) as cur:
             row = await cur.fetchone()
         return StrategyConfig.model_validate(json.loads(row[0])) if row else None
 
-    async def upsert(self, strategy: StrategyConfig) -> StrategyConfig:
-        assert self._conn is not None
+    async def _get_unlocked(
+        self, conn: aiosqlite.Connection, strategy_id: str
+    ) -> StrategyConfig | None:
+        async with conn.execute(
+            "SELECT payload FROM strategies WHERE id = ?", (strategy_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return StrategyConfig.model_validate(json.loads(row[0])) if row else None
+
+    async def _upsert_unlocked(
+        self, conn: aiosqlite.Connection, strategy: StrategyConfig
+    ) -> StrategyConfig:
         payload = strategy.model_dump_json()
-        async with self._lock:
-            await self._conn.execute(
-                """
-                INSERT INTO strategies (id, payload, updated_ts)
-                VALUES (?, ?, unixepoch('now'))
-                ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_ts = excluded.updated_ts
-                """,
-                (strategy.id, payload),
-            )
-            await self._conn.commit()
+        await conn.execute(
+            """
+            INSERT INTO strategies (id, payload, updated_ts)
+            VALUES (?, ?, unixepoch('now'))
+            ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, updated_ts = excluded.updated_ts
+            """,
+            (strategy.id, payload),
+        )
+        await conn.commit()
         return strategy
 
-    async def delete(self, strategy_id: str) -> bool:
-        assert self._conn is not None
+    async def upsert(self, strategy: StrategyConfig) -> StrategyConfig:
         async with self._lock:
-            cur = await self._conn.execute("DELETE FROM strategies WHERE id = ?", (strategy_id,))
-            await self._conn.commit()
+            conn = self._require_conn()
+            return await self._upsert_unlocked(conn, strategy)
+
+    async def update_by_id(
+        self,
+        strategy_id: str,
+        mutator: Callable[[StrategyConfig], StrategyConfig],
+    ) -> StrategyConfig | None:
+        """Atomically read, mutate, and persist a strategy under the store write lock."""
+        async with self._lock:
+            conn = self._require_conn()
+            existing = await self._get_unlocked(conn, strategy_id)
+            if existing is None:
+                return None
+            updated = mutator(existing)
+            return await self._upsert_unlocked(conn, updated)
+
+    async def toggle_by_id(self, strategy_id: str) -> StrategyConfig | None:
+        """Atomically flip a strategy's enabled flag under the store write lock."""
+        return await self.update_by_id(
+            strategy_id,
+            lambda existing: existing.model_copy(update={"enabled": not existing.enabled}),
+        )
+
+    async def delete(self, strategy_id: str) -> bool:
+        async with self._lock:
+            conn = self._require_conn()
+            cur = await conn.execute("DELETE FROM strategies WHERE id = ?", (strategy_id,))
+            await conn.commit()
             return cur.rowcount > 0

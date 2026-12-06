@@ -6,7 +6,7 @@ interface ReflowSettingsModalProps {
   open: boolean;
   runtime: RuntimeSettingsData | null;
   saving?: boolean;
-  onSave: (patch: Record<string, unknown>) => Promise<void>;
+  onSave: (patch: Record<string, unknown>) => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -40,7 +40,7 @@ export const ReflowSettingsModal: React.FC<ReflowSettingsModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSave({
+    const ok = await onSave({
       reflow_enabled: enabled,
       reflow_target_price: targetPrice,
       reflow_min_bid: targetPrice,
@@ -50,7 +50,9 @@ export const ReflowSettingsModal: React.FC<ReflowSettingsModalProps> = ({
       reflow_cooldown_seconds: Number(cooldownSeconds),
       reflow_order_type: orderType,
     });
-    onClose();
+    if (ok) {
+      onClose();
+    }
   };
 
   return (

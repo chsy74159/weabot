@@ -11,7 +11,7 @@ from .units import TempUnit
 
 BucketKind = Literal["BELOW", "EXACT", "RANGE", "ABOVE"]
 
-_UNIT_PAT = r"(?:°\s*([CF])|deg(?:rees?)?\s*([CF])|([CF]))"
+_UNIT_PAT = r"(?:°\s*([CF])|deg(?:rees?)?\s*([CF])|([CF])\b)"
 _BELOW_RE = re.compile(
     rf"(-?\d+)\s*{_UNIT_PAT}?\s*(?:or\s+(?:below|lower|less)|and\s+below)",
     re.IGNORECASE,
@@ -114,6 +114,36 @@ def _pick_unit(*groups: str | None, fallback: TempUnit) -> TempUnit:
     return fallback
 
 
+def _has_explicit_unit(*groups: str | None) -> bool:
+    return any(g and g.upper() in ("C", "F") for g in groups)
+
+
+def _match_range_bound(
+    pattern: re.Pattern[str],
+    text: str,
+    *,
+    default_unit: TempUnit,
+    require_explicit_unit: bool,
+) -> BucketBound | None:
+    for m in pattern.finditer(text):
+        unit_groups = (
+            m.group(2),
+            m.group(3),
+            m.group(4),
+            m.group(6),
+            m.group(7),
+            m.group(8),
+        )
+        if require_explicit_unit and not _has_explicit_unit(*unit_groups):
+            continue
+        v1 = int(m.group(1))
+        v2 = int(m.group(5))
+        unit = _pick_unit(*unit_groups, fallback=default_unit)
+        lo, hi = min(v1, v2), max(v1, v2)
+        return BucketBound(kind="RANGE", lo_int=lo, hi_int=hi, unit=unit)
+    return None
+
+
 def parse_bucket_text(
     text: str,
     *,
@@ -124,13 +154,14 @@ def parse_bucket_text(
     if not s:
         return None
 
-    m = _BETWEEN_RE.search(s)
-    if m:
-        v1 = int(m.group(1))
-        v2 = int(m.group(5))
-        unit = _pick_unit(m.group(2), m.group(3), m.group(4), m.group(6), m.group(7), m.group(8), fallback=default_unit)
-        lo, hi = min(v1, v2), max(v1, v2)
-        return BucketBound(kind="RANGE", lo_int=lo, hi_int=hi, unit=unit)
+    bound = _match_range_bound(
+        _BETWEEN_RE,
+        s,
+        default_unit=default_unit,
+        require_explicit_unit=require_explicit_unit_for_single,
+    )
+    if bound is not None:
+        return bound
 
     m = _BELOW_RE.search(s)
     if m:
@@ -156,13 +187,14 @@ def parse_bucket_text(
         unit = _pick_unit(m.group(2), m.group(3), m.group(4), fallback=default_unit)
         return BucketBound(kind="ABOVE", lo_int=val, hi_int=None, unit=unit)
 
-    m = _RANGE_RE.search(s)
-    if m:
-        v1 = int(m.group(1))
-        v2 = int(m.group(5))
-        unit = _pick_unit(m.group(2), m.group(3), m.group(4), m.group(6), m.group(7), m.group(8), fallback=default_unit)
-        lo, hi = min(v1, v2), max(v1, v2)
-        return BucketBound(kind="RANGE", lo_int=lo, hi_int=hi, unit=unit)
+    bound = _match_range_bound(
+        _RANGE_RE,
+        s,
+        default_unit=default_unit,
+        require_explicit_unit=require_explicit_unit_for_single,
+    )
+    if bound is not None:
+        return bound
 
     m = _SINGLE_WITH_UNIT_RE.search(s)
     if m:

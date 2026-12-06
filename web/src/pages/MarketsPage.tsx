@@ -262,9 +262,15 @@ export const MarketsPage: React.FC<MarketsPageProps> = ({
                         <span className="text-slate-300">
                           实况 {ws.current_temp_c ?? '-'}°C
                         </span>
-                        <span className="text-orange-300">
-                          高 {ws.today_max_c ?? '-'}°C({ws.max_temp_hour ?? '-'}h)
-                        </span>
+                        {ev.category === 'lowest' ? (
+                          <span className="text-sky-300">
+                            低 {ws.today_min_c ?? '-'}°C({ws.min_temp_hour ?? '-'}h)
+                          </span>
+                        ) : (
+                          <span className="text-orange-300">
+                            高 {ws.today_max_c ?? '-'}°C({ws.max_temp_hour ?? '-'}h)
+                          </span>
+                        )}
                         <span className="text-sky-300 flex items-center gap-0.5">
                           <CloudRain className="h-3 w-3" />
                           {ws.today_max_precip_prob}%

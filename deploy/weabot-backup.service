@@ -7,3 +7,9 @@ User=weabot
 Group=weabot
 WorkingDirectory=/opt/weabot
 ExecStart=/bin/bash /opt/weabot/deploy/backup-sqlite.sh
+
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+ReadWritePaths=/opt/weabot/backups

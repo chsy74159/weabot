@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import date, datetime
-from decimal import Decimal
-from typing import Any
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any, Literal
 
 from ..domain.fees import FeeSchedule
 from ..domain.models import MarketOutcomeSpec, WeatherEventSpec
@@ -27,6 +27,42 @@ _CITY_TITLE_RE = re.compile(
     r"(?:highest|lowest)\s+temperature\s+in\s+(.+?)\s+on\s+",
     re.IGNORECASE,
 )
+
+
+def _safe_decimal(raw: Any, default: str = "0") -> Decimal:
+    """Parse Decimal safely from raw Gamma fields, handling '', 'NaN', and None."""
+    if raw is None:
+        return Decimal(default)
+    s = str(raw).strip()
+    if not s:
+        return Decimal(default)
+    try:
+        val = Decimal(s)
+    except (InvalidOperation, ValueError):
+        return Decimal(default)
+    if not val.is_finite():
+        return Decimal(default)
+    return val
+
+
+def _resolve_yes_no_indices(raw_outcomes: Any) -> tuple[int, int]:
+    """Resolve (yes_idx, no_idx) from Gamma outcomes list, defaulting to (0, 1)."""
+    outcomes = _parse_json_list(raw_outcomes)
+    yes_idx: int | None = None
+    no_idx: int | None = None
+    for idx, item in enumerate(outcomes):
+        label = str(item).strip().lower()
+        if label == "yes" and yes_idx is None:
+            yes_idx = idx
+        elif label == "no" and no_idx is None:
+            no_idx = idx
+    if yes_idx is not None and no_idx is not None:
+        return yes_idx, no_idx
+    if yes_idx is not None and len(outcomes) >= 2:
+        return yes_idx, (1 if yes_idx == 0 else 0)
+    if no_idx is not None and len(outcomes) >= 2:
+        return (1 if no_idx == 0 else 0), no_idx
+    return 0, 1
 
 
 def _parse_json_list(raw: Any) -> list[Any]:
@@ -62,7 +98,7 @@ def parse_target_date(event_raw: dict[str, Any], markets_raw: list[dict[str, Any
             return date.fromisoformat(end_date[:10])
         except Exception:
             pass
-    return datetime.utcnow().date()
+    return datetime.now(timezone.utc).date()
 
 
 def parse_gamma_event(event_raw: dict[str, Any]) -> WeatherEventSpec | None:
@@ -98,26 +134,33 @@ def parse_gamma_event(event_raw: dict[str, Any]) -> WeatherEventSpec | None:
     bucket_inputs: list[MarketBucketInput] = []
     raw_by_market_id: dict[str, dict[str, Any]] = {}
     tokens_by_market_id: dict[str, tuple[str, str]] = {}
+    outcome_indices_by_market_id: dict[str, tuple[int, int]] = {}
 
     for m in raw_markets:
-        m_id = str(m.get("id") or "")
-        pos_ids = _parse_json_list(m.get("positionIds"))
-        clob_ids = pos_ids if len(pos_ids) >= 2 else _parse_json_list(m.get("clobTokenIds"))
-        if len(clob_ids) < 2 or not m_id:
-            continue
-        yes_tok = str(clob_ids[0])
-        no_tok = str(clob_ids[1])
-        bucket_inputs.append(
-            MarketBucketInput(
-                market_id=m_id,
-                question=str(m.get("question") or ""),
-                group_item_title=str(m.get("groupItemTitle") or ""),
-                yes_token_id=yes_tok,
-                no_token_id=no_tok,
+        try:
+            m_id = str(m.get("id") or "")
+            pos_ids = _parse_json_list(m.get("positionIds"))
+            clob_ids = pos_ids if len(pos_ids) >= 2 else _parse_json_list(m.get("clobTokenIds"))
+            yes_idx, no_idx = _resolve_yes_no_indices(m.get("outcomes"))
+            if not m_id or max(yes_idx, no_idx) >= len(clob_ids):
+                continue
+            yes_tok = str(clob_ids[yes_idx])
+            no_tok = str(clob_ids[no_idx])
+            bucket_inputs.append(
+                MarketBucketInput(
+                    market_id=m_id,
+                    question=str(m.get("question") or ""),
+                    group_item_title=str(m.get("groupItemTitle") or ""),
+                    yes_token_id=yes_tok,
+                    no_token_id=no_tok,
+                )
             )
-        )
-        raw_by_market_id[m_id] = m
-        tokens_by_market_id[m_id] = (yes_tok, no_tok)
+            raw_by_market_id[m_id] = m
+            tokens_by_market_id[m_id] = (yes_tok, no_tok)
+            outcome_indices_by_market_id[m_id] = (yes_idx, no_idx)
+        except Exception as e:
+            logger.warning(f"[Gamma] Skipping malformed market in event {slug or '?'}: {e}")
+            continue
 
     partition = validate_event_partition(bucket_inputs, default_unit=default_unit)
     outcomes: list[MarketOutcomeSpec] = []
@@ -125,52 +168,72 @@ def parse_gamma_event(event_raw: dict[str, Any]) -> WeatherEventSpec | None:
     source_buckets = partition.buckets
     for b in source_buckets:
         m = raw_by_market_id[b.market_id]
-        yes_tok, no_tok = tokens_by_market_id[b.market_id]
-        prices = _parse_json_list(m.get("outcomePrices"))
-        y_price = Decimal(str(prices[0])) if len(prices) >= 1 and prices[0] is not None else Decimal("0")
-        n_price = Decimal(str(prices[1])) if len(prices) >= 2 and prices[1] is not None else Decimal("0")
-        tick_size = Decimal(str(m.get("orderPriceMinTickSize") or "0.01"))
-        min_order_size = Decimal(str(m.get("orderMinSize") or "5"))
+        try:
+            yes_tok, no_tok = tokens_by_market_id[b.market_id]
+            yes_idx, no_idx = outcome_indices_by_market_id[b.market_id]
+            prices = _parse_json_list(m.get("outcomePrices"))
+            y_price = _safe_decimal(prices[yes_idx], "0") if yes_idx < len(prices) else Decimal("0")
+            n_price = _safe_decimal(prices[no_idx], "0") if no_idx < len(prices) else Decimal("0")
+            tick_size = _safe_decimal(m.get("orderPriceMinTickSize"), "0.01")
+            if tick_size <= Decimal("0"):
+                tick_size = Decimal("0.01")
+            min_order_size = _safe_decimal(m.get("orderMinSize"), "5")
+            if min_order_size <= Decimal("0"):
+                min_order_size = Decimal("5")
 
-        is_closed = bool(m.get("closed", False))
-        uma_status = str(m.get("umaResolutionStatus") or "").lower()
-        resolved = is_closed or uma_status == "resolved"
-        win_out = None
-        if resolved and y_price >= Decimal("0.99"):
-            win_out = "YES"
-        elif resolved and n_price >= Decimal("0.99"):
-            win_out = "NO"
+            is_closed = bool(m.get("closed", False))
+            uma_status = str(m.get("umaResolutionStatus") or "").strip().lower()
+            yes_settled = y_price >= Decimal("0.99") and n_price <= Decimal("0.01")
+            no_settled = n_price >= Decimal("0.99") and y_price <= Decimal("0.01")
+            resolved = (uma_status == "resolved") or (
+                is_closed
+                and uma_status not in ("proposed", "disputed")
+                and (yes_settled or no_settled)
+            )
+            win_out: Literal["YES", "NO"] | None = None
+            if resolved and yes_settled:
+                win_out = "YES"
+            elif resolved and no_settled:
+                win_out = "NO"
 
-        m_proto_ver = (
-            "v2"
-            if (
-                str(m.get("version") or event_raw.get("version") or "").strip().lower() == "v2"
-                or len(_parse_json_list(m.get("positionIds"))) >= 2
+            try:
+                fee_schedule = FeeSchedule.from_gamma_market(m)
+            except Exception:
+                fee_schedule = FeeSchedule()
+
+            m_proto_ver = (
+                "v2"
+                if (
+                    str(m.get("version") or event_raw.get("version") or "").strip().lower() == "v2"
+                    or len(_parse_json_list(m.get("positionIds"))) >= 2
+                )
+                else "v1"
             )
-            else "v1"
-        )
-        outcomes.append(
-            MarketOutcomeSpec(
-                market_id=b.market_id,
-                condition_id=str(m.get("conditionId") or ""),
-                question=b.question,
-                group_item_title=b.group_item_title,
-                slug=str(m.get("slug") or ""),
-                yes_token_id=yes_tok,
-                no_token_id=no_tok,
-                bound=b.bound,
-                tick_size=tick_size,
-                min_order_size=min_order_size,
-                fee_schedule=FeeSchedule.from_gamma_market(m),
-                gamma_yes_price=y_price,
-                gamma_no_price=n_price,
-                closed=is_closed,
-                accepting_orders=bool(m.get("acceptingOrders", True)),
-                resolved=resolved,
-                winning_outcome=win_out,
-                protocol_version=m_proto_ver,
+            outcomes.append(
+                MarketOutcomeSpec(
+                    market_id=b.market_id,
+                    condition_id=str(m.get("conditionId") or ""),
+                    question=b.question,
+                    group_item_title=b.group_item_title,
+                    slug=str(m.get("slug") or ""),
+                    yes_token_id=yes_tok,
+                    no_token_id=no_tok,
+                    bound=b.bound,
+                    tick_size=tick_size,
+                    min_order_size=min_order_size,
+                    fee_schedule=fee_schedule,
+                    gamma_yes_price=y_price,
+                    gamma_no_price=n_price,
+                    closed=is_closed,
+                    accepting_orders=bool(m.get("acceptingOrders", True)),
+                    resolved=resolved,
+                    winning_outcome=win_out,
+                    protocol_version=m_proto_ver,
+                )
             )
-        )
+        except Exception as e:
+            logger.warning(f"[Gamma] Failed parsing market outcome {b.market_id}: {e}")
+            continue
 
     ev_proto_ver = (
         "v2"
@@ -195,8 +258,8 @@ def parse_gamma_event(event_raw: dict[str, Any]) -> WeatherEventSpec | None:
         partition=partition,
         markets=tuple(outcomes),
         closed=bool(event_raw.get("closed", False)),
-        liquidity=Decimal(str(event_raw.get("liquidity") or "0")),
-        volume=Decimal(str(event_raw.get("volume") or "0")),
+        liquidity=_safe_decimal(event_raw.get("liquidity"), "0"),
+        volume=_safe_decimal(event_raw.get("volume"), "0"),
         protocol_version=ev_proto_ver,
     )
 
@@ -229,15 +292,19 @@ class PolymarketGammaAdapter:
                 for raw in items:
                     if not isinstance(raw, dict):
                         continue
-                    slug = str(raw.get("slug") or "")
-                    if not slug or slug in seen_slugs:
+                    try:
+                        slug = str(raw.get("slug") or "")
+                        if not slug or slug in seen_slugs:
+                            continue
+                        if raw.get("archived", False) or not raw.get("active", True):
+                            continue
+                        parsed = parse_gamma_event(raw)
+                        if parsed is not None:
+                            seen_slugs.add(slug)
+                            specs.append(parsed)
+                    except Exception as e:
+                        logger.warning(f"[Gamma] Skipping malformed event ({raw.get('slug', '?')}): {e}")
                         continue
-                    if raw.get("archived", False) or not raw.get("active", True):
-                        continue
-                    parsed = parse_gamma_event(raw)
-                    if parsed is not None:
-                        seen_slugs.add(slug)
-                        specs.append(parsed)
             except Exception as e:
                 cause = f" (cause={e.__cause__!r})" if getattr(e, "__cause__", None) else ""
                 logger.warning(f"[Gamma] Fetch failed ({url}): {type(e).__name__}: {e!r}{cause}")

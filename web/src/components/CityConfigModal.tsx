@@ -13,7 +13,7 @@ interface CityConfigModalProps {
       peak_hour: number | null;
       trough_hour: number | null;
     },
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -31,7 +31,7 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
   useEffect(() => {
     if (!station) return;
     setEnabled(station.enabled);
-    setDailyCap(station.daily_cap_usdc || '');
+    setDailyCap(station.daily_cap_override_usdc != null ? station.daily_cap_override_usdc : '');
     setPeakHour(station.peak_hour != null ? String(station.peak_hour) : '');
     setTroughHour(station.trough_hour != null ? String(station.trough_hour) : '');
   }, [station]);
@@ -40,13 +40,15 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onSave(station.city, {
+    const ok = await onSave(station.city, {
       enabled,
       daily_cap_usdc: dailyCap.trim() ? dailyCap.trim() : null,
       peak_hour: peakHour.trim() !== '' ? Number(peakHour) : null,
       trough_hour: troughHour.trim() !== '' ? Number(troughHour) : null,
     });
-    onClose();
+    if (ok) {
+      onClose();
+    }
   };
 
   return (
@@ -88,7 +90,7 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
               min="0"
               value={dailyCap}
               onChange={(e) => setDailyCap(e.target.value)}
-              placeholder="例如 50"
+              placeholder={`默认 $${station.daily_cap_usdc || '50'}（留空走全局默认）`}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-slate-100"
             />
             <div className="flex gap-1.5 mt-1.5">

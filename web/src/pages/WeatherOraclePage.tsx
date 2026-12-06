@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Brain,
   CheckSquare,
@@ -17,10 +17,15 @@ import { CityConfigModal } from '../components/CityConfigModal';
 
 interface WeatherOraclePageProps {
   initialCity?: string | null;
+  onInitialCityConsumed?: () => void;
   onToast: (msg: string, isError?: boolean) => void;
 }
 
-export const WeatherOraclePage: React.FC<WeatherOraclePageProps> = ({ initialCity, onToast }) => {
+export const WeatherOraclePage: React.FC<WeatherOraclePageProps> = ({
+  initialCity,
+  onInitialCityConsumed,
+  onToast,
+}) => {
   const [stations, setStations] = useState<StationView[]>([]);
   const [selectedCity, setSelectedCity] = useState<string>('');
   const [search, setSearch] = useState('');
@@ -30,18 +35,23 @@ export const WeatherOraclePage: React.FC<WeatherOraclePageProps> = ({ initialCit
   const [refreshingCity, setRefreshingCity] = useState(false);
   const [modalStation, setModalStation] = useState<StationView | null>(null);
   const [savingCity, setSavingCity] = useState(false);
+  const lastInitialCityRef = useRef<string | null>(null);
 
   const loadStations = async () => {
     setLoading(true);
     try {
       const res = await api.stations();
       setStations(res.stations);
-      if (initialCity && res.stations.some((s) => s.city === initialCity)) {
-        setSelectedCity(initialCity);
-      } else if (!selectedCity && res.stations.length > 0) {
-        const firstActive = res.stations.find((s) => s.is_active_market) ?? res.stations[0];
-        setSelectedCity(firstActive.city);
-      }
+      setSelectedCity((prev) => {
+        if (prev && res.stations.some((s) => s.city === prev)) {
+          return prev;
+        }
+        if (res.stations.length > 0) {
+          const firstActive = res.stations.find((s) => s.is_active_market) ?? res.stations[0];
+          return firstActive.city;
+        }
+        return prev;
+      });
     } catch (err) {
       onToast(err instanceof Error ? err.message : '加载气象观测站失败', true);
     } finally {
@@ -54,10 +64,16 @@ export const WeatherOraclePage: React.FC<WeatherOraclePageProps> = ({ initialCit
   }, []);
 
   useEffect(() => {
-    if (initialCity) {
-      setSelectedCity(initialCity);
+    if (!initialCity) {
+      lastInitialCityRef.current = null;
+      return;
     }
-  }, [initialCity]);
+    if (initialCity !== lastInitialCityRef.current) {
+      lastInitialCityRef.current = initialCity;
+      setSelectedCity(initialCity);
+      onInitialCityConsumed?.();
+    }
+  }, [initialCity, onInitialCityConsumed]);
 
   const filteredSidebar = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -130,14 +146,16 @@ export const WeatherOraclePage: React.FC<WeatherOraclePageProps> = ({ initialCit
       peak_hour: number | null;
       trough_hour: number | null;
     },
-  ) => {
+  ): Promise<boolean> => {
     setSavingCity(true);
     try {
       await api.updateCityConfig(city, payload);
       onToast(`已保存 ${city} 独立交易配置`);
       await loadStations();
+      return true;
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存失败', true);
+      return false;
     } finally {
       setSavingCity(false);
     }
@@ -306,11 +324,11 @@ export const WeatherOraclePage: React.FC<WeatherOraclePageProps> = ({ initialCit
                       {current.source_type} · {current.icao || 'HKO'}
                     </span>
                   </div>
-                  {current.resolution_url && (
+                  {current.resolution_url && /^https?:\/\//i.test(current.resolution_url) && (
                     <a
                       href={current.resolution_url}
                       target="_blank"
-                      rel="noreferrer"
+                      rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-xs text-cyan-400 hover:text-cyan-300 underline"
                     >
                       官方结算页面

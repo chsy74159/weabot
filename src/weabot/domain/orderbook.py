@@ -51,8 +51,8 @@ class L2OrderBook:
         asks: Iterable[tuple[Decimal, Decimal]],
         ts: float,
     ) -> None:
-        self.bids = {p: s for p, s in bids if p > _ZERO and s > _ZERO}
-        self.asks = {p: s for p, s in asks if p > _ZERO and s > _ZERO}
+        self.bids = {p: s for p, s in bids if _ZERO < p < _ONE and s > _ZERO}
+        self.asks = {p: s for p, s in asks if _ZERO < p < _ONE and s > _ZERO}
         self.updated_ts = float(ts)
         self.has_snapshot = True
 
@@ -146,7 +146,19 @@ def compute_top_of_book(
 
     spread = (best_ask - best_bid) if (best_ask is not None and best_bid is not None) else None
     mid = ((best_ask + best_bid) / Decimal("2")) if (best_ask is not None and best_bid is not None) else None
-    updated_ts = max(token_book.updated_ts, counter_book.updated_ts if counter_book else 0.0)
+    active_ts: list[float] = []
+    if token_book.updated_ts > 0 and (token_book.bids or token_book.asks):
+        active_ts.append(token_book.updated_ts)
+    if (
+        counter_book is not None
+        and counter_book.updated_ts > 0
+        and (counter_book.bids or counter_book.asks)
+    ):
+        active_ts.append(counter_book.updated_ts)
+    if active_ts:
+        updated_ts = min(active_ts)
+    else:
+        updated_ts = max(token_book.updated_ts, counter_book.updated_ts if counter_book else 0.0)
 
     return BinaryTopOfBook(
         token_id=token_book.token_id,

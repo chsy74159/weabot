@@ -84,7 +84,7 @@ class StrategyConfig(BaseModel):
     reprice_policy: RepricePolicy = "cancel_and_cooldown"
 
     # Elimination-tier Buy NO (works on BOTH highest & lowest markets!)
-    no_max_price: Decimal = Field(default=Decimal("0.99"), gt=Decimal("0"), le=Decimal("1"))
+    no_max_price: Decimal = Field(default=Decimal("0.99"), gt=Decimal("0"), lt=Decimal("1"))
 
     # Fast Reaction / Flash Dislocation specific
     fast_trigger_price: Decimal = Field(default=Decimal("0.80"), gt=Decimal("0"), lt=Decimal("1"))
@@ -97,7 +97,7 @@ class StrategyConfig(BaseModel):
         default=Decimal("0.50"), gt=Decimal("0.02"), lt=Decimal("0.95")
     )
     flash_target_side: FlashTargetSide = "BUY_NO"
-    fast_no_max_price: Decimal = Field(default=Decimal("0.40"), gt=Decimal("0"), le=Decimal("1"))
+    fast_no_max_price: Decimal = Field(default=Decimal("0.40"), gt=Decimal("0"), lt=Decimal("1"))
     fast_yes_min_price: Decimal = Field(default=Decimal("0.15"), gt=Decimal("0"), lt=Decimal("1"))
     fast_yes_max_price: Decimal = Field(default=Decimal("0.45"), gt=Decimal("0"), lt=Decimal("1"))
     rebound_confirm_seconds: float = Field(default=1.0, ge=0.0, le=30.0)
@@ -138,6 +138,8 @@ class StrategyConfig(BaseModel):
             raise ValueError("min_spread must be <= max_spread")
         if self.fast_yes_min_price > self.fast_yes_max_price:
             raise ValueError("fast_yes_min_price must be <= fast_yes_max_price")
+        if self.fast_trigger_price >= self.fast_max_price_release:
+            raise ValueError("fast_trigger_price must be < fast_max_price_release")
         self.post_only = self.strict_maker
         self.min_bid2_support = self.min_bid2_price
         return self
@@ -183,14 +185,14 @@ class StrategyUpdate(BaseModel):
     min_bid2_support: Decimal | None = Field(default=None, ge=Decimal("0"), lt=Decimal("1"))
     min_bid2_depth_usdc: Decimal | None = Field(default=None, ge=Decimal("0"))
     reprice_policy: RepricePolicy | None = None
-    no_max_price: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("1"))
+    no_max_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     fast_trigger_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     fast_max_price_release: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("1"))
     fast_timeout_release_seconds: int | None = Field(default=None, ge=5, le=86400)
     flash_window_seconds: float | None = Field(default=None, ge=0.2, le=30.0)
     flash_drop_threshold: Decimal | None = Field(default=None, gt=Decimal("0.02"), lt=Decimal("0.95"))
     flash_target_side: FlashTargetSide | None = None
-    fast_no_max_price: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("1"))
+    fast_no_max_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     fast_yes_min_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     fast_yes_max_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     rebound_confirm_seconds: float | None = Field(default=None, ge=0.0, le=30.0)

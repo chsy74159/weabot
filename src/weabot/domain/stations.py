@@ -286,7 +286,7 @@ def _extract_noaa_site(text: str) -> str | None:
 
 
 def _extract_wu_icao(text: str) -> str | None:
-    """Extract 4-character airport ICAO code from a Weather Underground URL."""
+    """Extract 4-character airport ICAO code from a Weather Underground history URL."""
     if not text:
         return None
     for match in _WU_URL_RE.finditer(text):
@@ -295,13 +295,33 @@ def _extract_wu_icao(text: str) -> str | None:
             url_str = f"https://{url_str}"
         parsed = urlparse(url_str)
         segments = [seg.strip() for seg in parsed.path.split("/") if seg.strip()]
-        # Skip trailing date segment (e.g. /history/daily/tw/taipei/RCSS/date/2026-10-20)
-        for seg in reversed(segments):
-            cand = seg.upper()
-            if cand in {"DATE", "DAILY", "WEEKLY", "MONTHLY", "HISTORY", "WEATHER"}:
-                continue
-            if _ICAO_RE.match(cand) and any(ch.isalpha() for ch in cand):
-                return cand
+        anchor_idx: int | None = None
+        for i, seg in enumerate(segments):
+            if seg.lower() in {"daily", "weekly", "monthly"}:
+                anchor_idx = i
+                break
+        if anchor_idx is None:
+            continue
+        tail = segments[anchor_idx + 1 :]
+        for i, seg in enumerate(tail):
+            if seg.lower() == "date":
+                tail = tail[:i]
+                break
+        if len(tail) < 3:
+            continue
+        cc = tail[0].lower()
+        if not (len(cc) == 2 and cc.isalpha()):
+            continue
+        # US/CA/AU paths use <cc>/<state>/<city>/<ICAO> (4 segments);
+        # other countries use <cc>/<city>/<ICAO> (3 segments).
+        # Prevents 4-letter city names like /daily/us/tx/waco from matching as ICAO.
+        if len(tail) == 3 and (cc in {"us", "ca", "au"} or len(tail[1]) <= 2):
+            continue
+        cand = tail[-1].upper()
+        if cand in {"DATE", "DAILY", "WEEKLY", "MONTHLY", "HISTORY", "WEATHER"}:
+            continue
+        if _ICAO_RE.match(cand) and any(ch.isalpha() for ch in cand):
+            return cand
     return None
 
 
@@ -329,10 +349,10 @@ class SettlementRuleVerifier:
             )
 
         noaa_icao = _extract_noaa_site(src_url) or _extract_noaa_site(desc)
-        is_wu = bool(
-            _WU_HOST_RE.search(src_url) or (not src_url and _WU_HOST_RE.search(desc))
-        )
-        wu_icao = (_extract_wu_icao(src_url) or _extract_wu_icao(desc)) if is_wu else None
+        is_wu = bool(_WU_HOST_RE.search(src_url) or _WU_HOST_RE.search(desc))
+        wu_src_icao = _extract_wu_icao(src_url) if _WU_HOST_RE.search(src_url) else None
+        wu_desc_icao = _extract_wu_icao(desc) if _WU_HOST_RE.search(desc) else None
+        wu_icao = wu_src_icao or wu_desc_icao
         is_hko = bool(_HKO_HOST_RE.search(combined_text))
 
         extracted_icao = noaa_icao or wu_icao
@@ -354,6 +374,24 @@ class SettlementRuleVerifier:
                 resolved_source_type=resolved_src,
                 extracted_icao=extracted_icao,
                 reason=f"Unregistered city '{city_hint or 'Unknown'}' (pending dynamic station lookup)",
+            )
+
+        if wu_src_icao and wu_desc_icao and wu_src_icao != wu_desc_icao:
+            return VerificationResult(
+                tradability="OBSERVE_ONLY",
+                station=station,
+                resolved_source_type="WUNDERGROUND",
+                extracted_icao=wu_desc_icao,
+                reason=f"Oracle station mismatch: source specifies {wu_src_icao}, description specifies {wu_desc_icao}",
+            )
+
+        if wu_icao and noaa_icao and wu_icao != noaa_icao:
+            return VerificationResult(
+                tradability="OBSERVE_ONLY",
+                station=station,
+                resolved_source_type="WUNDERGROUND",
+                extracted_icao=wu_icao,
+                reason=f"Oracle station mismatch: NOAA {noaa_icao} vs Weather Underground {wu_icao}",
             )
 
         if extracted_icao and station.icao and extracted_icao != station.icao:

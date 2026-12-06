@@ -2,19 +2,121 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import logging
 import os
+import re
+import socket
 import threading
+from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from dotenv import load_dotenv
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_logger = logging.getLogger("Config")
+
 _ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
+_URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s]+@)")
+
+
+def redact_url_credentials(url: str) -> str:
+    """Strip embedded userinfo (`user:pass@` or `user@`) from URLs before logging/API exposure."""
+    if not url:
+        return url
+    return _URL_CREDENTIALS_RE.sub(r"\1***@", url)
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        if _is_disallowed_ip(ip.ipv4_mapped):
+            return True
+    return bool(
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    )
+
+
+def validate_ai_base_url(value: str | None) -> str | None:
+    """Validate AI base URL syntax and block obvious SSRF targets (non-HTTPS, localhost, private IPs)."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("AI Base URL must use https://")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("AI Base URL must not contain embedded credentials")
+    _ = parsed.port  # raises ValueError if port is invalid
+    raw_host = parsed.hostname
+    if not raw_host:
+        raise ValueError("AI Base URL must include a valid hostname")
+    host = raw_host.strip().lower().rstrip(".")
+    if not host or "%" in host:
+        raise ValueError("AI Base URL contains an invalid hostname")
+    if (
+        host == "localhost"
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        raise ValueError(f"AI Base URL hostname '{host}' is not allowed")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if _is_disallowed_ip(ip):
+            raise ValueError(f"AI Base URL IP '{host}' is not a global routable address")
+    return cleaned
+
+
+def assert_safe_ai_url(url: str) -> str:
+    """Perform static URL validation plus DNS resolution SSRF check (fail closed)."""
+    validated = validate_ai_base_url(url)
+    if not validated:
+        raise ValueError("AI Base URL must not be empty")
+    parsed = urlparse(validated)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or 443
+    try:
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if _is_disallowed_ip(ip):
+            raise ValueError(f"AI Base URL IP '{host}' is not a global routable address")
+        return validated
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Failed to resolve AI host '{host}': {exc}") from exc
+    if not infos:
+        raise ValueError(f"DNS returned no addresses for AI host '{host}'")
+    for info in infos:
+        addr_raw = str(info[4][0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(addr_raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid resolved IP '{addr_raw}' for AI host '{host}'") from exc
+        if _is_disallowed_ip(resolved_ip):
+            raise ValueError(
+                f"AI host '{host}' resolved to disallowed non-global IP '{resolved_ip}'"
+            )
+    return validated
 
 
 def validate_proxy_url(value: str | None) -> str | None:
@@ -46,6 +148,7 @@ class EnvSettings(BaseSettings):
     api_auth_token: SecretStr = Field(default=SecretStr(""), alias="API_AUTH_TOKEN")
     allow_insecure_remote: bool = Field(default=False, alias="ALLOW_INSECURE_REMOTE")
     api_allowed_origins: str = Field(default="", alias="API_ALLOWED_ORIGINS")
+    trusted_proxy_cidrs: str = Field(default="127.0.0.1/32,::1/128", alias="TRUSTED_PROXY_CIDRS")
     restart_mode: Literal["auto", "exit"] = Field(default="auto", alias="RESTART_MODE")
 
     weabot_data_dir: Path = Field(default=Path("./data"), alias="WEABOT_DATA_DIR")
@@ -82,13 +185,29 @@ class EnvSettings(BaseSettings):
             raise ValueError("POLYMARKET_SIGNATURE_TYPE must be 0, 1, 2, or 3")
         return v
 
+    @field_validator("api_allowed_origins")
+    @classmethod
+    def _validate_allowed_origins(cls, v: str) -> str:
+        origins = [o.strip() for o in v.split(",") if o.strip()]
+        if "*" in origins:
+            raise ValueError("API_ALLOWED_ORIGINS must not contain wildcard '*'")
+        return v
+
     @property
     def rpc_urls(self) -> list[str]:
         return [u.strip() for u in self.polygon_rpc_urls.split(",") if u.strip()]
 
     @property
     def allowed_origins(self) -> list[str]:
-        return [o.strip() for o in self.api_allowed_origins.split(",") if o.strip()]
+        return [
+            o.strip()
+            for o in self.api_allowed_origins.split(",")
+            if o.strip() and o.strip() != "*"
+        ]
+
+    @property
+    def trusted_proxy_cidrs_list(self) -> list[str]:
+        return [c.strip() for c in self.trusted_proxy_cidrs.split(",") if c.strip()]
 
     @property
     def has_private_key(self) -> bool:
@@ -281,6 +400,11 @@ class RuntimeSettings(BaseModel):
     def _validate_proxy_url(cls, v: str | None) -> str | None:
         return validate_proxy_url(v)
 
+    @field_validator("ai_base_url")
+    @classmethod
+    def _validate_ai_base_url(cls, v: str | None) -> str | None:
+        return validate_ai_base_url(v)
+
     def safe_dump_json(self) -> dict[str, Any]:
         """Serialize runtime settings for API responses with AI API key masked."""
         data = self.model_dump(mode="json")
@@ -301,6 +425,7 @@ class RuntimeConfigStore:
 
     def __init__(self, path: Path, initial: RuntimeSettings | None = None):
         self._path = path
+        self._bak_path = path.with_name(f"{path.name}.bak")
         self._lock = threading.RLock()
         self._settings = initial or RuntimeSettings()
         self._load_or_init()
@@ -309,17 +434,49 @@ class RuntimeConfigStore:
         with self._lock:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             if self._path.exists():
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                self._settings = RuntimeSettings.model_validate(raw)
-            else:
-                self._persist_locked()
+                try:
+                    raw = json.loads(self._path.read_text(encoding="utf-8"))
+                    self._settings = RuntimeSettings.model_validate(raw)
+                    return
+                except Exception as exc:
+                    _logger.warning(
+                        "Failed to load %s (%s); attempting .bak fallback",
+                        self._path,
+                        exc,
+                    )
+                    if self._bak_path.exists():
+                        raw_bak = json.loads(self._bak_path.read_text(encoding="utf-8"))
+                        self._settings = RuntimeSettings.model_validate(raw_bak)
+                        self._persist_locked()
+                        return
+                    raise
+            if self._bak_path.exists():
+                try:
+                    raw_bak = json.loads(self._bak_path.read_text(encoding="utf-8"))
+                    self._settings = RuntimeSettings.model_validate(raw_bak)
+                    self._persist_locked()
+                    return
+                except Exception as exc:
+                    _logger.warning("Failed to load backup %s (%s)", self._bak_path, exc)
+            self._persist_locked()
+
+    def _write_atomic(self, target: Path, payload: str) -> None:
+        tmp = target.with_name(f"{target.name}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
 
     def _persist_locked(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(".json.tmp")
-        payload = self._settings.model_dump(mode="json")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self._path)
+        payload = json.dumps(
+            self._settings.model_dump(mode="json"), indent=2, ensure_ascii=False
+        )
+        self._write_atomic(self._path, payload)
+        self._write_atomic(self._bak_path, payload)
 
     @property
     def settings(self) -> RuntimeSettings:
@@ -335,6 +492,24 @@ class RuntimeConfigStore:
             self._persist_locked()
             return self._settings.model_copy(deep=True)
 
+    def mutate_city_overrides(
+        self, mutator: Callable[[dict[str, CityOverride]], Any]
+    ) -> RuntimeSettings:
+        """Atomically read, mutate, validate, and persist city_overrides under lock."""
+        with self._lock:
+            merged = self._settings.model_dump(mode="python")
+            overrides: dict[str, CityOverride] = {
+                k: v.model_copy(deep=True) for k, v in self._settings.city_overrides.items()
+            }
+            res = mutator(overrides)
+            if isinstance(res, dict):
+                overrides = res
+            merged["city_overrides"] = overrides
+            validated = RuntimeSettings.model_validate(merged)
+            self._settings = validated
+            self._persist_locked()
+            return self._settings.model_copy(deep=True)
+
     def replace(self, settings: RuntimeSettings) -> RuntimeSettings:
         with self._lock:
             self._settings = settings.model_copy(deep=True)
@@ -343,7 +518,6 @@ class RuntimeConfigStore:
 
 
 def load_env_settings(env_file: str | Path | None = ".env") -> EnvSettings:
-    """Explicitly load .env before reading EnvSettings (fixes startup guard drift)."""
-    if env_file and Path(env_file).exists():
-        load_dotenv(dotenv_path=env_file, override=False)
-    return EnvSettings(_env_file=env_file if env_file and Path(env_file).exists() else None)
+    """Load EnvSettings directly from .env without injecting secrets into os.environ."""
+    target = Path(env_file) if env_file else None
+    return EnvSettings(_env_file=target if target and target.exists() else None)

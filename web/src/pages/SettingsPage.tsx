@@ -7,6 +7,7 @@ import {
   EyeOff,
   GitBranch,
   Globe,
+  Loader2,
   Lock,
   RefreshCw,
   RotateCcw,
@@ -43,7 +44,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [proxyWeather, setProxyWeather] = useState(false);
   const [proxyAi, setProxyAi] = useState(true);
   const [proxyResults, setProxyResults] = useState<
-    Record<string, { ok: boolean; latency_ms?: number; detail: string }>
+    Record<string, { ok: boolean; testing?: boolean; latency_ms?: number; detail: string }>
   >({});
 
   // AI form
@@ -118,13 +119,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   };
 
   const handleTestProxy = async (target: 'gamma' | 'clob' | 'noaa' | 'open_meteo') => {
-    setProxyResults((p) => ({ ...p, [target]: { ok: true, detail: '测试中...' } }));
+    setProxyResults((p) => ({
+      ...p,
+      [target]: { ok: false, testing: true, detail: '测试中...' },
+    }));
     try {
       const res = await api.proxyTest(target);
       setProxyResults((p) => ({
         ...p,
         [target]: {
           ok: res.ok,
+          testing: false,
           latency_ms: res.latency_ms,
           detail: res.ok
             ? `HTTP ${res.status_code} (${res.latency_ms ?? '-'}ms)`
@@ -134,7 +139,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     } catch (err) {
       setProxyResults((p) => ({
         ...p,
-        [target]: { ok: false, detail: err instanceof Error ? err.message : '请求失败' },
+        [target]: {
+          ok: false,
+          testing: false,
+          detail: err instanceof Error ? err.message : '请求失败',
+        },
       }));
     }
   };
@@ -306,12 +315,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <button
                     key={k}
                     onClick={() => handleTestProxy(k)}
-                    className="text-left rounded-lg border border-slate-700/80 bg-slate-950/70 hover:bg-slate-900 p-2 transition"
+                    disabled={Boolean(res?.testing)}
+                    className="text-left rounded-lg border border-slate-700/80 bg-slate-950/70 hover:bg-slate-900 disabled:opacity-75 p-2 transition"
                   >
                     <div className="flex items-center justify-between">
                       <span className="font-medium text-slate-200">{label}</span>
                       {res &&
-                        (res.ok ? (
+                        (res.testing ? (
+                          <Loader2 className="h-3.5 w-3.5 text-cyan-400 animate-spin" />
+                        ) : res.ok ? (
                           <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
                         ) : (
                           <XCircle className="h-3.5 w-3.5 text-rose-400" />

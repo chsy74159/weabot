@@ -26,11 +26,13 @@ class FeeSchedule:
         raw_sched = market.get("feeSchedule") or {}
         if not enabled or not isinstance(raw_sched, dict):
             return cls(fees_enabled=False)
+        raw_exp = raw_sched.get("exponent")
+        exponent = 1 if raw_exp is None or raw_exp == "" else int(raw_exp)
         return cls(
             fees_enabled=True,
             fee_type=str(market.get("feeType") or ""),
             rate=Decimal(str(raw_sched.get("rate", "0") or "0")),
-            exponent=int(raw_sched.get("exponent", 1) or 1),
+            exponent=exponent,
             taker_only=bool(raw_sched.get("takerOnly", True)),
             rebate_rate=Decimal(str(raw_sched.get("rebateRate", "0") or "0")),
         )

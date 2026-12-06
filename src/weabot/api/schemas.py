@@ -13,6 +13,7 @@ from ..config import (
     ReflowTriggerMode,
     SustainTimerMode,
     WeatherRiskAction,
+    validate_ai_base_url,
     validate_proxy_url,
 )
 
@@ -58,6 +59,11 @@ class AiTestRequest(BaseModel):
     api_key: str | None = None
     model: str | None = None
     timeout_seconds: float | None = Field(default=None, ge=1.0, le=30.0)
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, v: str | None) -> str | None:
+        return validate_ai_base_url(v)
 
 
 class RuntimeSettingsUpdate(BaseModel):
@@ -152,6 +158,11 @@ class RuntimeSettingsUpdate(BaseModel):
     @classmethod
     def _validate_proxy_url(cls, v: str | None) -> str | None:
         return validate_proxy_url(v)
+
+    @field_validator("ai_base_url")
+    @classmethod
+    def _validate_ai_base_url(cls, v: str | None) -> str | None:
+        return validate_ai_base_url(v)
 
 
 class ProxyTestRequest(BaseModel):

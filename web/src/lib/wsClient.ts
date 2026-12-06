@@ -9,8 +9,12 @@ export class WeabotWsClient {
   private reconnectTimer: number | null = null;
   private fallbackPollTimer: number | null = null;
   private closedByUser = false;
+  private running = false;
   private backoffMs = 1500;
   private lastSnapshotAtMs = 0;
+  private lastServerTs = 0;
+  private lastPongAtMs = 0;
+  private inFlightPull: Promise<void> | null = null;
 
   private readonly onSnapshot: (snap: DashboardSnapshot, serverOffsetSec: number) => void;
   private readonly onStatus: (status: WsConnectionStatus) => void;
@@ -39,6 +43,8 @@ export class WeabotWsClient {
   }
 
   start(): void {
+    if (this.running) return;
+    this.running = true;
     this.closedByUser = false;
     window.addEventListener('focus', this.handleFocus);
     document.addEventListener('visibilitychange', this.handleVisibility);
@@ -55,6 +61,7 @@ export class WeabotWsClient {
   }
 
   stop(): void {
+    this.running = false;
     this.closedByUser = true;
     window.removeEventListener('focus', this.handleFocus);
     document.removeEventListener('visibilitychange', this.handleVisibility);
@@ -66,18 +73,32 @@ export class WeabotWsClient {
     this.onStatus('DISCONNECTED');
   }
 
-  async pullHttpSnapshot(): Promise<void> {
-    try {
-      const snap = await api.dashboard();
-      this.deliverSnapshot(snap);
-    } catch (err) {
-      if (err instanceof UnauthorizedError) {
-        this.onUnauthorized();
-      }
-    }
+  pullHttpSnapshot(): Promise<void> {
+    if (this.inFlightPull) return this.inFlightPull;
+    const req = api
+      .dashboard()
+      .then((snap) => {
+        if (!this.closedByUser) {
+          this.deliverSnapshot(snap);
+        }
+      })
+      .catch((err) => {
+        if (err instanceof UnauthorizedError) {
+          this.onUnauthorized();
+        }
+      })
+      .finally(() => {
+        this.inFlightPull = null;
+      });
+    this.inFlightPull = req;
+    return req;
   }
 
   private deliverSnapshot(snap: DashboardSnapshot): void {
+    if (snap.ts && snap.ts < this.lastServerTs) return;
+    if (snap.ts) {
+      this.lastServerTs = snap.ts;
+    }
     this.lastSnapshotAtMs = Date.now();
     const offset = snap.ts - Date.now() / 1000;
     this.onSnapshot(snap, offset);
@@ -133,17 +154,30 @@ export class WeabotWsClient {
     this.ws = socket;
 
     socket.onopen = () => {
+      if (this.ws !== socket || this.closedByUser) return;
       this.backoffMs = 1500;
+      this.lastPongAtMs = Date.now();
       this.onStatus('CONNECTED');
+      if (this.heartbeatTimer !== null) {
+        window.clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
       this.heartbeatTimer = window.setInterval(() => {
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.send('ping');
+        if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+        if (Date.now() - this.lastPongAtMs > 35_000) {
+          socket.close();
+          return;
         }
+        socket.send('ping');
       }, 15000);
     };
 
     socket.onmessage = (ev) => {
-      if (ev.data === 'pong') return;
+      if (this.ws !== socket) return;
+      if (ev.data === 'pong') {
+        this.lastPongAtMs = Date.now();
+        return;
+      }
       try {
         const msg = JSON.parse(ev.data as string);
         if (msg?.type === 'snapshot' && msg.data) {
@@ -155,13 +189,14 @@ export class WeabotWsClient {
     };
 
     socket.onclose = (ev) => {
+      if (this.ws !== socket) return;
       if (this.heartbeatTimer !== null) {
         window.clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = null;
       }
       this.onStatus('DISCONNECTED');
       if (ev.code === 1008) {
-        this.onUnauthorized();
+        void this.handleCloseUnauthorized();
         return;
       }
       if (!this.closedByUser) {
@@ -172,6 +207,32 @@ export class WeabotWsClient {
     socket.onerror = () => {
       // handled cleanly by onclose
     };
+  }
+
+  private async handleCloseUnauthorized(): Promise<void> {
+    if (this.closedByUser) return;
+    try {
+      const auth = await api.authStatus();
+      if (auth.auth_required) {
+        const snap = await api.dashboard();
+        if (!this.closedByUser) {
+          this.deliverSnapshot(snap);
+        }
+      }
+      if (!this.closedByUser) {
+        this.scheduleReconnect();
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        if (!this.closedByUser) {
+          this.onUnauthorized();
+        }
+        return;
+      }
+      if (!this.closedByUser) {
+        this.scheduleReconnect();
+      }
+    }
   }
 
   private scheduleReconnect(): void {

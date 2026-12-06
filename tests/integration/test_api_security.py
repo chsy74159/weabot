@@ -79,11 +79,12 @@ async def test_api_auth_emergency_halt_recovery_and_spa(tmp_path: Path) -> None:
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            # 1. Health & SPA root accessible without token
+            # 1. Health & SPA root accessible without token (minimal payload when unauthenticated)
             r_health = await client.get("/api/health")
             assert r_health.status_code == 200
             assert r_health.json()["status"] == "ok"
-            assert r_health.json()["signer_ready"] is True
+            assert isinstance(r_health.json()["pid"], int)
+            assert "signer_ready" not in r_health.json()
 
             r_root = await client.get("/")
             assert r_root.status_code == 200
@@ -96,6 +97,10 @@ async def test_api_auth_emergency_halt_recovery_and_spa(tmp_path: Path) -> None:
             ).status_code == 401
 
             auth_headers = {"Authorization": "Bearer tok_12345"}
+            r_health_auth = await client.get("/api/health", headers=auth_headers)
+            assert r_health_auth.status_code == 200
+            assert r_health_auth.json()["signer_ready"] is True
+
             r_dash = await client.get("/api/dashboard", headers=auth_headers)
             assert r_dash.status_code == 200
             assert r_dash.json()["signer_ready"] is True

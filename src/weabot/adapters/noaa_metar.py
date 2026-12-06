@@ -18,6 +18,13 @@ AWC_METAR_URL = "https://aviationweather.gov/api/data/metar"
 AWC_STATIONINFO_URL = "https://aviationweather.gov/api/data/stationinfo"
 NWS_OBS_URL = "https://api.weather.gov/stations/{icao}/observations/latest"
 
+_RETENTION_SECONDS = 48 * 3600
+_PRECISION_RANK: dict[str, int] = {
+    "QUANTIZED_F": 0,
+    "EXACT_T_GROUP_F": 1,
+    "EXACT_C": 2,
+}
+
 
 @dataclass
 class StationMetarCacheEntry:
@@ -68,37 +75,73 @@ def parse_awc_metar_items(
     nws_exact_c_by_ts: dict[int, Decimal] | None = None,
 ) -> list[ObservationReading]:
     readings: list[ObservationReading] = []
+    target_icao = station.icao.upper()
     for ob in items:
-        if str(ob.get("icaoId") or "").upper() != station.icao.upper():
+        if not isinstance(ob, dict):
             continue
-        temp_val = ob.get("temp")
-        if temp_val is None:
-            continue
-        obs_ts = int(ob.get("obsTime") or 0)
-        if not obs_ts and ob.get("reportTime"):
-            try:
+        try:
+            if str(ob.get("icaoId") or "").upper() != target_icao:
+                continue
+            temp_val = ob.get("temp")
+            if temp_val is None or temp_val == "":
+                continue
+            raw_obs_time = ob.get("obsTime")
+            obs_ts = int(raw_obs_time) if raw_obs_time is not None and raw_obs_time != "" else 0
+            if not obs_ts and ob.get("reportTime"):
                 obs_ts = int(
                     datetime.fromisoformat(
                         str(ob["reportTime"]).replace("Z", "+00:00")
                     ).timestamp()
                 )
-            except Exception:
+            if not obs_ts:
                 continue
-        if not obs_ts:
-            continue
-        raw_metar = str(ob.get("rawOb") or "")
-        nws_c = nws_exact_c_by_ts.get(obs_ts) if nws_exact_c_by_ts else None
-        readings.append(
-            build_observation_reading(
-                obs_ts=obs_ts,
-                reported_temp_c=Decimal(str(temp_val)),
-                settlement_unit=station.unit,
-                raw_metar=raw_metar,
-                nws_exact_temp_c=nws_c,
+            raw_metar = str(ob.get("rawOb") or "")
+            nws_c = nws_exact_c_by_ts.get(obs_ts) if nws_exact_c_by_ts else None
+            readings.append(
+                build_observation_reading(
+                    obs_ts=obs_ts,
+                    reported_temp_c=Decimal(str(temp_val)),
+                    settlement_unit=station.unit,
+                    raw_metar=raw_metar,
+                    nws_exact_temp_c=nws_c,
+                )
             )
-        )
+        except Exception as e:
+            logger.warning(f"[NOAA METAR] Skipping malformed observation for {target_icao}: {e}")
+            continue
     readings.sort(key=lambda r: r.obs_ts)
     return readings
+
+
+def _merge_readings_48h(
+    prev_readings: list[ObservationReading],
+    new_readings: list[ObservationReading],
+    now_ts: float,
+) -> list[ObservationReading]:
+    """Merge cached and newly fetched readings by obs_ts, preserving higher precision within 48h."""
+    merged_by_ts: dict[int, ObservationReading] = {}
+    for r in prev_readings:
+        existing = merged_by_ts.get(r.obs_ts)
+        if existing is None or _PRECISION_RANK.get(r.precision_grade, 0) >= _PRECISION_RANK.get(
+            existing.precision_grade, 0
+        ):
+            merged_by_ts[r.obs_ts] = r
+    for r in new_readings:
+        existing = merged_by_ts.get(r.obs_ts)
+        if existing is None:
+            merged_by_ts[r.obs_ts] = r
+        elif _PRECISION_RANK.get(r.precision_grade, 0) >= _PRECISION_RANK.get(
+            existing.precision_grade, 0
+        ):
+            merged_by_ts[r.obs_ts] = r
+
+    cutoff_ts = now_ts - _RETENTION_SECONDS
+    retained = [r for r in merged_by_ts.values() if r.obs_ts >= cutoff_ts]
+    if not retained and not new_readings and prev_readings:
+        # Never wipe a non-empty cache with [] when AWC omits or returns empty for a station.
+        return sorted(prev_readings, key=lambda r: r.obs_ts)
+    retained.sort(key=lambda r: r.obs_ts)
+    return retained
 
 
 class NoaaMetarAdapter:
@@ -140,7 +183,7 @@ class NoaaMetarAdapter:
         # Batch up to 25 ICAO codes per AWC request
         for i in range(0, len(due), 25):
             batch = due[i : i + 25]
-            ids_param = ",".join(s.icao for s in batch)
+            ids_param = ",".join(s.icao.upper() for s in batch)
             try:
                 resp = await client.get(
                     AWC_METAR_URL,
@@ -154,6 +197,7 @@ class NoaaMetarAdapter:
                     raw_items = []
 
                 for station in batch:
+                    icao_key = station.icao.upper()
                     readings = parse_awc_metar_items(raw_items, station)
                     # If US ASOS latest report lacks T-group, try free NWS latest obs once
                     if (
@@ -165,26 +209,34 @@ class NoaaMetarAdapter:
                         if nws_reading is not None:
                             readings[-1] = nws_reading
 
-                    prev = self._cache.get(station.icao)
-                    latest = readings[-1] if readings else None
+                    prev = self._cache.get(icao_key)
+                    prev_readings = prev.readings if prev else []
+                    merged_readings = _merge_readings_48h(prev_readings, readings, now_ts)
+                    latest_fetched = readings[-1] if readings else None
+                    latest_merged = merged_readings[-1] if merged_readings else None
                     is_new = bool(
-                        latest is not None
-                        and (prev is None or latest.obs_ts > prev.last_obs_ts)
+                        latest_fetched is not None
+                        and (prev is None or latest_fetched.obs_ts > prev.last_obs_ts)
                     )
-                    ttl = compute_adaptive_ttl(station, latest, is_new, now_ts)
-                    self._cache[station.icao] = StationMetarCacheEntry(
-                        icao=station.icao,
-                        readings=readings,
+                    ttl = compute_adaptive_ttl(station, latest_merged, is_new, now_ts)
+                    self._cache[icao_key] = StationMetarCacheEntry(
+                        icao=icao_key,
+                        readings=merged_readings,
                         fetched_ts=now_ts,
                         expires_ts=now_ts + ttl,
-                        last_obs_ts=latest.obs_ts if latest else (prev.last_obs_ts if prev else 0),
+                        last_obs_ts=(
+                            latest_merged.obs_ts
+                            if latest_merged is not None
+                            else (prev.last_obs_ts if prev else 0)
+                        ),
                     )
             except Exception as e:
                 logger.warning(f"[NOAA METAR] Batch fetch error ({ids_param}): {e}")
                 for station in batch:
-                    prev = self._cache.get(station.icao)
-                    self._cache[station.icao] = StationMetarCacheEntry(
-                        icao=station.icao,
+                    icao_key = station.icao.upper()
+                    prev = self._cache.get(icao_key)
+                    self._cache[icao_key] = StationMetarCacheEntry(
+                        icao=icao_key,
                         readings=prev.readings if prev else [],
                         fetched_ts=now_ts,
                         expires_ts=now_ts + 120.0,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal, Sequence
 from zoneinfo import ZoneInfo
@@ -91,6 +91,13 @@ def build_station_daily_truth(
 
     day_readings.sort(key=lambda r: r.obs_ts)
 
+    overall_latest_ts = max((r.obs_ts for r in readings), default=None)
+    overall_age = (
+        max(0.0, float(now_ts) - float(overall_latest_ts))
+        if overall_latest_ts is not None
+        else None
+    )
+
     if not day_readings:
         return StationDailyTruth(
             city=station.city,
@@ -106,7 +113,7 @@ def build_station_daily_truth(
             min_upper_bound=None,
             max_observed_ts=None,
             min_observed_ts=None,
-            report_age_seconds=None,
+            report_age_seconds=overall_age,
         )
 
     latest = day_readings[-1]
@@ -121,6 +128,7 @@ def build_station_daily_truth(
     day_start_dt = datetime(
         target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=tz
     )
+    day_start_ts = int(day_start_dt.timestamp())
     for r in day_readings:
         if r.daily_max_settlement is not None:
             max_lo_candidates.append(r.daily_max_settlement)
@@ -128,8 +136,7 @@ def build_station_daily_truth(
         if r.daily_min_settlement is not None:
             min_lo_candidates.append(r.daily_min_settlement)
             min_hi_candidates.append(r.daily_min_settlement)
-        dt_local = datetime.fromtimestamp(r.obs_ts, tz=tz)
-        if dt_local - timedelta(hours=6) >= day_start_dt:
+        if r.obs_ts - 6 * 3600 >= day_start_ts:
             if r.six_hour_max_settlement is not None:
                 max_lo_candidates.append(r.six_hour_max_settlement)
                 max_hi_candidates.append(r.six_hour_max_settlement)
@@ -151,7 +158,6 @@ def build_station_daily_truth(
         default=latest.obs_ts,
     )
 
-    age = max(0.0, float(now_ts) - float(latest.obs_ts))
     return StationDailyTruth(
         city=station.city,
         icao=station.icao,
@@ -166,7 +172,7 @@ def build_station_daily_truth(
         min_upper_bound=min_hi,
         max_observed_ts=max_obs_ts,
         min_observed_ts=min_obs_ts,
-        report_age_seconds=age,
+        report_age_seconds=overall_age,
     )
 
 
@@ -382,16 +388,18 @@ def evaluate_peak_pass(
         assert truth.min_upper_bound is not None
         drawdown = Decimal(truth.latest_reading.settlement_temp_int - truth.min_upper_bound)
         required_drawdown = Decimal("2") if station.unit == "F" else Decimal("1")
+        post_date = local_dt.date() > truth.target_date
         is_cooling = (
             truth.previous_reading is not None
             and truth.latest_reading.temp_c < truth.previous_reading.temp_c
         )
-        if is_cooling:
-            reasons.append("Station temperature is currently falling vs previous METAR")
-        elif drawdown < required_drawdown:
-            reasons.append(
-                f"Insufficient rebound from daily trough ({drawdown}{station.unit} < {required_drawdown}{station.unit})"
-            )
+        if not post_date:
+            if is_cooling:
+                reasons.append("Station temperature is currently falling vs previous METAR")
+            elif drawdown < required_drawdown:
+                reasons.append(
+                    f"Insufficient rebound from daily trough ({drawdown}{station.unit} < {required_drawdown}{station.unit})"
+                )
 
         if adj_extreme_unit is not None and target_bound.lo_int is not None:
             safety_limit = Decimal(target_bound.lo_int) - (

@@ -53,10 +53,9 @@ if "%FORCE_REBUILD%"=="1" (
 )
 
 set "APP_PORT=8001"
-if exist "%~dp0.env" (
-    for /f "usebackq tokens=1,* delims==" %%A in ("%~dp0.env") do (
-        if /I "%%A"=="PORT" if not "%%B"=="" set "APP_PORT=%%B"
-    )
+set "WEABOT_ENV=%~dp0.env"
+if exist "%WEABOT_ENV%" (
+    for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "$p = 8001; foreach ($line in (Get-Content -Path $env:WEABOT_ENV -ErrorAction SilentlyContinue)) { if ($line -match '^\s*PORT\s*=\s*([^#]*?)\s*(?:#.*)?$') { $raw = $Matches[1].Trim().Trim([char]34).Trim([char]39).Trim(); if ($raw -match '^\d{1,5}$') { $n = [int]$raw; if ($n -ge 1 -and $n -le 65535) { $p = $n } else { $p = 8001 } } else { $p = 8001 } } }; Write-Output $p"`) do set "APP_PORT=%%P"
 )
 set "APP_URL=http://127.0.0.1:%APP_PORT%"
 

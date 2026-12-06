@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -16,6 +17,7 @@ from typing import Any, Literal
 from eth_abi import encode as abi_encode
 from eth_account import Account
 from eth_account.messages import encode_typed_data
+from eth_utils import is_hex_address, to_checksum_address
 from eth_utils import keccak as eth_keccak
 
 from ..config import EnvSettings
@@ -134,13 +136,21 @@ def _rounding_for_tick(tick_size: Decimal) -> tuple[int, int, int]:
 
 def _compute_order_base_amounts(intent: OrderIntent) -> tuple[int, int, int]:
     """Compute CLOB V2 compliant (side_int, maker_amount, taker_amount) in 6-decimal base units."""
-    price_dec, size_dec, amt_dec = _rounding_for_tick(intent.tick_size)
+    tick = intent.tick_size if intent.tick_size > Decimal("0") else Decimal("0.01")
+    _price_dec, size_dec, amt_dec = _rounding_for_tick(tick)
     is_market = intent.order_kind in ("MARKET_IOC", "MARKET_FOK")
 
+    min_p = tick
+    max_p = Decimal("1") - tick
+    rounding_mode = ROUND_DOWN if is_market else ROUND_HALF_UP
+    steps = (intent.limit_price / tick).to_integral_value(rounding=rounding_mode)
+    raw_price = steps * tick
+    if raw_price < min_p:
+        raw_price = min_p
+    elif raw_price > max_p:
+        raw_price = max_p
+
     if is_market:
-        raw_price = _quant_down(intent.limit_price, price_dec)
-        if raw_price <= Decimal("0"):
-            raw_price = intent.tick_size
         if intent.side == "BUY":
             raw_maker = _quant_down(intent.amount_usdc, size_dec)
             raw_taker = _quant_down(raw_maker / raw_price, amt_dec)
@@ -150,7 +160,6 @@ def _compute_order_base_amounts(intent: OrderIntent) -> tuple[int, int, int]:
             raw_taker = _quant_down(raw_maker * raw_price, amt_dec)
             side_int, maker_amt, taker_amt = 1, _to_base_units(raw_maker), _to_base_units(raw_taker)
     else:
-        raw_price = _quant_round(intent.limit_price, price_dec)
         if intent.side == "BUY":
             raw_taker = _quant_down(intent.shares, size_dec)
             raw_maker = _quant_down(raw_taker * raw_price, amt_dec)
@@ -175,7 +184,9 @@ def _build_l2_hmac_signature(
     request_path: str,
     body: str = "",
 ) -> str:
-    decoded_secret = base64.urlsafe_b64decode(secret_b64)
+    cleaned = secret_b64.strip()
+    padded = cleaned + "=" * (-len(cleaned) % 4)
+    decoded_secret = base64.urlsafe_b64decode(padded)
     msg = f"{timestamp}{method.upper()}{request_path}{body}".encode("utf-8")
     digest = hmac.new(decoded_secret, msg, hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).decode("utf-8")
@@ -184,12 +195,17 @@ def _build_l2_hmac_signature(
 class OrderSigner:
     """Isolated EIP-712 signer; business layers never read raw private key strings."""
 
+    _MAX_TOKEN_VERSION_ENTRIES = 5000
+
     def __init__(self, env: EnvSettings):
         pk = env.polymarket_private_key.get_secret_value().strip()
         self._account = Account.from_key(pk) if pk else None
-        self._funder = env.polymarket_funder_address.strip() or (
+        raw_funder = env.polymarket_funder_address.strip() or (
             self._account.address if self._account else ""
         )
+        if raw_funder and is_hex_address(raw_funder):
+            raw_funder = to_checksum_address(raw_funder)
+        self._funder = raw_funder
         self._sig_type = env.polymarket_signature_type
         self._creds: ClobApiCreds | None = (
             ClobApiCreds(
@@ -205,7 +221,19 @@ class OrderSigner:
     def register_token_exchange_version(self, token_id: str, exchange_version: int) -> None:
         """Cache signing exchange version (3 for Protocol V2 / positionIds, 2 for legacy V1)."""
         if token_id and exchange_version in (2, 3):
-            self._token_exchange_version[str(token_id)] = exchange_version
+            tok = str(token_id)
+            self._token_exchange_version.pop(tok, None)
+            self._token_exchange_version[tok] = exchange_version
+            while len(self._token_exchange_version) > self._MAX_TOKEN_VERSION_ENTRIES:
+                oldest_tok = next(iter(self._token_exchange_version))
+                self._token_exchange_version.pop(oldest_tok, None)
+
+    def prune_tokens(self, active_tokens: set[str]) -> int:
+        """Drop cached exchange-version entries for tokens no longer in active_tokens."""
+        stale = [tok for tok in self._token_exchange_version if tok not in active_tokens]
+        for tok in stale:
+            self._token_exchange_version.pop(tok, None)
+        return len(stale)
 
     def _resolve_exchange_version(self, intent: OrderIntent) -> int:
         cached = self._token_exchange_version.get(str(intent.token_id))
@@ -509,25 +537,29 @@ class PolymarketClobAdapter:
         self._http = http_factory
         self._env = env
         self._signer = signer
+        self._creds_lock = asyncio.Lock()
 
     async def ensure_api_creds(self) -> ClobApiCreds:
         if self._signer.creds is not None:
             return self._signer.creds
-        client = self._http.get("polymarket")
-        headers = self._signer.sign_l1_auth_headers()
-        resp = await client.get(f"{CLOB_BASE_URL}/auth/derive-api-key", headers=headers, timeout=10.0)
-        if resp.status_code != 200:
-            resp = await client.post(f"{CLOB_BASE_URL}/auth/api-key", headers=headers, timeout=10.0)
-        if resp.status_code != 200:
-            raise RuntimeError(f"CLOB API key derivation failed: HTTP {resp.status_code}")
-        data = resp.json()
-        creds = ClobApiCreds(
-            api_key=str(data["apiKey"]),
-            api_secret=str(data["secret"]),
-            api_passphrase=str(data["passphrase"]),
-        )
-        self._signer.set_creds(creds)
-        return creds
+        async with self._creds_lock:
+            if self._signer.creds is not None:
+                return self._signer.creds
+            client = self._http.get("polymarket")
+            headers = self._signer.sign_l1_auth_headers()
+            resp = await client.get(f"{CLOB_BASE_URL}/auth/derive-api-key", headers=headers, timeout=10.0)
+            if resp.status_code in (400, 404):
+                resp = await client.post(f"{CLOB_BASE_URL}/auth/api-key", headers=headers, timeout=10.0)
+            if resp.status_code != 200:
+                raise RuntimeError(f"CLOB API key derivation failed: HTTP {resp.status_code}")
+            data = resp.json()
+            creds = ClobApiCreds(
+                api_key=str(data["apiKey"]),
+                api_secret=str(data["secret"]),
+                api_passphrase=str(data["passphrase"]),
+            )
+            self._signer.set_creds(creds)
+            return creds
 
     async def get_orderbook(
         self, token_id: str
@@ -564,13 +596,24 @@ class PolymarketClobAdapter:
         *,
         is_limit: bool,
     ) -> ClobSubmitResult:
-        await self.ensure_api_creds()
-        payload["owner"] = self._signer.creds.api_key  # type: ignore[union-attr]
-        body = json.dumps(payload, separators=(",", ":"))
-        headers = self._signer.sign_l2_headers("POST", "/order", body)
-        headers["Content-Type"] = "application/json"
-
-        client = self._http.get("polymarket")
+        try:
+            await self.ensure_api_creds()
+            send_payload = dict(payload)
+            send_payload["owner"] = self._signer.creds.api_key  # type: ignore[union-attr]
+            body = json.dumps(send_payload, separators=(",", ":"))
+            headers = self._signer.sign_l2_headers("POST", "/order", body)
+            headers["Content-Type"] = "application/json"
+            client = self._http.get("polymarket")
+        except Exception as exc:
+            return ClobSubmitResult(
+                mapped_state="FAILED_FINAL",
+                clob_order_id=None,
+                order_hash=order_hash,
+                filled_shares=Decimal("0"),
+                avg_fill_price=Decimal("0"),
+                error_msg=f"Pre-POST auth/signing error: {exc}",
+                raw_status="pre_post_error",
+            )
         try:
             resp = await client.post(
                 f"{CLOB_BASE_URL}/order",
@@ -578,7 +621,7 @@ class PolymarketClobAdapter:
                 headers=headers,
                 timeout=12.0,
             )
-            if resp.status_code >= 500:
+            if resp.status_code == 408 or resp.status_code >= 500:
                 return ClobSubmitResult(
                     mapped_state="RECONCILING",
                     clob_order_id=None,
@@ -586,7 +629,7 @@ class PolymarketClobAdapter:
                     filled_shares=Decimal("0"),
                     avg_fill_price=Decimal("0"),
                     error_msg=f"HTTP {resp.status_code}",
-                    raw_status="server_error",
+                    raw_status="timeout" if resp.status_code == 408 else "server_error",
                 )
             try:
                 data = resp.json()
@@ -607,18 +650,23 @@ class PolymarketClobAdapter:
 
             mapped, err = map_clob_status_to_order_state(data, is_limit=is_limit)
             clob_id = data.get("orderID") or data.get("id")
-            taking = Decimal(str(data.get("takingAmount") or "0"))
-            making = Decimal(str(data.get("makingAmount") or "0"))
             avg_p = Decimal("0")
             filled_sh = Decimal("0")
-            if mapped == "FILLED" and taking > 0 and making > 0:
-                side = payload["order"]["side"]
-                if side == "BUY":
-                    filled_sh = taking
-                    avg_p = making / taking
-                else:
-                    filled_sh = making
-                    avg_p = taking / making
+            try:
+                taking = Decimal(str(data.get("takingAmount") or "0"))
+                making = Decimal(str(data.get("makingAmount") or "0"))
+                if mapped == "FILLED" and taking > 0 and making > 0:
+                    side = send_payload["order"]["side"]
+                    if side == "BUY":
+                        filled_sh = taking
+                        avg_p = making / taking
+                    else:
+                        filled_sh = making
+                        avg_p = taking / making
+            except Exception as parse_err:
+                logger.warning(
+                    f"[CLOB] Failed parsing fill amounts for order {clob_id or order_hash}: {parse_err}"
+                )
             return ClobSubmitResult(
                 mapped_state=mapped,
                 clob_order_id=str(clob_id) if clob_id else None,
@@ -719,8 +767,37 @@ class PolymarketClobAdapter:
             headers = self._signer.sign_l2_headers("DELETE", "/orders", body)
             headers["Content-Type"] = "application/json"
             client = self._http.get("polymarket")
-            resp = await client.request("DELETE", f"{CLOB_BASE_URL}/orders", content=body, headers=headers, timeout=10.0)
-            return resp.status_code == 200
+            resp = await client.request(
+                "DELETE", f"{CLOB_BASE_URL}/orders", content=body, headers=headers, timeout=10.0
+            )
+            if resp.status_code != 200:
+                return False
+            try:
+                data = resp.json()
+            except Exception:
+                return True
+            if isinstance(data, dict):
+                not_canceled = data.get("not_canceled")
+                req_ids = {str(cid).lower() for cid in clob_order_ids if cid}
+                failed_ids: list[str] = []
+                if isinstance(not_canceled, dict) and not_canceled:
+                    failed_ids = [str(k) for k in not_canceled.keys() if str(k).lower() in req_ids]
+                elif isinstance(not_canceled, list) and not_canceled:
+                    for item in not_canceled:
+                        if isinstance(item, dict):
+                            item_id = str(
+                                item.get("id") or item.get("orderID") or item.get("order_id") or ""
+                            )
+                        else:
+                            item_id = str(item)
+                        if item_id and item_id.lower() in req_ids:
+                            failed_ids.append(item_id)
+                if failed_ids:
+                    logger.warning(
+                        f"[CLOB] cancel_orders not_canceled={not_canceled} for requested={clob_order_ids}"
+                    )
+                    return False
+            return True
         except Exception as e:
             logger.warning(f"[CLOB] cancel_orders error: {e}")
             return False
@@ -743,7 +820,12 @@ class PolymarketClobAdapter:
         """
         addr = (wallet_address or self._signer.maker_address or "").strip()
         if not addr.startswith("0x") or len(addr) != 42:
-            return {"query_success": False, "usdc_total": Decimal("0"), "pol": Decimal("0")}
+            return {
+                "query_success": False,
+                "usdc_collateral": Decimal("0"),
+                "usdc_total": Decimal("0"),
+                "pol": Decimal("0"),
+            }
 
         padded = addr[2:].lower().rjust(64, "0")
         erc20_data = "0x70a08231" + padded
@@ -787,13 +869,19 @@ class PolymarketClobAdapter:
                     "pusd": pusd,
                     "usdc_e": usdc_e,
                     "usdc_native": usdc_n,
+                    "usdc_collateral": pusd + usdc_e,
                     "usdc_total": pusd + usdc_e + usdc_n,
                     "pol": pol,
                 }
             except Exception as e:
                 logger.debug(f"[PolygonRPC] Balance query failed on {rpc}: {e}")
                 continue
-        return {"query_success": False, "usdc_total": Decimal("0"), "pol": Decimal("0")}
+        return {
+            "query_success": False,
+            "usdc_collateral": Decimal("0"),
+            "usdc_total": Decimal("0"),
+            "pol": Decimal("0"),
+        }
 
     async def get_remote_position_value(self, wallet_address: str | None = None) -> dict[str, Any]:
         """Fetch live Polymarket account position value via Data API v2."""

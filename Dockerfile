@@ -1,8 +1,8 @@
 # Stage 1: Build TypeScript + React + Vite console
 FROM node:22-alpine AS web-builder
 WORKDIR /build/web
-COPY web/package.json web/package-lock.json* ./
-RUN npm ci || npm install
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
 COPY web/ ./
 RUN npm run build
 
@@ -16,14 +16,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     WEABOT_LOG_DIR=/app/logs
 
 WORKDIR /app
-RUN addgroup --system weabot && adduser --system --ingroup weabot weabot
+RUN addgroup --system --gid 10001 weabot && adduser --system --uid 10001 --ingroup weabot weabot
 
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
 RUN pip install --no-cache-dir .
 
 COPY --from=web-builder /build/web/dist ./web/dist
-RUN mkdir -p /app/data /app/logs && chown -R weabot:weabot /app
+RUN mkdir -p /app/data /app/logs && chown -R weabot:weabot /app/data /app/logs
 
 USER weabot
 EXPOSE 8001

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from contextlib import asynccontextmanager
@@ -10,15 +11,23 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+import anyio
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 
 from .. import __version__
 from ..adapters.ai_sentinel import AI_PRESETS
-from ..config import CityOverride, EnvSettings, RuntimeConfigStore, load_env_settings
+from ..config import (
+    CityOverride,
+    EnvSettings,
+    RuntimeConfigStore,
+    load_env_settings,
+    redact_url_credentials,
+)
 from ..domain.clock import Clock
 from ..engine.coordinator import TradingCoordinator
 from ..logging_utils import close_file_handlers, setup_logging
@@ -30,6 +39,7 @@ from .auth import (
     IpAuthRateLimiter,
     WsTicketManager,
     enforce_http_auth,
+    extract_bearer_token,
     extract_client_ip,
     verify_token_value,
 )
@@ -47,6 +57,25 @@ from .schemas import (
     SystemRestartRequest,
     SystemUpdateRequest,
 )
+
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+
+
+def _is_origin_allowed(
+    origin: str,
+    host_header: str | None,
+    allowed_origins_set: set[str],
+) -> bool:
+    norm_origin = origin.strip().rstrip("/").lower()
+    if not norm_origin or norm_origin == "null":
+        return False
+    if norm_origin in allowed_origins_set:
+        return True
+    if host_header:
+        norm_host = host_header.strip().lower()
+        if norm_host and norm_origin in {f"http://{norm_host}", f"https://{norm_host}"}:
+            return True
+    return False
 
 
 def resolve_web_dist_dir() -> Path:
@@ -117,12 +146,21 @@ def create_app(
                 await strategy_store.close()
             close_file_handlers()
 
-    app = FastAPI(title="Weabot 2.0", version=__version__, lifespan=lifespan)
+    app = FastAPI(
+        title="Weabot 2.0",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url=None if eff_env.auth_enabled else "/docs",
+        redoc_url=None if eff_env.auth_enabled else "/redoc",
+        openapi_url=None if eff_env.auth_enabled else "/openapi.json",
+    )
     app.state.coordinator = coordinator
     app.state.env = eff_env
     app.state.ws_tickets = ws_tickets
     app.state.auth_rate_limiter = auth_rate_limiter
     app.state.updater = eff_updater
+    app.state.max_ws_clients = 20
+    active_ws_clients = 0
 
     origins = list(
         dict.fromkeys(
@@ -135,21 +173,52 @@ def create_app(
             ]
         )
     )
+    allowed_origins_set = {o.strip().rstrip("/").lower() for o in origins if o.strip()}
+
+    @app.middleware("http")
+    async def csrf_origin_guard(request: Request, call_next):
+        if request.method.upper() in _STATE_CHANGING_METHODS:
+            origin = request.headers.get("origin")
+            if origin is not None and not _is_origin_allowed(
+                origin, request.headers.get("host"), allowed_origins_set
+            ):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Cross-origin state-changing request blocked"},
+                )
+            if not eff_env.auth_enabled:
+                sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+                if sec_fetch_site == "cross-site":
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-origin state-changing request blocked"},
+                    )
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+        allow_headers=["Authorization", "X-API-Token", "Content-Type", "X-Requested-With"],
     )
     app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     async def _auth_dep(request: Request) -> None:
-        enforce_http_auth(request, eff_env)
+        enforce_http_auth(
+            request,
+            eff_env,
+            rate_limiter=auth_rate_limiter,
+            trusted_proxy_cidrs=eff_env.trusted_proxy_cidrs_list,
+        )
 
     # --- Health & Auth ---
     @app.get("/api/health")
-    async def health() -> dict[str, Any]:
+    async def health(request: Request) -> dict[str, Any]:
+        if eff_env.auth_enabled:
+            token = extract_bearer_token(request)
+            if not verify_token_value(token, eff_env):
+                return {"status": "ok", "pid": os.getpid()}
         return {
             "status": "ok",
             "version": __version__,
@@ -167,15 +236,16 @@ def create_app(
     async def auth_verify(request: Request, body: AuthVerifyRequest) -> dict[str, Any]:
         if not eff_env.auth_enabled:
             return {"valid": True, "auth_required": False}
-        client_ip = extract_client_ip(request)
-        allowed, retry_after = auth_rate_limiter.check_and_record(client_ip)
-        if not allowed:
+        client_ip = extract_client_ip(request, trusted_proxy_cidrs=eff_env.trusted_proxy_cidrs_list)
+        blocked, retry_after = auth_rate_limiter.is_blocked(client_ip)
+        if blocked:
             raise HTTPException(
                 status_code=429,
                 detail="认证请求过于频繁，请稍后重试",
                 headers={"Retry-After": str(retry_after)},
             )
         if not verify_token_value(body.token.strip(), eff_env):
+            auth_rate_limiter.record_failure(client_ip)
             raise HTTPException(status_code=401, detail="访问令牌无效")
         return {"valid": True, "auth_required": True}
 
@@ -194,6 +264,11 @@ def create_app(
     @app.post("/api/bot/start", dependencies=[Depends(_auth_dep)])
     async def start_bot(body: BotStartRequest | None = None) -> dict[str, Any]:
         clear_halt = bool(body.clear_emergency_halt) if body else False
+        if clear_halt and not coordinator.ledger.is_initialized:
+            raise HTTPException(
+                status_code=409,
+                detail="账本数据库尚未初始化或存在损坏，无法解除紧急熔断",
+            )
         ok, msg = coordinator.start_bot(clear_emergency_halt=clear_halt)
         if not ok:
             status_code = 400 if not coordinator.signer.is_ready else 409
@@ -257,45 +332,86 @@ def create_app(
             await coordinator.metar.refresh_stations([st], now_ts=now_ts, force=True)
         await coordinator.open_meteo.refresh_stations([st], now_ts=now_ts, force=True)
         items = coordinator.get_stations_view(city=st.city)
+        if not items:
+            raise HTTPException(status_code=404, detail=f"未找到城市 '{st.city}' 对应观测站")
         return {"station": items[0]}
 
     # --- City Quick Controls & Per-City Config Modal ---
     @app.post("/api/cities/toggle", dependencies=[Depends(_auth_dep)])
     async def toggle_city(body: CityToggleRequest) -> dict[str, Any]:
-        cur = runtime_store.settings
-        overrides = dict(cur.city_overrides)
-        existing = overrides.get(body.city) or CityOverride()
-        overrides[body.city] = existing.model_copy(update={"enabled": body.enabled})
-        updated = runtime_store.update({"city_overrides": overrides})
-        return {"ok": True, "city": body.city, "enabled": body.enabled, "runtime": updated.safe_dump_json()}
+        def _mut(overrides: dict[str, CityOverride]) -> None:
+            existing = overrides.get(body.city) or CityOverride()
+            overrides[body.city] = existing.model_copy(update={"enabled": body.enabled})
+
+        updated = runtime_store.mutate_city_overrides(_mut)
+        return {
+            "ok": True,
+            "city": body.city,
+            "enabled": body.enabled,
+            "runtime": updated.safe_dump_json(),
+        }
 
     @app.post("/api/cities/bulk-toggle", dependencies=[Depends(_auth_dep)])
     async def bulk_toggle_cities(body: CityBulkToggleRequest) -> dict[str, Any]:
         from ..domain.stations import list_all_stations
 
-        cur = runtime_store.settings
-        overrides = dict(cur.city_overrides)
         target_cities = body.cities or [s.city for s in list_all_stations()]
-        for c in target_cities:
-            existing = overrides.get(c) or CityOverride()
-            overrides[c] = existing.model_copy(update={"enabled": body.enabled})
-        updated = runtime_store.update({"city_overrides": overrides})
-        return {"ok": True, "count": len(target_cities), "enabled": body.enabled, "runtime": updated.safe_dump_json()}
+
+        def _mut(overrides: dict[str, CityOverride]) -> None:
+            for c in target_cities:
+                existing = overrides.get(c) or CityOverride()
+                overrides[c] = existing.model_copy(update={"enabled": body.enabled})
+
+        updated = runtime_store.mutate_city_overrides(_mut)
+        return {
+            "ok": True,
+            "count": len(target_cities),
+            "enabled": body.enabled,
+            "runtime": updated.safe_dump_json(),
+        }
 
     @app.put("/api/cities/{city}", dependencies=[Depends(_auth_dep)])
     async def update_city_config(city: str, body: CityConfigUpdateRequest) -> dict[str, Any]:
-        cur = runtime_store.settings
-        overrides = dict(cur.city_overrides)
-        overrides[city] = CityOverride(
-            enabled=body.enabled,
-            daily_cap_usdc=body.daily_cap_usdc,
-            peak_hour=body.peak_hour,
-            trough_hour=body.trough_hour,
-            hard_min_peak_minute=body.peak_hour * 60 if body.peak_hour is not None else None,
-            hard_min_trough_minute=body.trough_hour * 60 if body.trough_hour is not None else None,
-        )
-        updated = runtime_store.update({"city_overrides": overrides})
-        return {"ok": True, "city": city, "override": overrides[city].model_dump(mode="json"), "runtime": updated.safe_dump_json()}
+        def _mut(overrides: dict[str, CityOverride]) -> None:
+            existing = overrides.get(city)
+            if body.peak_hour is None:
+                peak_min = None
+            elif (
+                existing is not None
+                and existing.hard_min_peak_minute is not None
+                and (existing.hard_min_peak_minute // 60) == body.peak_hour
+            ):
+                peak_min = existing.hard_min_peak_minute
+            else:
+                peak_min = body.peak_hour * 60
+
+            if body.trough_hour is None:
+                trough_min = None
+            elif (
+                existing is not None
+                and existing.hard_min_trough_minute is not None
+                and (existing.hard_min_trough_minute // 60) == body.trough_hour
+            ):
+                trough_min = existing.hard_min_trough_minute
+            else:
+                trough_min = body.trough_hour * 60
+
+            overrides[city] = CityOverride(
+                enabled=body.enabled,
+                daily_cap_usdc=body.daily_cap_usdc,
+                peak_hour=body.peak_hour,
+                trough_hour=body.trough_hour,
+                hard_min_peak_minute=peak_min,
+                hard_min_trough_minute=trough_min,
+            )
+
+        updated = runtime_store.mutate_city_overrides(_mut)
+        return {
+            "ok": True,
+            "city": city,
+            "override": updated.city_overrides[city].model_dump(mode="json"),
+            "runtime": updated.safe_dump_json(),
+        }
 
     # --- Strategies CRUD + Clone ---
     @app.get("/api/strategies", dependencies=[Depends(_auth_dep)])
@@ -310,14 +426,28 @@ def create_app(
 
     @app.put("/api/strategies/{strategy_id}", dependencies=[Depends(_auth_dep)])
     async def update_strategy(strategy_id: str, body: StrategyUpdate) -> dict[str, Any]:
-        existing = await strategy_store.get(strategy_id)
-        if existing is None:
+        patch = body.model_dump(exclude_none=True, mode="python")
+        if "strict_maker" in patch and "post_only" not in patch:
+            patch["post_only"] = patch["strict_maker"]
+        elif "post_only" in patch and "strict_maker" not in patch:
+            patch["strict_maker"] = patch["post_only"]
+        if "min_bid2_price" in patch and "min_bid2_support" not in patch:
+            patch["min_bid2_support"] = patch["min_bid2_price"]
+        elif "min_bid2_support" in patch and "min_bid2_price" not in patch:
+            patch["min_bid2_price"] = patch["min_bid2_support"]
+
+        def _apply_patch(existing: StrategyConfig) -> StrategyConfig:
+            merged = existing.model_dump(mode="python")
+            merged.update(patch)
+            merged["id"] = strategy_id
+            return StrategyConfig.model_validate(merged)
+
+        try:
+            saved = await strategy_store.update_by_id(strategy_id, _apply_patch)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=json.loads(exc.json())) from exc
+        if saved is None:
             raise HTTPException(status_code=404, detail="策略不存在")
-        merged = existing.model_dump(mode="python")
-        merged.update(body.model_dump(exclude_none=True, mode="python"))
-        merged["id"] = strategy_id
-        validated = StrategyConfig.model_validate(merged)
-        saved = await strategy_store.upsert(validated)
         return {"strategy": saved.model_dump(mode="json")}
 
     @app.delete("/api/strategies/{strategy_id}", dependencies=[Depends(_auth_dep)])
@@ -329,11 +459,9 @@ def create_app(
 
     @app.post("/api/strategies/{strategy_id}/toggle", dependencies=[Depends(_auth_dep)])
     async def toggle_strategy(strategy_id: str) -> dict[str, Any]:
-        existing = await strategy_store.get(strategy_id)
-        if existing is None:
+        saved = await strategy_store.toggle_by_id(strategy_id)
+        if saved is None:
             raise HTTPException(status_code=404, detail="策略不存在")
-        updated = existing.model_copy(update={"enabled": not existing.enabled})
-        saved = await strategy_store.upsert(updated)
         return {"strategy": saved.model_dump(mode="json")}
 
     @app.post("/api/strategies/{strategy_id}/clone", dependencies=[Depends(_auth_dep)])
@@ -404,13 +532,15 @@ def create_app(
         }
 
     @app.get("/api/orders", dependencies=[Depends(_auth_dep)])
-    async def list_orders(limit: int = 150) -> dict[str, Any]:
-        orders = await coordinator.ledger.list_orders(limit=min(limit, 500))
+    async def list_orders(limit: int = Query(default=150, ge=1, le=500)) -> dict[str, Any]:
+        orders = await coordinator.ledger.list_orders(limit=limit)
         return {"orders": orders}
 
     @app.post("/api/orders/{order_id}/cancel", dependencies=[Depends(_auth_dep)])
     async def cancel_order(order_id: str) -> dict[str, Any]:
-        ok = await coordinator.oms.cancel_order(order_id=order_id)
+        ord_row = await coordinator.ledger.get_order(order_id)
+        fee_schedule = coordinator._fee_map.get(ord_row["market_id"]) if ord_row else None
+        ok = await coordinator.oms.cancel_order(order_id=order_id, fee_schedule=fee_schedule)
         if not ok:
             raise HTTPException(status_code=404, detail="挂单不存在或撤单失败")
         return {"ok": True}
@@ -477,6 +607,17 @@ def create_app(
         if reset_proxy:
             for k in proxy_fields:
                 patch[k] = None
+
+        if "ai_base_url" in patch:
+            current_rt = runtime_store.settings
+            env_ai_base = eff_env.ai_base_url.strip()
+            current_eff_base = (
+                (current_rt.ai_base_url or "").strip() or env_ai_base
+            ).rstrip("/")
+            new_eff_base = ((patch["ai_base_url"] or "").strip() or env_ai_base).rstrip("/")
+            if new_eff_base != current_eff_base and not (patch.get("ai_api_key") or "").strip():
+                patch["ai_api_key"] = ""
+
         updated = runtime_store.update(patch)
         if proxy_changed:
             await coordinator.http_factory.reset()
@@ -534,7 +675,7 @@ def create_app(
             return {
                 "ok": False,
                 "latency_ms": latency_ms,
-                "error": f"{type(e).__name__}: {e!r}{cause}",
+                "error": redact_url_credentials(f"{type(e).__name__}: {e!r}{cause}"),
                 "target": body.target,
             }
 
@@ -562,7 +703,11 @@ def create_app(
     @app.post("/api/system/restart", dependencies=[Depends(_auth_dep)])
     async def restart_system_service(body: SystemRestartRequest | None = None) -> dict[str, Any]:
         req = body or SystemRestartRequest()
-        eff_updater.schedule_restart(delay=req.delay)
+        res = eff_updater.schedule_restart(delay=req.delay)
+        if isinstance(res, tuple):
+            ok, msg = res
+            if not ok:
+                raise HTTPException(status_code=409, detail=msg)
         return {
             "success": True,
             "restarted": True,
@@ -580,25 +725,43 @@ def create_app(
     # --- WebSocket Stream ---
     @app.websocket("/ws")
     async def ws_endpoint(websocket: WebSocket) -> None:
+        nonlocal active_ws_clients
+        origin = websocket.headers.get("origin")
+        if origin is not None and not _is_origin_allowed(
+            origin, websocket.headers.get("host"), allowed_origins_set
+        ):
+            await websocket.close(code=1008, reason="forbidden_origin")
+            return
+
         if eff_env.auth_enabled:
             ticket = websocket.query_params.get("ticket")
             if not ws_tickets.consume(ticket):
                 await websocket.close(code=1008, reason="unauthorized")
                 return
 
-        await websocket.accept()
-        queue = coordinator.subscribe_ws()
+        if active_ws_clients >= app.state.max_ws_clients:
+            await websocket.close(code=1013, reason="too_many_connections")
+            return
+        active_ws_clients += 1
+
+        queue: asyncio.Queue[dict[str, Any]] | None = None
         try:
+            await websocket.accept()
+            queue = coordinator.subscribe_ws()
+            send_lock = asyncio.Lock()
             snap = await coordinator.get_dashboard_snapshot()
-            await websocket.send_json({"type": "snapshot", "data": snap})
+            async with send_lock:
+                await websocket.send_json({"type": "snapshot", "data": snap})
 
             async def _reader() -> None:
                 while True:
                     msg = await websocket.receive_text()
                     if msg == "ping":
-                        await websocket.send_text("pong")
+                        async with send_lock:
+                            await websocket.send_text("pong")
 
             reader_task = asyncio.create_task(_reader())
+            wait_q: asyncio.Task[dict[str, Any]] | None = None
             try:
                 while True:
                     wait_q = asyncio.create_task(queue.get())
@@ -607,15 +770,28 @@ def create_app(
                     )
                     if reader_task in done:
                         wait_q.cancel()
+                        with anyio.CancelScope(shield=True):
+                            await asyncio.gather(wait_q, return_exceptions=True)
+                        wait_q = None
                         break
                     payload = wait_q.result()
-                    await websocket.send_json(payload)
+                    wait_q = None
+                    async with send_lock:
+                        await websocket.send_json(payload)
             finally:
-                reader_task.cancel()
+                with anyio.CancelScope(shield=True):
+                    if wait_q is not None:
+                        if not wait_q.done():
+                            wait_q.cancel()
+                        await asyncio.gather(wait_q, return_exceptions=True)
+                    reader_task.cancel()
+                    await asyncio.gather(reader_task, return_exceptions=True)
         except WebSocketDisconnect:
             pass
         finally:
-            coordinator.unsubscribe_ws(queue)
+            if queue is not None:
+                coordinator.unsubscribe_ws(queue)
+            active_ws_clients -= 1
 
     # --- Built Frontend SPA Static Serving ---
     dist_dir = web_dist_dir or resolve_web_dist_dir()
