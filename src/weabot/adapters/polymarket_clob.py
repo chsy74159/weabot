@@ -808,7 +808,30 @@ class PolymarketClobAdapter:
             headers = self._signer.sign_l2_headers("DELETE", "/cancel-all", "")
             client = self._http.get("polymarket")
             resp = await client.request("DELETE", f"{CLOB_BASE_URL}/cancel-all", headers=headers, timeout=10.0)
-            return resp.status_code == 200
+            if resp.status_code != 200:
+                return False
+            if not resp.content or not resp.text.strip():
+                return True
+            try:
+                data = resp.json()
+            except Exception as parse_err:
+                logger.warning(f"[CLOB] cancel_all invalid JSON response: {parse_err}")
+                return False
+            if isinstance(data, dict):
+                not_canceled = data.get("not_canceled")
+                has_not_canceled = (
+                    (isinstance(not_canceled, dict) and len(not_canceled) > 0)
+                    or (isinstance(not_canceled, list) and len(not_canceled) > 0)
+                    or (
+                        not_canceled is not None
+                        and not isinstance(not_canceled, (dict, list))
+                        and bool(not_canceled)
+                    )
+                )
+                if has_not_canceled:
+                    logger.warning(f"[CLOB] cancel_all not_canceled={not_canceled}")
+                    return False
+            return True
         except Exception as e:
             logger.warning(f"[CLOB] cancel_all error: {e}")
             return False

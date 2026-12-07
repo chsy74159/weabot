@@ -212,10 +212,21 @@ class _HardeningGateway:
         return []
 
     async def cancel_orders(self, clob_order_ids: list[str]) -> bool:
-        return self.cancel_orders_ok
+        if not self.cancel_orders_ok:
+            return False
+        for cid in clob_order_ids:
+            o = self.remote_orders.get(cid)
+            if o is not None and o.get("status") in ("live", "delayed"):
+                o["status"] = "canceled"
+        return True
 
     async def cancel_all(self) -> bool:
-        return self.cancel_all_ok
+        if not self.cancel_all_ok:
+            return False
+        for o in self.remote_orders.values():
+            if o.get("status") in ("live", "delayed"):
+                o["status"] = "canceled"
+        return True
 
 
 @pytest.mark.asyncio
@@ -849,3 +860,165 @@ async def test_p0_8_10_11_coordinator_events_snapshot_and_sentinel_fast_wiring(t
         await coord.http_factory.close_all()
         await ld.close()
         await ss.close()
+
+
+@pytest.mark.asyncio
+async def test_p0_cancel_all_parses_not_canceled_and_oms_blocks_non_terminal_remote_status(
+    tmp_path: Path,
+) -> None:
+    # 1. PolymarketClobAdapter.cancel_all() parses not_canceled and malformed JSON fail-closed
+    pk = Account.create().key.to_0x_hex()
+    env = EnvSettings(
+        _env_file=None,
+        POLYMARKET_PRIVATE_KEY=SecretStr(pk),
+        CLOB_API_KEY=SecretStr("k"),
+        CLOB_API_SECRET=SecretStr("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        CLOB_API_PASSPHRASE=SecretStr("p"),
+    )
+    hf = HttpClientFactory(env)
+    signer = OrderSigner(env)
+    clob = PolymarketClobAdapter(hf, env, signer)
+
+    next_response = httpx.Response(200, json={"canceled": [], "not_canceled": {"0xabc": "live"}})
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "DELETE"
+        return next_response
+
+    hf._clients["polymarket"] = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    try:
+        assert await clob.cancel_all() is False
+
+        next_response = httpx.Response(200, json={"canceled": ["0x1"], "not_canceled": ["0x2"]})
+        assert await clob.cancel_all() is False
+
+        next_response = httpx.Response(200, content=b"{invalid json")
+        assert await clob.cancel_all() is False
+
+        next_response = httpx.Response(200, json={"canceled": ["0x1"], "not_canceled": {}})
+        assert await clob.cancel_all() is True
+
+        next_response = httpx.Response(200, content=b"")
+        assert await clob.cancel_all() is True
+    finally:
+        await hf.close_all()
+
+    # 2. OMS.cancel_order() blocks finalization when post-cancel lookup returns non-terminal status
+    clock = VirtualClock(1000.0)
+    ledger = AsyncLedger(db_path=tmp_path / "p0_cancel_guard.db")
+    await ledger.init()
+    try:
+        debits: list[Decimal] = []
+        gw = _HardeningGateway()
+        oms = OrderManagementSystem(
+            clock=clock,
+            ledger=ledger,
+            gateway=gw,
+            on_buy_fill=lambda amt, _ts: debits.append(amt),
+        )
+
+        # Case A: remote stays "live" with incremental partial fill (4 shares @ 0.50)
+        i_live = _make_intent(
+            key="cancel_still_live",
+            token_id="y_l",
+            counter_token_id="n_l",
+            shares=Decimal("10"),
+            price=Decimal("0.50"),
+        )
+        out_live = await oms.submit_intent(
+            intent=i_live,
+            risk=RiskDecision(True, "OK", i_live, Decimal("100"), Decimal("100")),
+            allow_multi_same_side=False,
+            wallet_cash_usdc=Decimal("100"),
+        )
+        assert out_live.order_id is not None
+        gw.lookup_sequence["clob_1"] = [
+            ("FOUND", {"id": "clob_1", "status": "live", "size_matched": "0", "price": "0.50"}),
+            ("FOUND", {"id": "clob_1", "status": "live", "size_matched": "4", "price": "0.50"}),
+        ]
+        assert await oms.cancel_order(order_id=out_live.order_id) is False
+        r_live = await ledger.get_order(out_live.order_id)
+        assert r_live is not None and r_live["state"] == "PARTIALLY_FILLED"
+        assert Decimal(r_live["shares_filled"]) == Decimal("4")
+        assert Decimal(r_live["reserved_usdc"]) > Decimal("0")
+        assert debits == [Decimal("2.00")]
+
+        # Once remote later settles to "canceled", reconciliation finalizes cleanly
+        gw.remote_orders["clob_1"] = {"id": "clob_1", "status": "canceled", "size_matched": "4", "price": "0.50"}
+        await oms.reconcile_open_orders()
+        r_live_done = await ledger.get_order(out_live.order_id)
+        assert r_live_done is not None and r_live_done["state"] == "FILLED"
+        assert Decimal(r_live_done["reserved_usdc"]) == Decimal("0")
+
+        # Case B: remote returns "delayed" or empty status with 0 matched -> stays active, reserved_usdc intact
+        for idx, bad_status in enumerate(("delayed", ""), start=1):
+            i_act = _make_intent(
+                key=f"cancel_nonterm_{idx}",
+                token_id=f"y_nt_{idx}",
+                counter_token_id=f"n_nt_{idx}",
+                shares=Decimal("10"),
+                price=Decimal("0.50"),
+            )
+            out_act = await oms.submit_intent(
+                intent=i_act,
+                risk=RiskDecision(True, "OK", i_act, Decimal("100"), Decimal("100")),
+                allow_multi_same_side=False,
+                wallet_cash_usdc=Decimal("100"),
+            )
+            assert out_act.order_id is not None
+            cid = f"clob_{idx + 1}"
+            gw.lookup_sequence[cid] = [
+                ("FOUND", {"id": cid, "status": "live", "size_matched": "0", "price": "0.50"}),
+                ("FOUND", {"id": cid, "status": bad_status, "size_matched": "0", "price": "0.50"}),
+            ]
+            assert await oms.cancel_order(order_id=out_act.order_id) is False
+            r_act = await ledger.get_order(out_act.order_id)
+            assert r_act is not None and r_act["state"] == "LIVE_OPEN"
+            assert Decimal(r_act["reserved_usdc"]) == Decimal("5.00")
+            # Mark canceled so next subtest has a clean open-order slate
+            gw.remote_orders[cid] = {"id": cid, "status": "canceled", "size_matched": "0", "price": "0.50"}
+        await oms.reconcile_open_orders()
+
+        # 3. OMS.cancel_all_orders() handles mixed remote post-cancel statuses safely
+        i_a = _make_intent(key="all_a", token_id="y_a1", counter_token_id="n_a1", shares=Decimal("10"), price=Decimal("0.50"))
+        i_b = _make_intent(key="all_b", token_id="y_b1", counter_token_id="n_b1", shares=Decimal("10"), price=Decimal("0.50"))
+        i_c = _make_intent(key="all_c", token_id="y_c1", counter_token_id="n_c1", shares=Decimal("10"), price=Decimal("0.50"))
+        out_a = await oms.submit_intent(
+            intent=i_a, risk=RiskDecision(True, "OK", i_a, Decimal("100"), Decimal("100")),
+            allow_multi_same_side=False, wallet_cash_usdc=Decimal("100"),
+        )
+        out_b = await oms.submit_intent(
+            intent=i_b, risk=RiskDecision(True, "OK", i_b, Decimal("100"), Decimal("100")),
+            allow_multi_same_side=False, wallet_cash_usdc=Decimal("100"),
+        )
+        out_c = await oms.submit_intent(
+            intent=i_c, risk=RiskDecision(True, "OK", i_c, Decimal("100"), Decimal("100")),
+            allow_multi_same_side=False, wallet_cash_usdc=Decimal("100"),
+        )
+        assert out_a.order_id and out_b.order_id and out_c.order_id
+
+        # Simulate cancel_all returning True while remote lookup sees:
+        # clob_4 -> still "live" with partial fill 4
+        # clob_5 -> "canceled" with 0 matched
+        # clob_6 -> "matched" with 0 size_matched (must finalize as FILLED for full 10 shares, not CANCELLED)
+        gw.lookup_sequence["clob_4"] = [("FOUND", {"id": "clob_4", "status": "live", "size_matched": "4", "price": "0.50"})]
+        gw.lookup_sequence["clob_5"] = [("FOUND", {"id": "clob_5", "status": "canceled", "size_matched": "0", "price": "0.50"})]
+        gw.lookup_sequence["clob_6"] = [("FOUND", {"id": "clob_6", "status": "matched", "size_matched": "0", "price": "0.50"})]
+
+        cancelled_count = await oms.cancel_all_orders()
+        assert cancelled_count == 2
+        assert oms.last_cancel_all_remote_ok is False
+
+        row_a = await ledger.get_order(out_a.order_id)
+        row_b = await ledger.get_order(out_b.order_id)
+        row_c = await ledger.get_order(out_c.order_id)
+        assert row_a is not None and row_a["state"] == "PARTIALLY_FILLED"
+        assert Decimal(row_a["shares_filled"]) == Decimal("4")
+        assert Decimal(row_a["reserved_usdc"]) > Decimal("0")
+        assert row_b is not None and row_b["state"] == "CANCELLED"
+        assert Decimal(row_b["reserved_usdc"]) == Decimal("0")
+        assert row_c is not None and row_c["state"] == "FILLED"
+        assert Decimal(row_c["shares_filled"]) == Decimal("10")
+        assert Decimal(row_c["reserved_usdc"]) == Decimal("0")
+    finally:
+        await ledger.close()

@@ -21,6 +21,9 @@ from .risk_gate import RiskDecision
 
 logger = logging.getLogger("OMS")
 _ZERO = Decimal("0")
+_REMOTE_FILLED_STATUSES: frozenset[str] = frozenset({"matched", "filled"})
+_REMOTE_CANCELED_STATUSES: frozenset[str] = frozenset({"canceled", "cancelled", "expired", "invalid"})
+_REMOTE_TERMINAL_STATUSES: frozenset[str] = _REMOTE_FILLED_STATUSES | _REMOTE_CANCELED_STATUSES
 
 
 @dataclass(frozen=True)
@@ -759,8 +762,30 @@ class OrderManagementSystem:
             if post_remote is not None:
                 matched_sz = Decimal(str(post_remote.get("size_matched") or "0"))
                 px = Decimal(str(post_remote.get("price") or px))
-                post_status = str(post_remote.get("status") or "").lower()
-                if post_status in ("matched", "filled") and matched_sz <= _ZERO:
+                post_status = str(post_remote.get("status") or "").strip().lower()
+                if post_status not in _REMOTE_TERMINAL_STATUSES:
+                    if matched_sz > prev_filled:
+                        await self._apply_fill_and_notify(
+                            order_id=order_id,
+                            side=ord_row["side"],
+                            cumulative_filled_shares=matched_sz,
+                            fill_price=px,
+                            fee_schedule=fs,
+                            is_maker=is_maker,
+                            is_final=False,
+                            clob_order_id=clob_id,
+                            now_ts=now_ts,
+                        )
+                    msg = (
+                        f"[OMS] 撤单后远端订单 {order_id} (clob_id={clob_id}) 仍处于非终态 "
+                        f"status={post_status or '<empty>'}，保留本地活跃状态交由对账循环核验"
+                    )
+                    logger.warning(msg)
+                    get_log_ring_buffer().add_event(
+                        "WARNING", msg, city=ord_row.get("city", ""), logger_name="OMS"
+                    )
+                    return False
+                if post_status in _REMOTE_FILLED_STATUSES and matched_sz <= _ZERO:
                     matched_sz = Decimal(str(ord_row["shares_requested"]))
             elif pre_matched > _ZERO:
                 matched_sz = pre_matched
@@ -847,6 +872,8 @@ class OrderManagementSystem:
                 prev_filled = Decimal(str(fresh.get("shares_filled") or "0"))
                 matched_sz = _ZERO
                 px = Decimal(str(fresh.get("avg_fill_price") or fresh["limit_price"]))
+                fs = (fee_map or {}).get(fresh["market_id"], FeeSchedule())
+                is_maker = bool(fresh.get("post_only"))
                 if clob_id and self._gateway.is_ready:
                     lookup_state, remote = await self._lookup_order(clob_id)
                     if lookup_state == "ERROR":
@@ -858,20 +885,45 @@ class OrderManagementSystem:
                                 now_ts=now_ts,
                             )
                         continue
-                    if remote:
+                    if remote is not None:
                         matched_sz = Decimal(str(remote.get("size_matched") or "0"))
                         px = Decimal(str(remote.get("price") or px))
+                        remote_status = str(remote.get("status") or "").strip().lower()
+                        if remote_status not in _REMOTE_TERMINAL_STATUSES:
+                            if matched_sz > prev_filled:
+                                await self._apply_fill_and_notify(
+                                    order_id=order_id,
+                                    side=fresh["side"],
+                                    cumulative_filled_shares=matched_sz,
+                                    fill_price=px,
+                                    fee_schedule=fs,
+                                    is_maker=is_maker,
+                                    is_final=False,
+                                    clob_order_id=clob_id,
+                                    now_ts=now_ts,
+                                )
+                            self.last_cancel_all_remote_ok = False
+                            msg = (
+                                f"[OMS] 批量撤单后远端订单 {order_id} (clob_id={clob_id}) 仍处于非终态 "
+                                f"status={remote_status or '<empty>'}，保留本地活跃状态交由对账循环核验"
+                            )
+                            logger.warning(msg)
+                            get_log_ring_buffer().add_event(
+                                "WARNING", msg, city=fresh.get("city", ""), logger_name="OMS"
+                            )
+                            continue
+                        if remote_status in _REMOTE_FILLED_STATUSES and matched_sz <= _ZERO:
+                            matched_sz = Decimal(str(fresh["shares_requested"]))
 
                 cum_filled = max(matched_sz, prev_filled)
                 if cum_filled > _ZERO:
-                    fs = (fee_map or {}).get(fresh["market_id"], FeeSchedule())
                     await self._apply_fill_and_notify(
                         order_id=order_id,
                         side=fresh["side"],
                         cumulative_filled_shares=cum_filled,
                         fill_price=px,
                         fee_schedule=fs,
-                        is_maker=bool(fresh.get("post_only")),
+                        is_maker=is_maker,
                         is_final=True,
                         now_ts=now_ts,
                     )

@@ -439,10 +439,21 @@ class _StatefulMockGateway:
         return []
 
     async def cancel_orders(self, clob_order_ids: list[str]) -> bool:
-        return self.cancel_orders_ok
+        if not self.cancel_orders_ok:
+            return False
+        for cid in clob_order_ids:
+            o = self.remote_orders.get(cid)
+            if o is not None and o.get("status") in ("live", "delayed"):
+                o["status"] = "canceled"
+        return True
 
     async def cancel_all(self) -> bool:
-        return self.cancel_all_ok
+        if not self.cancel_all_ok:
+            return False
+        for o in self.remote_orders.values():
+            if o.get("status") in ("live", "delayed"):
+                o["status"] = "canceled"
+        return True
 
 
 def _make_limit_intent(key: str, *, shares: Decimal = Decimal("100"), price: Decimal = Decimal("0.50"), token_id: str = "y_tok", counter_token_id: str = "n_tok") -> OrderIntent:

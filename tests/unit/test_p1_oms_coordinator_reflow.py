@@ -642,9 +642,16 @@ class _ConcurrentRaceGateway:
     async def cancel_orders(self, clob_order_ids: list[str]) -> bool:
         self.cancel_calls += 1
         await asyncio.sleep(0.02)
+        for cid in clob_order_ids:
+            o = self.remote_orders.get(cid)
+            if o is not None and o.get("status") in ("live", "delayed"):
+                o["status"] = "canceled"
         return True
 
     async def cancel_all(self) -> bool:
+        for o in self.remote_orders.values():
+            if o.get("status") in ("live", "delayed"):
+                o["status"] = "canceled"
         return True
 
 
