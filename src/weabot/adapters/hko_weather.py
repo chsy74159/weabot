@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import logging
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 from zoneinfo import ZoneInfo
+
+import httpx
 
 from ..domain.units import ObservationReading, build_observation_reading, round_half_up_int
 from .http_factory import HttpClientFactory
@@ -29,6 +33,30 @@ _HKO_TZ = ZoneInfo("Asia/Hong_Kong")
 _HKO_STATION_NAMES = {"hk observatory", "hong kong observatory"}
 _HKO_POLL_TTL_SECONDS = 300.0
 _HKO_RETENTION_SECONDS = 36 * 3600
+_HKO_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_HKO_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.8,)
+
+
+def _format_exc(exc: BaseException) -> str:
+    cause = f" (cause={exc.__cause__!r})" if getattr(exc, "__cause__", None) else ""
+    return f"{type(exc).__name__}: {exc!r}{cause}"
+
+
+async def _get_with_retry(client: Any, url: str, *, timeout: float = 10.0) -> Any:
+    max_retries = len(_HKO_RETRY_BACKOFF_SECONDS)
+    for attempt in range(max_retries + 1):
+        try:
+            resp = await client.get(url, timeout=timeout)
+            if resp.status_code in _HKO_RETRYABLE_STATUS_CODES and attempt < max_retries:
+                await asyncio.sleep(_HKO_RETRY_BACKOFF_SECONDS[attempt])
+                continue
+            return resp
+        except (httpx.TimeoutException, httpx.TransportError):
+            if attempt < max_retries:
+                await asyncio.sleep(_HKO_RETRY_BACKOFF_SECONDS[attempt])
+                continue
+            raise
+    raise RuntimeError("HKO retry loop exhausted")
 
 
 @dataclass
@@ -158,17 +186,17 @@ class HkoWeatherAdapter:
         last_error = ""
 
         try:
-            resp_curr = await client.get(HKO_1MIN_TEMP_CSV_URL, timeout=10.0)
+            resp_curr = await _get_with_retry(client, HKO_1MIN_TEMP_CSV_URL, timeout=10.0)
             if resp_curr.status_code == 200:
                 parsed = parse_hko_1min_temp_csv(resp_curr.text)
                 if parsed is not None:
                     obs_ts, temp_c = parsed
         except Exception as e:
-            last_error = f"HKO 1-min CSV error: {e}"
+            last_error = f"HKO 1-min CSV error: {_format_exc(e)}"
             logger.warning(f"[HKO] {last_error}")
 
         try:
-            resp_mm = await client.get(HKO_MAXMIN_CSV_URL, timeout=10.0)
+            resp_mm = await _get_with_retry(client, HKO_MAXMIN_CSV_URL, timeout=10.0)
             if resp_mm.status_code == 200:
                 parsed_mm = parse_hko_maxmin_csv(resp_mm.text)
                 if parsed_mm is not None:
@@ -176,18 +204,18 @@ class HkoWeatherAdapter:
                     if obs_ts is None:
                         obs_ts = mm_ts
         except Exception as e:
-            logger.debug(f"[HKO] Max/min CSV error: {e}")
+            logger.debug(f"[HKO] Max/min CSV error: {_format_exc(e)}")
 
         if obs_ts is None or temp_c is None:
             try:
-                resp_rhr = await client.get(HKO_RHRREAD_URL, timeout=10.0)
+                resp_rhr = await _get_with_retry(client, HKO_RHRREAD_URL, timeout=10.0)
                 if resp_rhr.status_code == 200:
                     parsed_rhr = parse_hko_rhrread_json(resp_rhr.json() or {})
                     if parsed_rhr is not None:
                         obs_ts, temp_c = parsed_rhr
                         last_error = ""
             except Exception as e:
-                last_error = f"HKO rhrread fallback error: {e}"
+                last_error = f"HKO rhrread fallback error: {_format_exc(e)}"
                 logger.warning(f"[HKO] {last_error}")
 
         prev_readings = self._cache.readings if self._cache else []

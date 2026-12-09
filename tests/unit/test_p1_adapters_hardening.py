@@ -10,10 +10,14 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
+import weabot.adapters.hko_weather as hko_mod
+import weabot.adapters.noaa_metar as metar_mod
 import weabot.adapters.polymarket_gamma as gamma_mod
 import weabot.adapters.polymarket_ws as ws_mod
+from weabot.adapters.hko_weather import HkoWeatherAdapter
 from weabot.adapters.http_factory import HttpClientFactory
 from weabot.adapters.noaa_metar import NoaaMetarAdapter, parse_awc_metar_items
 from weabot.adapters.polymarket_gamma import (
@@ -568,6 +572,156 @@ async def test_noaa_metar_normalizes_icao_preserves_precision_and_never_wipes_ca
     awc_items = [{"icaoId": "KNYC", "obsTime": t2, "temp": 20, "rawOb": "KNYC 0300Z"}]
     res4 = await adapter.refresh_stations([st_lower], now_ts=float(t2 + 60), force=True)
     assert [r.obs_ts for r in res4["knyc"]] == [t1, t2]
+
+
+@pytest.mark.asyncio
+async def test_noaa_metar_retries_502_and_timeout_and_logs_exception_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    hf = _make_factory(tmp_path)
+    adapter = NoaaMetarAdapter(hf)
+
+    sleep_delays: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(metar_mod.asyncio, "sleep", _fake_sleep)
+
+    t0 = 1_700_000_000
+    st = _make_station("EGLC", unit="C", schedule_type="GLOBAL_ICAO")
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: Any = None) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> Any:
+            return self._payload
+
+    outcomes: list[Any] = [
+        _FakeResp(502),
+        httpx.ReadTimeout(""),
+        _FakeResp(200, [{"icaoId": "EGLC", "obsTime": t0, "temp": 18, "rawOb": "EGLC 0100Z"}]),
+    ]
+
+    class _FakeClient:
+        is_closed = False
+
+        async def get(self, url: str, **kwargs: Any) -> Any:
+            nxt = outcomes.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    hf._clients["weather"] = _FakeClient()  # type: ignore[assignment]
+
+    res = await adapter.refresh_stations([st], now_ts=float(t0 + 60), force=True)
+    assert len(res["EGLC"]) == 1
+    assert sleep_delays == [0.8, 1.8]
+
+    # When all attempts fail with empty-str ReadTimeout, warning & last_error include exception type
+    sleep_delays.clear()
+    outcomes.extend([httpx.ReadTimeout(""), httpx.ReadTimeout(""), httpx.ReadTimeout("")])
+    with caplog.at_level(logging.WARNING, logger="NoaaMetarAdapter"):
+        res_fail = await adapter.refresh_stations([st], now_ts=float(t0 + 300), force=True)
+
+    assert len(res_fail["EGLC"]) == 1  # previous cache preserved
+    assert sleep_delays == [0.8, 1.8]
+    entry = adapter.get_cache_entry("EGLC")
+    assert entry is not None
+    assert "ReadTimeout" in entry.last_error
+    assert any("ReadTimeout" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_noaa_metar_incremental_hours_204_and_batch_chunking(
+    tmp_path: Path,
+) -> None:
+    hf = _make_factory(tmp_path)
+    adapter = NoaaMetarAdapter(hf)
+
+    t0 = 1_700_000_000
+    calls: list[dict[str, str]] = []
+    next_status = 200
+    next_payload: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: Any = None) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> Any:
+            return self._payload
+
+    class _FakeClient:
+        is_closed = False
+
+        async def get(self, url: str, **kwargs: Any) -> _FakeResp:
+            params = dict(kwargs.get("params") or {})
+            calls.append(params)
+            return _FakeResp(next_status, next_payload)
+
+    hf._clients["weather"] = _FakeClient()  # type: ignore[assignment]
+
+    # 16 stations -> sorted deterministically and chunked 15 + 1 with hours=24 on cold start
+    stations = [
+        _make_station(f"Z{i:03d}", unit="C", schedule_type="GLOBAL_ICAO") for i in range(16, 0, -1)
+    ]
+    next_payload = [
+        {"icaoId": s.icao, "obsTime": t0, "temp": 20, "rawOb": f"{s.icao} 0100Z"}
+        for s in stations
+    ]
+    await adapter.refresh_stations(stations, now_ts=float(t0 + 60), force=True)
+    assert len(calls) == 2
+    assert calls[0]["hours"] == "24"
+    assert calls[1]["hours"] == "24"
+    assert len(calls[0]["ids"].split(",")) == 15
+    assert len(calls[1]["ids"].split(",")) == 1
+    assert calls[0]["ids"].split(",") == sorted(calls[0]["ids"].split(","))
+
+    # Warm refresh within 2.5h uses incremental hours=3 and handles HTTP 204 without wiping cache
+    calls.clear()
+    next_status = 204
+    next_payload = []
+    res_warm = await adapter.refresh_stations([stations[0]], now_ts=float(t0 + 1800), force=True)
+    assert calls == [{"ids": stations[0].icao, "format": "json", "hours": "3"}]
+    assert len(res_warm[stations[0].icao]) == 1
+
+    # Stale cache (>2.5h old) falls back to hours=24
+    calls.clear()
+    next_status = 200
+    next_payload = [{"icaoId": stations[0].icao, "obsTime": t0 + 10000, "temp": 21, "rawOb": "OK"}]
+    await adapter.refresh_stations([stations[0]], now_ts=float(t0 + 10060), force=True)
+    assert calls == [{"ids": stations[0].icao, "format": "json", "hours": "24"}]
+
+
+@pytest.mark.asyncio
+async def test_hko_adapter_retries_and_logs_exception_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    hf = _make_factory(tmp_path)
+    adapter = HkoWeatherAdapter(hf)
+
+    async def _fake_sleep(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(hko_mod.asyncio, "sleep", _fake_sleep)
+
+    class _FailingClient:
+        is_closed = False
+
+        async def get(self, url: str, **kwargs: Any) -> Any:
+            raise httpx.ReadTimeout("")
+
+    hf._clients["weather"] = _FailingClient()  # type: ignore[assignment]
+    with caplog.at_level(logging.WARNING, logger="HkoWeatherAdapter"):
+        await adapter.refresh(now_ts=1_700_000_000.0, force=True)
+
+    entry = adapter.get_cache_entry()
+    assert entry is not None
+    assert "ReadTimeout" in entry.last_error
+    assert any("ReadTimeout" in rec.message for rec in caplog.records)
 
 
 # ---------------------------------------------------------------------------

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
+
+import httpx
 
 from ..domain.stations import StationSpec
 from ..domain.units import ObservationReading, build_observation_reading
@@ -19,11 +22,26 @@ AWC_STATIONINFO_URL = "https://aviationweather.gov/api/data/stationinfo"
 NWS_OBS_URL = "https://api.weather.gov/stations/{icao}/observations/latest"
 
 _RETENTION_SECONDS = 48 * 3600
+_BATCH_MAX_STATIONS = 15
+_INCREMENTAL_MAX_AGE_SECONDS = 2.5 * 3600
+_INCREMENTAL_HOURS = "3"
+_FULL_HOURS = "24"
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.8, 1.8)
 _PRECISION_RANK: dict[str, int] = {
     "QUANTIZED_F": 0,
     "EXACT_T_GROUP_F": 1,
     "EXACT_C": 2,
 }
+
+
+def _format_exc(exc: BaseException) -> str:
+    cause = f" (cause={exc.__cause__!r})" if getattr(exc, "__cause__", None) else ""
+    return f"{type(exc).__name__}: {exc!r}{cause}"
+
+
+def _is_retryable_exc(exc: BaseException) -> bool:
+    return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
 
 
 @dataclass
@@ -107,7 +125,9 @@ def parse_awc_metar_items(
                 )
             )
         except Exception as e:
-            logger.warning(f"[NOAA METAR] Skipping malformed observation for {target_icao}: {e}")
+            logger.warning(
+                f"[NOAA METAR] Skipping malformed observation for {target_icao}: {_format_exc(e)}"
+            )
             continue
     readings.sort(key=lambda r: r.obs_ts)
     return readings
@@ -164,6 +184,43 @@ class NoaaMetarAdapter:
             return True
         return now_ts >= entry.expires_ts
 
+    def _use_incremental_window(self, icao: str, now_ts: float) -> bool:
+        entry = self._cache.get(icao.upper())
+        if entry is None or not entry.readings or entry.last_obs_ts <= 0:
+            return False
+        age = now_ts - entry.last_obs_ts
+        return 0.0 <= age <= _INCREMENTAL_MAX_AGE_SECONDS
+
+    async def _fetch_awc_batch(
+        self,
+        client: Any,
+        ids_param: str,
+        hours: str,
+    ) -> list[dict[str, Any]]:
+        max_retries = len(_RETRY_BACKOFF_SECONDS)
+        for attempt in range(max_retries + 1):
+            try:
+                resp = await client.get(
+                    AWC_METAR_URL,
+                    params={"ids": ids_param, "format": "json", "hours": hours},
+                    timeout=12.0,
+                )
+                if resp.status_code == 204:
+                    return []
+                if resp.status_code != 200:
+                    if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < max_retries:
+                        await asyncio.sleep(_RETRY_BACKOFF_SECONDS[attempt])
+                        continue
+                    raise RuntimeError(f"AWC METAR HTTP {resp.status_code}")
+                raw_items = resp.json()
+                return raw_items if isinstance(raw_items, list) else []
+            except Exception as e:
+                if _is_retryable_exc(e) and attempt < max_retries:
+                    await asyncio.sleep(_RETRY_BACKOFF_SECONDS[attempt])
+                    continue
+                raise
+        return []
+
     async def refresh_stations(
         self,
         stations: list[StationSpec],
@@ -179,70 +236,74 @@ class NoaaMetarAdapter:
         if not due:
             return {s.icao: self.get_cached_readings(s.icao) for s in stations if s.icao}
 
+        cold_due: list[StationSpec] = []
+        warm_due: list[StationSpec] = []
+        for s in sorted(due, key=lambda st: st.icao.upper()):
+            if self._use_incremental_window(s.icao, now_ts):
+                warm_due.append(s)
+            else:
+                cold_due.append(s)
+
         client = self._http.get("weather")
-        # Batch up to 25 ICAO codes per AWC request
-        for i in range(0, len(due), 25):
-            batch = due[i : i + 25]
-            ids_param = ",".join(s.icao.upper() for s in batch)
-            try:
-                resp = await client.get(
-                    AWC_METAR_URL,
-                    params={"ids": ids_param, "format": "json", "hours": "24"},
-                    timeout=12.0,
-                )
-                if resp.status_code != 200:
-                    raise RuntimeError(f"AWC METAR HTTP {resp.status_code}")
-                raw_items = resp.json()
-                if not isinstance(raw_items, list):
-                    raw_items = []
+        for group, hours in ((cold_due, _FULL_HOURS), (warm_due, _INCREMENTAL_HOURS)):
+            for i in range(0, len(group), _BATCH_MAX_STATIONS):
+                batch = group[i : i + _BATCH_MAX_STATIONS]
+                ids_param = ",".join(s.icao.upper() for s in batch)
+                try:
+                    raw_items = await self._fetch_awc_batch(client, ids_param, hours)
 
-                for station in batch:
-                    icao_key = station.icao.upper()
-                    readings = parse_awc_metar_items(raw_items, station)
-                    # If US ASOS latest report lacks T-group, try free NWS latest obs once
-                    if (
-                        station.schedule_type == "US_ASOS"
-                        and readings
-                        and readings[-1].precision_grade == "QUANTIZED_F"
-                    ):
-                        nws_reading = await self._try_fetch_nws_exact(station, readings[-1].obs_ts)
-                        if nws_reading is not None:
-                            readings[-1] = nws_reading
+                    for station in batch:
+                        icao_key = station.icao.upper()
+                        readings = parse_awc_metar_items(raw_items, station)
+                        # If US ASOS latest report lacks T-group, try free NWS latest obs once
+                        if (
+                            station.schedule_type == "US_ASOS"
+                            and readings
+                            and readings[-1].precision_grade == "QUANTIZED_F"
+                        ):
+                            nws_reading = await self._try_fetch_nws_exact(
+                                station, readings[-1].obs_ts
+                            )
+                            if nws_reading is not None:
+                                readings[-1] = nws_reading
 
-                    prev = self._cache.get(icao_key)
-                    prev_readings = prev.readings if prev else []
-                    merged_readings = _merge_readings_48h(prev_readings, readings, now_ts)
-                    latest_fetched = readings[-1] if readings else None
-                    latest_merged = merged_readings[-1] if merged_readings else None
-                    is_new = bool(
-                        latest_fetched is not None
-                        and (prev is None or latest_fetched.obs_ts > prev.last_obs_ts)
+                        prev = self._cache.get(icao_key)
+                        prev_readings = prev.readings if prev else []
+                        merged_readings = _merge_readings_48h(prev_readings, readings, now_ts)
+                        latest_fetched = readings[-1] if readings else None
+                        latest_merged = merged_readings[-1] if merged_readings else None
+                        is_new = bool(
+                            latest_fetched is not None
+                            and (prev is None or latest_fetched.obs_ts > prev.last_obs_ts)
+                        )
+                        ttl = compute_adaptive_ttl(station, latest_merged, is_new, now_ts)
+                        self._cache[icao_key] = StationMetarCacheEntry(
+                            icao=icao_key,
+                            readings=merged_readings,
+                            fetched_ts=now_ts,
+                            expires_ts=now_ts + ttl,
+                            last_obs_ts=(
+                                latest_merged.obs_ts
+                                if latest_merged is not None
+                                else (prev.last_obs_ts if prev else 0)
+                            ),
+                        )
+                except Exception as e:
+                    err_text = _format_exc(e)
+                    logger.warning(
+                        f"[NOAA METAR] Batch fetch error ({ids_param}, hours={hours}): {err_text}"
                     )
-                    ttl = compute_adaptive_ttl(station, latest_merged, is_new, now_ts)
-                    self._cache[icao_key] = StationMetarCacheEntry(
-                        icao=icao_key,
-                        readings=merged_readings,
-                        fetched_ts=now_ts,
-                        expires_ts=now_ts + ttl,
-                        last_obs_ts=(
-                            latest_merged.obs_ts
-                            if latest_merged is not None
-                            else (prev.last_obs_ts if prev else 0)
-                        ),
-                    )
-            except Exception as e:
-                logger.warning(f"[NOAA METAR] Batch fetch error ({ids_param}): {e}")
-                for station in batch:
-                    icao_key = station.icao.upper()
-                    prev = self._cache.get(icao_key)
-                    self._cache[icao_key] = StationMetarCacheEntry(
-                        icao=icao_key,
-                        readings=prev.readings if prev else [],
-                        fetched_ts=now_ts,
-                        expires_ts=now_ts + 120.0,
-                        last_obs_ts=prev.last_obs_ts if prev else 0,
-                        last_error=str(e),
-                    )
+                    for station in batch:
+                        icao_key = station.icao.upper()
+                        prev = self._cache.get(icao_key)
+                        self._cache[icao_key] = StationMetarCacheEntry(
+                            icao=icao_key,
+                            readings=prev.readings if prev else [],
+                            fetched_ts=now_ts,
+                            expires_ts=now_ts + 120.0,
+                            last_obs_ts=prev.last_obs_ts if prev else 0,
+                            last_error=err_text,
+                        )
 
         return {s.icao: self.get_cached_readings(s.icao) for s in stations if s.icao}
 
@@ -302,5 +363,5 @@ class NoaaMetarAdapter:
                 if item_id == code and item.get("lat") is not None and item.get("lon") is not None:
                     return item
         except Exception as e:
-            logger.debug(f"[NOAA METAR] stationinfo lookup failed ({code}): {e}")
+            logger.debug(f"[NOAA METAR] stationinfo lookup failed ({code}): {_format_exc(e)}")
         return None
