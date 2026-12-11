@@ -369,13 +369,13 @@ def evaluate_tail_harvester(
                 )
             bid2_price_ok = (
                 not strategy.min_bid2_price_enabled
-                or top.best_bid2 is None
-                or top.best_bid2 >= strategy.min_bid2_price
+                or (top.best_bid2 is not None and top.best_bid2 >= strategy.min_bid2_price)
             )
             if not bid2_price_ok:
-                reasons.append(
-                    f"买二支撑价 {top.best_bid2:.3f} < {strategy.min_bid2_price}"
-                )
+                if top.best_bid2 is None:
+                    reasons.append(f"买二档位缺失 (无买二支撑，要求 >= {strategy.min_bid2_price})")
+                else:
+                    reasons.append(f"买二支撑价 {top.best_bid2:.3f} < {strategy.min_bid2_price}")
             bid2_depth_ok = (
                 strategy.min_bid2_depth_usdc <= Decimal("0")
                 or top.bid2_depth_usdc >= strategy.min_bid2_depth_usdc

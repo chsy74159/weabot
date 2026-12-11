@@ -2,13 +2,17 @@
 
 from datetime import date, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
+
+import pytest
 
 from weabot.adapters.hko_weather import (
     parse_hko_1min_temp_csv,
     parse_hko_maxmin_csv,
     parse_hko_rhrread_json,
 )
+from weabot.adapters.noaa_metar import NoaaMetarAdapter
 from weabot.domain.oracle import build_station_daily_truth
 from weabot.domain.stations import (
     _STATIONS_BY_ICAO,
@@ -26,6 +30,7 @@ def test_noaa_metar_verified_stations() -> None:
     cases = [
         ("New York", "https://www.weather.gov/wrh/timeseries?site=klga", "KLGA"),
         ("London", "https://www.weather.gov/wrh/timeseries?site=eglc", "EGLC"),
+        ("Taipei", "https://aviationweather.gov/api/data/metar?ids=RCSS&format=raw&date=2026-12-12T19:00:00Z&hours=30", "RCSS"),
         ("Shanghai", "https://www.weather.gov/wrh/timeseries?site=zspd", "ZSPD"),
         ("Zhengzhou", "https://www.weather.gov/wrh/timeseries?site=zhcc", "ZHCC"),
         ("Wellington", "https://www.weather.gov/wrh/timeseries?site=nzwn", "NZWN"),
@@ -208,3 +213,72 @@ def test_hko_csv_and_rhrread_parsing_feeds_daily_truth() -> None:
     assert truth.max_upper_bound == 29
     assert truth.min_lower_bound == 23
     assert truth.min_upper_bound == 23
+
+
+@pytest.mark.asyncio
+async def test_fetch_station_info_prefers_nws_for_us_and_falls_back_to_awc() -> None:
+    calls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: object) -> None:
+            self.status_code = status_code
+            self._body = body
+
+        def json(self) -> object:
+            return self._body
+
+    class _FakeClient:
+        async def get(self, url: str, params: dict | None = None, headers: dict | None = None, timeout: float = 8.0):
+            calls.append(url)
+            if "api.weather.gov/stations/KDAL" in url:
+                return _FakeResp(
+                    200,
+                    {
+                        "geometry": {"coordinates": [-96.85506, 32.85416]},
+                        "properties": {
+                            "name": "Dallas Love Field",
+                            "elevation": {"unitCode": "wmoUnit:m", "value": 145.0848},
+                        },
+                    },
+                )
+            if "api.weather.gov/stations/KXXX" in url:
+                return _FakeResp(500, {})
+            if "aviationweather.gov/api/data/stationinfo" in url:
+                code = (params or {}).get("ids", "")
+                if code == "KXXX":
+                    return _FakeResp(
+                        200,
+                        [{"icaoId": "KXXX", "lat": 35.1, "lon": -90.2, "elev": 100, "country": "US", "site": "Fallback US"}],
+                    )
+                if code == "EDDM":
+                    return _FakeResp(
+                        200,
+                        [{"icaoId": "EDDM", "lat": 48.348, "lon": 11.813, "elev": 445, "country": "DE", "site": "Munich Intl"}],
+                    )
+            return _FakeResp(404, {})
+
+    adapter = NoaaMetarAdapter(SimpleNamespace(get=lambda _route: _FakeClient()))  # type: ignore[arg-type]
+
+    # 1. US station prefers NWS official ASOS sensor coordinates (never hits AWC)
+    kdal = await adapter.fetch_station_info("KDAL")
+    assert kdal is not None
+    assert kdal["lat"] == 32.85416
+    assert kdal["lon"] == -96.85506
+    assert kdal["elev"] == 145.1
+    assert kdal["country"] == "US"
+    assert len(calls) == 1 and "api.weather.gov/stations/KDAL" in calls[0]
+
+    # 2. US station falls back to AWC when NWS fails
+    calls.clear()
+    kxxx = await adapter.fetch_station_info("KXXX")
+    assert kxxx is not None
+    assert kxxx["lat"] == 35.1
+    assert len(calls) == 2
+
+    # 3. Non-US station queries AWC directly without hitting NWS
+    calls.clear()
+    eddm = await adapter.fetch_station_info("EDDM")
+    assert eddm is not None
+    assert eddm["lat"] == 48.348
+    assert len(calls) == 1 and "aviationweather.gov" in calls[0]
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import signal
@@ -18,6 +19,7 @@ from .api.app import create_app
 from .config import EnvSettings, load_env_settings
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_logger = logging.getLogger("weabot.cli")
 
 
 def _configure_stdio(log_dir: Path) -> None:
@@ -46,6 +48,16 @@ def validate_startup_security(env: EnvSettings) -> None:
             f"'{env.host}' without API_AUTH_TOKEN. Set API_AUTH_TOKEN in .env "
             "(or ALLOW_INSECURE_REMOTE=true if behind an authenticated reverse proxy)."
         )
+    if env.host not in _LOCAL_HOSTS and env.auth_enabled:
+        token = env.api_auth_token.get_secret_value().strip()
+        if len(token) < 32:
+            msg = (
+                f"[Security Warning] HOST='{env.host}' is non-loopback and API_AUTH_TOKEN "
+                f"length ({len(token)}) is shorter than 32 characters; "
+                "use a strong random token (>= 32 chars, e.g. `openssl rand -hex 32`)."
+            )
+            _logger.warning(msg)
+            print(msg, file=sys.stderr)
 
 
 def _is_port_in_use(port: int) -> bool:
@@ -245,6 +257,7 @@ def main() -> None:
         port=env.port,
         log_level="info",
         access_log=True,
+        timeout_graceful_shutdown=5,
     )
 
 

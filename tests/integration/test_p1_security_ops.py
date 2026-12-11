@@ -421,7 +421,7 @@ async def test_p1_4_restart_lock_and_posix_sigterm(
     assert ok2 is False
     assert "请勿重复操作" in msg2
 
-    # POSIX exit mode sends SIGTERM, starts 15s fallback timer, closes handlers AFTER final log
+    # POSIX exit mode sends SIGTERM, starts 15s fallback timer, leaves log handlers open for lifespan
     events: list[str] = []
     monkeypatch.setattr(updater_mod.sys, "platform", "linux")
     monkeypatch.setattr(updater_mod, "close_file_handlers", lambda: events.append("close_handlers"))
@@ -439,9 +439,7 @@ async def test_p1_4_restart_lock_and_posix_sigterm(
     )
 
     upd._perform_restart()
-    assert "close_handlers" in events
-    last_log_idx = max(i for i, e in enumerate(events) if e.startswith("log:"))
-    assert events.index("close_handlers") > last_log_idx
+    assert "close_handlers" not in events
     assert "timer:15.0" in events
     assert f"kill:{signal.SIGTERM}" in events
     timer_mock.start.assert_called_once()

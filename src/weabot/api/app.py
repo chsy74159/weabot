@@ -116,15 +116,40 @@ def create_app(
     )
     ws_tickets = WsTicketManager(ttl_seconds=30.0)
     auth_rate_limiter = IpAuthRateLimiter(max_attempts=15, window_seconds=60.0)
+    active_ws_sockets: set[WebSocket] = set()
+    event_loop_ref: list[asyncio.AbstractEventLoop | None] = [None]
+
+    async def _close_active_websockets(reason: str = "server_shutdown") -> None:
+        sockets = list(active_ws_sockets)
+        for ws in sockets:
+            try:
+                await ws.close(code=1001, reason=reason)
+            except Exception:
+                pass
+            active_ws_sockets.discard(ws)
+
+    def _on_before_restart() -> None:
+        coordinator.stop_bot()
+        loop = event_loop_ref[0]
+        if loop is not None and loop.is_running():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(
+                    _close_active_websockets(reason="server_restart"), loop
+                )
+                fut.result(timeout=1.5)
+            except Exception:
+                pass
+
     eff_updater = updater or SystemUpdater(
         env=eff_env,
         http_factory=coordinator.http_factory,
         log_dir=eff_env.weabot_log_dir,
-        on_before_restart=coordinator.stop_bot,
+        on_before_restart=_on_before_restart,
     )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        event_loop_ref[0] = asyncio.get_running_loop()
         if start_coordinator:
             await coordinator.startup()
         else:
@@ -138,6 +163,7 @@ def create_app(
         try:
             yield
         finally:
+            await _close_active_websockets()
             if start_coordinator:
                 await coordinator.shutdown()
             else:
@@ -160,7 +186,8 @@ def create_app(
     app.state.auth_rate_limiter = auth_rate_limiter
     app.state.updater = eff_updater
     app.state.max_ws_clients = 20
-    active_ws_clients = 0
+    app.state.active_ws_sockets = active_ws_sockets
+    app.state.close_active_websockets = _close_active_websockets
 
     origins = list(
         dict.fromkeys(
@@ -216,9 +243,26 @@ def create_app(
     @app.get("/api/health")
     async def health(request: Request) -> dict[str, Any]:
         if eff_env.auth_enabled:
+            has_auth_header = (
+                "authorization" in request.headers or "x-api-token" in request.headers
+            )
+            if not has_auth_header:
+                return {"status": "ok", "pid": os.getpid()}
+            client_ip = extract_client_ip(
+                request, trusted_proxy_cidrs=eff_env.trusted_proxy_cidrs_list
+            )
+            blocked, retry_after = auth_rate_limiter.is_blocked(client_ip)
+            if blocked:
+                raise HTTPException(
+                    status_code=429,
+                    detail="认证请求过于频繁，请稍后重试",
+                    headers={"Retry-After": str(retry_after)},
+                )
             token = extract_bearer_token(request)
             if not verify_token_value(token, eff_env):
+                auth_rate_limiter.record_failure(client_ip)
                 return {"status": "ok", "pid": os.getpid()}
+            auth_rate_limiter.record_success(client_ip)
         return {
             "status": "ok",
             "version": __version__,
@@ -247,6 +291,7 @@ def create_app(
         if not verify_token_value(body.token.strip(), eff_env):
             auth_rate_limiter.record_failure(client_ip)
             raise HTTPException(status_code=401, detail="访问令牌无效")
+        auth_rate_limiter.record_success(client_ip)
         return {"valid": True, "auth_required": True}
 
     @app.post("/api/auth/ws-ticket", dependencies=[Depends(_auth_dep)])
@@ -603,6 +648,18 @@ def create_app(
             "proxy_weather",
             "proxy_ai",
         )
+        if "proxy_url" in patch and not reset_proxy:
+            submitted_proxy = str(patch["proxy_url"]).strip()
+            if "***@" in submitted_proxy:
+                current_rt = runtime_store.settings
+                stored_raw = current_rt.proxy_url
+                if stored_raw is not None and submitted_proxy == redact_url_credentials(stored_raw):
+                    patch.pop("proxy_url", None)
+                elif stored_raw is None:
+                    env_raw = eff_env.proxy_url.strip()
+                    if env_raw and submitted_proxy == redact_url_credentials(env_raw):
+                        patch.pop("proxy_url", None)
+
         proxy_changed = reset_proxy or any(k in patch for k in proxy_fields)
         if reset_proxy:
             for k in proxy_fields:
@@ -691,7 +748,7 @@ def create_app(
     @app.post("/api/system/update", dependencies=[Depends(_auth_dep)])
     async def execute_system_update(body: SystemUpdateRequest | None = None) -> dict[str, Any]:
         req = body or SystemUpdateRequest()
-        return await asyncio.to_thread(
+        result = await asyncio.to_thread(
             eff_updater.execute_update,
             restart=req.restart,
             install_deps=req.install_deps,
@@ -699,6 +756,9 @@ def create_app(
             force=req.force,
             stash_local=req.stash_local,
         )
+        if result.get("restarted"):
+            await _close_active_websockets(reason="server_restart")
+        return result
 
     @app.post("/api/system/restart", dependencies=[Depends(_auth_dep)])
     async def restart_system_service(body: SystemRestartRequest | None = None) -> dict[str, Any]:
@@ -708,6 +768,7 @@ def create_app(
             ok, msg = res
             if not ok:
                 raise HTTPException(status_code=409, detail=msg)
+        await _close_active_websockets(reason="server_restart")
         return {
             "success": True,
             "restarted": True,
@@ -725,7 +786,6 @@ def create_app(
     # --- WebSocket Stream ---
     @app.websocket("/ws")
     async def ws_endpoint(websocket: WebSocket) -> None:
-        nonlocal active_ws_clients
         origin = websocket.headers.get("origin")
         if origin is not None and not _is_origin_allowed(
             origin, websocket.headers.get("host"), allowed_origins_set
@@ -739,10 +799,10 @@ def create_app(
                 await websocket.close(code=1008, reason="unauthorized")
                 return
 
-        if active_ws_clients >= app.state.max_ws_clients:
+        if len(active_ws_sockets) >= app.state.max_ws_clients:
             await websocket.close(code=1013, reason="too_many_connections")
             return
-        active_ws_clients += 1
+        active_ws_sockets.add(websocket)
 
         queue: asyncio.Queue[dict[str, Any]] | None = None
         try:
@@ -791,7 +851,7 @@ def create_app(
         finally:
             if queue is not None:
                 coordinator.unsubscribe_ws(queue)
-            active_ws_clients -= 1
+            active_ws_sockets.discard(websocket)
 
     # --- Built Frontend SPA Static Serving ---
     dist_dir = web_dist_dir or resolve_web_dist_dir()

@@ -27,7 +27,6 @@ RAIN_WMO_CODES: frozenset[int] = frozenset(
 )
 
 LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID = Decimal("0.80")
-HIGH_TEMP_BREACH_MARGIN_C = Decimal("0.5")
 NO_TIER_DEAD_MARGIN_C = Decimal("0.5")
 
 
@@ -680,12 +679,12 @@ def evaluate_high_temp_yes_breach(
 ) -> tuple[bool, str]:
     """Return (breached, reason) for High-Temp YES buy protection (original Weatherbot)."""
     bound = target_market.bound
-    # 1. Observed/current temperature exceeded upper bound + margin (0.5C / 0.9F)
+    _, hi = bucket_continuous_bounds(bound)
+    # 1. Observed/current temperature reached native rounding upper bound (hi_int + 0.5 in station unit)
     temp_candidates = [x for x in (summary.observed_max_c, summary.current_temp_c) if x is not None]
-    if bound.hi_int is not None and temp_candidates:
+    if hi is not None and temp_candidates:
         cur_u = temp_c_to_unit(max(temp_candidates), summary.unit)
-        margin_u = margin_c_to_unit(HIGH_TEMP_BREACH_MARGIN_C, summary.unit)
-        if cur_u >= Decimal(bound.hi_int) + margin_u:
+        if cur_u >= hi:
             return (
                 True,
                 f"实况温度 {cur_u:.1f}°{summary.unit} 已突破档位上界 {bound.hi_int}°{summary.unit}",
@@ -768,9 +767,14 @@ def pick_elimination_tier(
         [m for m in markets if not m.closed and not m.resolved and m.accepting_orders],
         key=lambda m: m.bound.sort_key,
     )
-    if not open_ladder:
+    if len(open_ladder) < 2:
         return None
-    return open_ladder[0] if category == "highest" else open_ladder[-1]
+    cand = open_ladder[0] if category == "highest" else open_ladder[-1]
+    if category == "highest" and cand.bound.hi_int is None:
+        return None
+    if category == "lowest" and cand.bound.lo_int is None:
+        return None
+    return cand
 
 
 def evaluate_low_no_tier_dead(
@@ -779,6 +783,8 @@ def evaluate_low_no_tier_dead(
     summary: CityWeatherSummary,
 ) -> bool | None:
     """Return True if low-temp highest elimination bucket is physically dead (NO safe), False if alive, None if unknown."""
+    if summary.is_stale or summary.is_fallback:
+        return None
     lo, _ = bucket_continuous_bounds(target_market.bound)
     if lo is None:
         return False

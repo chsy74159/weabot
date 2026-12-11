@@ -201,7 +201,9 @@ def test_execute_update_stashes_pulls_pops_and_skips_unchanged_deps(
             return _cp(0, "Saved working directory")
         if args[:2] == ["pull", "--no-rebase"]:
             return _cp(0, "Updating aaa1111..bbb2222")
-        if args == ["stash", "pop"]:
+        if args == ["stash", "apply"]:
+            return _cp(0, "Applied refs/stash@{0}")
+        if args == ["stash", "drop"]:
             return _cp(0, "Dropped refs/stash@{0}")
         if args[:2] == ["diff", "--name-only"]:
             return _cp(0, "")
@@ -229,7 +231,9 @@ def test_execute_update_stashes_pulls_pops_and_skips_unchanged_deps(
     assert res["restarted"] is True
     assert res["previous_commit"] == "aaa1111"
     assert res["new_commit"] == "bbb2222"
-    assert ["stash", "pop"] in calls
+    assert ["stash", "apply"] in calls
+    assert ["stash", "drop"] in calls
+    assert ["stash", "pop"] not in calls
     restart_mock.assert_called_once_with(delay=1.5)
     # Only compileall ran; pip and npm skipped because pyproject.toml and web/ were unchanged
     assert len(sub_calls) == 1
@@ -263,7 +267,7 @@ def test_execute_update_conflict_on_stash_pop_aborts_restart(
             return _cp(0, "Saved")
         if args[:2] == ["pull", "--no-rebase"]:
             return _cp(0, "Updated")
-        if args == ["stash", "pop"]:
+        if args == ["stash", "apply"]:
             return _cp(1, "", "CONFLICT")
         if args == ["diff", "--name-only", "--diff-filter=U"]:
             return _cp(0, "src/weabot/config.py\n")

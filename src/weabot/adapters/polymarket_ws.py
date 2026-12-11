@@ -372,6 +372,26 @@ class PolymarketWsAdapter:
             event_type = str(item.get("event_type") or item.get("type") or "").lower()
             asset_id = str(item.get("asset_id") or item.get("token_id") or item.get("assetId") or "")
 
+            if event_type == "tick_size_change" and asset_id:
+                raw_tick = item.get("new_tick_size") or item.get("tick_size") or item.get("minimum_tick_size")
+                if raw_tick is not None:
+                    try:
+                        tick_val = Decimal(str(raw_tick))
+                        if tick_val > Decimal("0"):
+                            self._hub.set_tick_size(asset_id, tick_val)
+                    except Exception:
+                        pass
+                continue
+
+            raw_book_tick = item.get("tick_size") or item.get("minimum_tick_size")
+            if raw_book_tick is not None and asset_id:
+                try:
+                    tick_val = Decimal(str(raw_book_tick))
+                    if tick_val > Decimal("0"):
+                        self._hub.set_tick_size(asset_id, tick_val)
+                except Exception:
+                    pass
+
             has_both_sides = "bids" in item and "asks" in item
             if (event_type in ("book", "market") or has_both_sides) and asset_id:
                 bids = self._parse_levels(item.get("bids") or [])

@@ -406,8 +406,10 @@ class RuntimeSettings(BaseModel):
         return validate_ai_base_url(v)
 
     def safe_dump_json(self) -> dict[str, Any]:
-        """Serialize runtime settings for API responses with AI API key masked."""
+        """Serialize runtime settings for API responses with AI API key and proxy credentials masked."""
         data = self.model_dump(mode="json")
+        if data.get("proxy_url"):
+            data["proxy_url"] = redact_url_credentials(str(data["proxy_url"]))
         raw_key = (self.ai_api_key or "").strip()
         data["has_runtime_ai_api_key"] = bool(raw_key)
         if len(raw_key) >= 8:

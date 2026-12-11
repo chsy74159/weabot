@@ -191,14 +191,18 @@ async def test_reprice_rereads_partial_fill_and_tops_up_remaining_only(tmp_path:
             strategy_type="tail_limit_maker",
             market_category="highest",
             reprice_policy="cancel_and_reprice",
+            min_price=Decimal("0.85"),
             min_spread=Decimal("0.01"),
             max_spread=Decimal("0.20"),
             limit_timeout_seconds=30,
             order_amount_usdc=Decimal("10"),
             strict_maker=True,
+            weather_risk_enabled=False,
         )
         coord.book_hub.get_or_create("y20").apply_snapshot(
-            [(Decimal("0.88"), Decimal("50"))], [(Decimal("0.92"), Decimal("50"))], ts=t0
+            [(Decimal("0.88"), Decimal("50")), (Decimal("0.86"), Decimal("50"))],
+            [(Decimal("0.92"), Decimal("50"))],
+            ts=t0,
         )
 
         # Place initial 20-share BUY LIMIT_GTD @ 0.89

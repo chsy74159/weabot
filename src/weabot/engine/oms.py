@@ -22,8 +22,52 @@ from .risk_gate import RiskDecision
 logger = logging.getLogger("OMS")
 _ZERO = Decimal("0")
 _REMOTE_FILLED_STATUSES: frozenset[str] = frozenset({"matched", "filled"})
-_REMOTE_CANCELED_STATUSES: frozenset[str] = frozenset({"canceled", "cancelled", "expired", "invalid"})
+_REMOTE_CANCELED_STATUSES: frozenset[str] = frozenset({
+    "canceled",
+    "cancelled",
+    "canceled_market_resolved",
+    "expired",
+    "invalid",
+    "unmatched",
+    "rejected",
+    "failed",
+})
 _REMOTE_TERMINAL_STATUSES: frozenset[str] = _REMOTE_FILLED_STATUSES | _REMOTE_CANCELED_STATUSES
+
+
+def _is_remote_canceled_status(status: str) -> bool:
+    s = status.strip().lower()
+    return s in _REMOTE_CANCELED_STATUSES or s.startswith("cancel")
+
+
+def _is_remote_terminal_status(status: str) -> bool:
+    s = status.strip().lower()
+    return s in _REMOTE_FILLED_STATUSES or _is_remote_canceled_status(s)
+
+
+def _fallback_order_price(ord_row: dict[str, Any]) -> Decimal:
+    """Return positive avg_fill_price if recorded, otherwise fall back to limit_price."""
+    raw_avg = ord_row.get("avg_fill_price")
+    if raw_avg is not None and str(raw_avg).strip() != "":
+        try:
+            avg_px = Decimal(str(raw_avg))
+            if avg_px > _ZERO:
+                return avg_px
+        except Exception:
+            pass
+    return Decimal(str(ord_row["limit_price"]))
+
+
+def _resolve_remote_price(remote: dict[str, Any], fallback: Decimal) -> Decimal:
+    raw = remote.get("price")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            px = Decimal(str(raw))
+            if px > _ZERO:
+                return px
+        except Exception:
+            pass
+    return fallback
 
 
 @dataclass(frozen=True)
@@ -127,12 +171,14 @@ class OrderManagementSystem:
         gateway: ExecutionGateway,
         on_buy_fill: Callable[[Decimal, float], None] | None = None,
         should_abort_submit: Callable[[OrderIntent], bool] | Callable[[], bool] | None = None,
+        wallet_cash_reader: Callable[[], Decimal | None] | None = None,
     ):
         self._clock = clock
         self._ledger = ledger
         self._gateway = gateway
         self._on_buy_fill = on_buy_fill
         self._should_abort_submit = should_abort_submit
+        self._wallet_cash_reader = wallet_cash_reader
         self._orphan_alert_last_ts: dict[str, float] = {}
         self._inflight_submits: set[str] = set()
         self._order_locks: dict[str, asyncio.Lock] = {}
@@ -179,23 +225,45 @@ class OrderManagementSystem:
         is_maker: bool,
         is_final: bool,
         clob_order_id: str | None = None,
-        now_ts: float,
+        now_ts: float | None = None,
     ) -> Decimal:
-        delta_shares = await self._ledger.apply_fill(
-            order_id=order_id,
-            cumulative_filled_shares=cumulative_filled_shares,
-            fill_price=fill_price,
-            fee_schedule=fee_schedule,
-            is_maker=is_maker,
-            is_final=is_final,
-            clob_order_id=clob_order_id,
-            now_ts=now_ts,
-        )
-        if delta_shares > _ZERO and str(side).upper() == "BUY" and self._on_buy_fill is not None:
+        fill_ts = self._clock.now_ts() if now_ts is None else now_ts
+        notified = False
+
+        def _handle_committed(spent: Decimal) -> None:
+            nonlocal notified
+            if self._on_buy_fill is not None and str(side).upper() == "BUY" and spent > _ZERO:
+                self._on_buy_fill(spent, fill_ts)
+                notified = True
+
+        apply_kwargs: dict[str, Any] = {
+            "order_id": order_id,
+            "cumulative_filled_shares": cumulative_filled_shares,
+            "fill_price": fill_price,
+            "fee_schedule": fee_schedule,
+            "is_maker": is_maker,
+            "is_final": is_final,
+            "clob_order_id": clob_order_id,
+            "now_ts": fill_ts,
+        }
+        if (
+            self._on_buy_fill is not None
+            and str(side).upper() == "BUY"
+            and "on_committed" in inspect.signature(self._ledger.apply_fill).parameters
+        ):
+            apply_kwargs["on_committed"] = _handle_committed
+
+        delta_shares = await self._ledger.apply_fill(**apply_kwargs)
+        if (
+            not notified
+            and delta_shares > _ZERO
+            and str(side).upper() == "BUY"
+            and self._on_buy_fill is not None
+        ):
             eff_fee = fee_schedule.total_fee_usdc(delta_shares, fill_price, is_maker=is_maker)
             spent = (delta_shares * fill_price) + eff_fee
             if spent > _ZERO:
-                self._on_buy_fill(spent, now_ts)
+                self._on_buy_fill(spent, fill_ts)
         return delta_shares
 
     async def _lookup_order(
@@ -224,6 +292,7 @@ class OrderManagementSystem:
         allow_existing_position_topup: bool = False,
         fee_schedule: FeeSchedule | None = None,
         wallet_cash_usdc: Decimal | None = None,
+        wallet_cash_reader: Callable[[], Decimal | None] | None = None,
     ) -> ExecutionOutcome:
         if not risk.approved or risk.adjusted_intent is None:
             return ExecutionOutcome(False, None, "REJECTED_RISK", risk.reason)
@@ -232,7 +301,9 @@ class OrderManagementSystem:
             return ExecutionOutcome(False, None, "REJECTED_RISK", "未配置实盘私钥签名器")
 
         eff_intent = risk.adjusted_intent
-        if eff_intent.side == "BUY" and wallet_cash_usdc is None:
+        eff_cash_reader = wallet_cash_reader if wallet_cash_reader is not None else self._wallet_cash_reader
+        eff_wallet_cash = eff_cash_reader() if eff_cash_reader is not None else wallet_cash_usdc
+        if eff_intent.side == "BUY" and eff_wallet_cash is None:
             return ExecutionOutcome(
                 False, None, "REJECTED_RISK", "实盘钱包余额查询失败 (Fail-Closed)"
             )
@@ -258,18 +329,25 @@ class OrderManagementSystem:
         except ValueError as exc:
             return ExecutionOutcome(False, None, "REJECTED_RISK", str(exc))
 
-        reserve = await self._ledger.reserve_and_create_intent(
-            intent=eff_intent,
-            order_hash=order_hash,
-            chain_expiration_ts=chain_exp,
-            local_deadline_ts=local_deadline,
-            city_daily_cap=risk.city_daily_cap,
-            target_cap=risk.target_cap,
-            allow_multi_strategy_same_side=allow_multi_same_side,
-            allow_existing_position_topup=allow_existing_position_topup,
-            wallet_cash_usdc=wallet_cash_usdc,
-            now_ts=now_ts,
-        )
+        reserve_kwargs: dict[str, Any] = {
+            "intent": eff_intent,
+            "order_hash": order_hash,
+            "chain_expiration_ts": chain_exp,
+            "local_deadline_ts": local_deadline,
+            "city_daily_cap": risk.city_daily_cap,
+            "target_cap": risk.target_cap,
+            "allow_multi_strategy_same_side": allow_multi_same_side,
+            "allow_existing_position_topup": allow_existing_position_topup,
+            "wallet_cash_usdc": eff_wallet_cash,
+            "now_ts": now_ts,
+        }
+        if (
+            eff_cash_reader is not None
+            and "wallet_cash_reader" in inspect.signature(self._ledger.reserve_and_create_intent).parameters
+        ):
+            reserve_kwargs["wallet_cash_reader"] = eff_cash_reader
+
+        reserve = await self._ledger.reserve_and_create_intent(**reserve_kwargs)
         if not reserve.accepted or reserve.order_id is None:
             return ExecutionOutcome(False, None, "REJECTED_RISK", reserve.reason)
 
@@ -296,28 +374,112 @@ class OrderManagementSystem:
                 is_limit=is_limit,
             )
             if res.mapped_state == "FILLED":
-                sh = res.filled_shares if res.filled_shares > _ZERO else eff_intent.shares
-                px = res.avg_fill_price if res.avg_fill_price > _ZERO else eff_intent.limit_price
-                await self._apply_fill_and_notify(
+                if res.filled_shares > _ZERO and res.avg_fill_price > _ZERO:
+                    sh = res.filled_shares
+                    px = res.avg_fill_price
+                    await self._apply_fill_and_notify(
+                        order_id=order_id,
+                        side=eff_intent.side,
+                        cumulative_filled_shares=sh,
+                        fill_price=px,
+                        fee_schedule=fee_schedule or FeeSchedule(),
+                        is_maker=is_limit and eff_intent.post_only,
+                        is_final=True,
+                        clob_order_id=res.clob_order_id,
+                        now_ts=self._clock.now_ts(),
+                    )
+                    return ExecutionOutcome(True, order_id, "FILLED", f"已成交 {sh}@{px:.4f}")
+
+                # CLOB returned matched without exact filled_shares / avg_fill_price -> verify before finalizing!
+                await self._ledger.mark_order_submitted(
                     order_id=order_id,
-                    side=eff_intent.side,
-                    cumulative_filled_shares=sh,
-                    fill_price=px,
-                    fee_schedule=fee_schedule or FeeSchedule(),
-                    is_maker=is_limit and eff_intent.post_only,
-                    is_final=True,
+                    new_state="RECONCILING",
                     clob_order_id=res.clob_order_id,
-                    now_ts=now_ts,
+                    error_msg="matched响应缺少精确成交量/均价，核验订单详情",
+                    now_ts=self._clock.now_ts(),
                 )
-                return ExecutionOutcome(True, order_id, "FILLED", f"已成交 {sh}@{px:.4f}")
+                lookup_id = res.clob_order_id or order_hash
+                if lookup_id and self._gateway.is_ready:
+                    lookup_state, remote = await self._lookup_order(lookup_id)
+                    if lookup_state == "FOUND" and remote is not None:
+                        matched_sz = Decimal(str(remote.get("size_matched") or "0"))
+                        remote_px = _resolve_remote_price(remote, _ZERO)
+                        verified_sz = matched_sz if matched_sz > _ZERO else res.filled_shares
+                        verified_px = remote_px if remote_px > _ZERO else res.avg_fill_price
+                        r_status = str(remote.get("status") or "").strip().lower()
+                        if verified_sz > _ZERO and verified_px > _ZERO:
+                            if r_status == "live":
+                                await self._apply_fill_and_notify(
+                                    order_id=order_id,
+                                    side=eff_intent.side,
+                                    cumulative_filled_shares=verified_sz,
+                                    fill_price=verified_px,
+                                    fee_schedule=fee_schedule or FeeSchedule(),
+                                    is_maker=is_limit and eff_intent.post_only,
+                                    is_final=False,
+                                    clob_order_id=res.clob_order_id,
+                                    now_ts=self._clock.now_ts(),
+                                )
+                                return ExecutionOutcome(
+                                    True,
+                                    order_id,
+                                    "PARTIALLY_FILLED",
+                                    f"已核验部分成交 {verified_sz}@{verified_px:.4f}",
+                                )
+                            if (
+                                r_status in _REMOTE_FILLED_STATUSES
+                                or _is_remote_canceled_status(r_status)
+                                or r_status == ""
+                            ):
+                                await self._apply_fill_and_notify(
+                                    order_id=order_id,
+                                    side=eff_intent.side,
+                                    cumulative_filled_shares=verified_sz,
+                                    fill_price=verified_px,
+                                    fee_schedule=fee_schedule or FeeSchedule(),
+                                    is_maker=is_limit and eff_intent.post_only,
+                                    is_final=True,
+                                    clob_order_id=res.clob_order_id,
+                                    now_ts=self._clock.now_ts(),
+                                )
+                                return ExecutionOutcome(
+                                    True,
+                                    order_id,
+                                    "FILLED",
+                                    f"已核验成交 {verified_sz}@{verified_px:.4f}",
+                                )
+                return ExecutionOutcome(
+                    True,
+                    order_id,
+                    "RECONCILING",
+                    "matched响应缺少精确成交量/均价，已转入对账核验",
+                )
 
             await self._ledger.mark_order_submitted(
                 order_id=order_id,
                 new_state=res.mapped_state,
                 clob_order_id=res.clob_order_id,
                 error_msg=res.error_msg,
-                now_ts=now_ts,
+                now_ts=self._clock.now_ts(),
             )
+            if res.mapped_state in ("LIVE_OPEN", "LIVE_DELAYED") and self._check_abort_submit(eff_intent):
+                cancelled = await self.cancel_order(
+                    order_id=order_id,
+                    reason="在途下单完成后触发紧急熔断撤单",
+                    fee_schedule=fee_schedule,
+                )
+                post_row = await self._ledger.get_order(order_id)
+                post_state = (
+                    post_row["state"]
+                    if post_row is not None
+                    else ("CANCELLED" if cancelled else res.mapped_state)
+                )
+                return ExecutionOutcome(
+                    post_state == "FILLED",
+                    order_id,
+                    post_state,
+                    "在途下单完成后触发紧急熔断撤单",
+                )
             accepted = res.mapped_state in ("LIVE_OPEN", "LIVE_DELAYED", "RECONCILING")
             return ExecutionOutcome(
                 accepted,
@@ -392,30 +554,43 @@ class OrderManagementSystem:
                     # 2. Recover orphaned RECONCILING / SIGNED_PENDING orders lacking clob_order_id
                     clob_id = ord_row.get("clob_order_id")
                     if not clob_id:
-                        created_ts = float(ord_row.get("created_ts") or now_ts)
-                        age = now_ts - created_ts
+                        cur_ts = self._clock.now_ts()
+                        created_ts = float(ord_row.get("created_ts") or cur_ts)
+                        age = cur_ts - created_ts
                         # Avoid racing an in-flight submit_order() HTTP call for fresh SIGNED_PENDING rows
                         if state == "SIGNED_PENDING" and age < 15.0:
                             continue
 
-                        if remote_open_list is not None:
-                            matched_remote = self._match_orphan_order(
-                                ord_row, remote_open_list, exclude_ids=claimed_clob_ids
+                        order_hash = str(ord_row.get("order_hash") or "").strip()
+                        oh_lower = order_hash.lower()
+
+                        # Primary check 1: deterministic EIP-712 order_hash exact match in open orders
+                        if remote_open_list is not None and oh_lower:
+                            exact_open = next(
+                                (
+                                    r
+                                    for r in remote_open_list
+                                    if (
+                                        (rid := str(r.get("id") or r.get("orderID") or "").lower())
+                                        and rid not in claimed_clob_ids
+                                        and rid == oh_lower
+                                    )
+                                ),
+                                None,
                             )
-                            if matched_remote is not None:
-                                found_id = str(matched_remote.get("id") or matched_remote.get("orderID") or "")
+                            if exact_open is not None:
+                                found_id = str(exact_open.get("id") or exact_open.get("orderID") or "")
                                 if found_id:
                                     claimed_clob_ids.add(found_id.lower())
                                     await self._ledger.mark_order_submitted(
                                         order_id=order_id,
                                         new_state="LIVE_OPEN",
                                         clob_order_id=found_id,
-                                        now_ts=now_ts,
+                                        now_ts=self._clock.now_ts(),
                                     )
                                     continue
 
-                        # Secondary check 1: query CLOB directly by deterministic EIP-712 order_hash
-                        order_hash = str(ord_row.get("order_hash") or "").strip()
+                        # Primary check 2: query CLOB directly by deterministic EIP-712 order_hash
                         lookup_state = "ERROR"
                         remote_by_hash: dict[str, Any] | None = None
                         if order_hash and self._gateway.is_ready:
@@ -431,9 +606,29 @@ class OrderManagementSystem:
                                     clob_id=found_id,
                                     fs=fs,
                                     is_maker=is_maker,
-                                    now_ts=now_ts,
+                                    now_ts=self._clock.now_ts(),
                                 )
                                 continue
+
+                        # Secondary check 1: tightened fuzzy fallback on remote open orders
+                        if remote_open_list is not None:
+                            matched_remote = self._match_orphan_order(
+                                ord_row,
+                                remote_open_list,
+                                exclude_ids=claimed_clob_ids,
+                                active_orders=active,
+                            )
+                            if matched_remote is not None:
+                                found_id = str(matched_remote.get("id") or matched_remote.get("orderID") or "")
+                                if found_id:
+                                    claimed_clob_ids.add(found_id.lower())
+                                    await self._ledger.mark_order_submitted(
+                                        order_id=order_id,
+                                        new_state="LIVE_OPEN",
+                                        clob_order_id=found_id,
+                                        now_ts=self._clock.now_ts(),
+                                    )
+                                    continue
 
                         # Secondary check 2: inspect authenticated user trades (/data/trades) for instant fills
                         if remote_trades is not None and order_hash:
@@ -452,13 +647,15 @@ class OrderManagementSystem:
                                     is_maker=is_maker,
                                     is_final=is_final,
                                     clob_order_id=order_hash,
-                                    now_ts=now_ts,
+                                    now_ts=self._clock.now_ts(),
                                 )
                                 if is_final:
                                     self._terminal_order_locks.add(order_id)
                                 continue
 
                         # Only release reserved funds after 90s when ALL 3 channels definitively confirm absence!
+                        cur_ts = self._clock.now_ts()
+                        age = cur_ts - created_ts
                         if age >= 90.0:
                             confirmed_absent = (
                                 remote_open_list is not None
@@ -470,15 +667,15 @@ class OrderManagementSystem:
                                 cancelled_ok = await self._ledger.cancel_order_atomic(
                                     order_id=order_id,
                                     reason="孤儿 RECONCILING 订单经挂单/详情/成交记录三重核验未上链，已安全释放冻结资金",
-                                    now_ts=now_ts,
+                                    now_ts=cur_ts,
                                 )
                                 if cancelled_ok:
                                     self._terminal_order_locks.add(order_id)
                             else:
                                 # Fail-Closed: never auto-release funds when verification is inconclusive
                                 last_alert = self._orphan_alert_last_ts.get(order_id, 0.0)
-                                if (now_ts - last_alert) >= 60.0:
-                                    self._orphan_alert_last_ts[order_id] = now_ts
+                                if (cur_ts - last_alert) >= 60.0:
+                                    self._orphan_alert_last_ts[order_id] = cur_ts
                                     msg = (
                                         f"[孤儿单 Fail-Closed 告警] 订单 {order_id} ({ord_row['city']} {ord_row['bucket_label']}) "
                                         f"已悬停 {int(age)}s，三重核验未明确排除上链可能 "
@@ -499,7 +696,7 @@ class OrderManagementSystem:
                         clob_id=clob_id,
                         fs=fs,
                         is_maker=is_maker,
-                        now_ts=now_ts,
+                        now_ts=self._clock.now_ts(),
                     )
             except Exception as exc:
                 oid = ord_row.get("order_id", "<unknown>")
@@ -516,16 +713,17 @@ class OrderManagementSystem:
         clob_id: str,
         fs: FeeSchedule,
         is_maker: bool,
-        now_ts: float,
+        now_ts: float | None = None,
     ) -> None:
         order_id = ord_row["order_id"]
         state = ord_row["state"]
-        r_status = str(remote.get("status") or "").lower()
+        r_status = str(remote.get("status") or "").strip().lower()
         matched_sz = Decimal(str(remote.get("size_matched") or "0"))
         prev_filled = Decimal(str(ord_row.get("shares_filled") or "0"))
-        px = Decimal(str(remote.get("price") or ord_row["limit_price"]))
+        px = _resolve_remote_price(remote, _fallback_order_price(ord_row))
+        eff_ts = self._clock.now_ts() if now_ts is None else now_ts
 
-        if r_status in ("matched", "filled"):
+        if r_status in _REMOTE_FILLED_STATUSES:
             final_sz = matched_sz if matched_sz > _ZERO else Decimal(str(ord_row["shares_requested"]))
             await self._apply_fill_and_notify(
                 order_id=order_id,
@@ -536,10 +734,10 @@ class OrderManagementSystem:
                 is_maker=is_maker,
                 is_final=True,
                 clob_order_id=clob_id,
-                now_ts=now_ts,
+                now_ts=eff_ts,
             )
             self._terminal_order_locks.add(order_id)
-        elif r_status in ("canceled", "cancelled", "expired", "invalid"):
+        elif _is_remote_canceled_status(r_status):
             # Preserve partial fills instead of discarding filled position!
             cum_filled = max(matched_sz, prev_filled)
             if cum_filled > _ZERO:
@@ -552,14 +750,14 @@ class OrderManagementSystem:
                     is_maker=is_maker,
                     is_final=True,
                     clob_order_id=clob_id,
-                    now_ts=now_ts,
+                    now_ts=eff_ts,
                 )
                 self._terminal_order_locks.add(order_id)
             else:
                 cancelled_ok = await self._ledger.cancel_order_atomic(
                     order_id=order_id,
                     reason=f"CLOB 远端状态同步={r_status}",
-                    now_ts=now_ts,
+                    now_ts=eff_ts,
                 )
                 if cancelled_ok:
                     self._terminal_order_locks.add(order_id)
@@ -574,7 +772,7 @@ class OrderManagementSystem:
                     is_maker=is_maker,
                     is_final=False,
                     clob_order_id=clob_id,
-                    now_ts=now_ts,
+                    now_ts=eff_ts,
                 )
             elif state not in ("LIVE_OPEN", "PARTIALLY_FILLED") or not ord_row.get("clob_order_id"):
                 target_live: Any = "PARTIALLY_FILLED" if state == "PARTIALLY_FILLED" else "LIVE_OPEN"
@@ -582,7 +780,7 @@ class OrderManagementSystem:
                     order_id=order_id,
                     new_state=target_live,
                     clob_order_id=clob_id,
-                    now_ts=now_ts,
+                    now_ts=eff_ts,
                 )
 
     @staticmethod
@@ -591,10 +789,12 @@ class OrderManagementSystem:
         remote_open_list: list[dict[str, Any]],
         *,
         exclude_ids: set[str] | None = None,
+        active_orders: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         oh = str(ord_row.get("order_hash") or "").lower()
         tok = str(ord_row.get("token_id") or "")
         side = str(ord_row.get("side") or "").upper()
+        order_id = str(ord_row.get("order_id") or "")
         excluded = exclude_ids or set()
         for r in remote_open_list:
             rid = str(r.get("id") or r.get("orderID") or "").lower()
@@ -602,6 +802,19 @@ class OrderManagementSystem:
                 continue
             if oh and rid and rid == oh:
                 return r
+
+        if active_orders is not None:
+            has_sibling = any(
+                str(o.get("order_id") or "") != order_id
+                and str(o.get("token_id") or "") == tok
+                and str(o.get("side") or "").upper() == side
+                for o in active_orders
+            )
+            if has_sibling:
+                return None
+
+        raw_req_size = ord_row.get("shares_requested")
+        fuzzy_matches: list[dict[str, Any]] = []
         for r in remote_open_list:
             rid = str(r.get("id") or r.get("orderID") or "").lower()
             if rid and rid in excluded:
@@ -610,14 +823,23 @@ class OrderManagementSystem:
             r_side = str(r.get("side") or "").upper()
             if r_tok == tok and r_side == side:
                 try:
-                    if Decimal(str(r.get("price") or "0")) == Decimal(str(ord_row["limit_price"])):
-                        return r
+                    if Decimal(str(r.get("price") or "0")) != Decimal(str(ord_row["limit_price"])):
+                        continue
+                    raw_r_size = r.get("original_size")
+                    if raw_r_size is None:
+                        raw_r_size = r.get("originalSize")
+                    if raw_req_size is None or raw_r_size is None:
+                        continue
+                    if Decimal(str(raw_r_size)) == Decimal(str(raw_req_size)):
+                        fuzzy_matches.append(r)
                 except Exception as exc:
                     logger.debug(
                         "[OMS] Failed comparing orphan order price for %s: %s",
                         ord_row.get("order_id"),
                         exc,
                     )
+        if len(fuzzy_matches) == 1:
+            return fuzzy_matches[0]
         return None
 
     @staticmethod
@@ -691,7 +913,6 @@ class OrderManagementSystem:
         ord_row = await self._ledger.get_order(order_id)
         if ord_row is None:
             return False
-        now_ts = self._clock.now_ts()
         state = ord_row["state"]
         if state in TERMINAL_ORDER_STATES:
             self._terminal_order_locks.add(order_id)
@@ -710,12 +931,12 @@ class OrderManagementSystem:
         if clob_id:
             pre_state, pre_remote = await self._lookup_order(clob_id)
             pre_matched = _ZERO
-            pre_px = Decimal(str(ord_row.get("avg_fill_price") or ord_row["limit_price"]))
+            pre_px = _fallback_order_price(ord_row)
             if pre_state == "FOUND" and pre_remote is not None:
                 pre_matched = Decimal(str(pre_remote.get("size_matched") or "0"))
-                pre_px = Decimal(str(pre_remote.get("price") or pre_px))
-                r_status = str(pre_remote.get("status") or "").lower()
-                if r_status in ("matched", "filled"):
+                pre_px = _resolve_remote_price(pre_remote, pre_px)
+                r_status = str(pre_remote.get("status") or "").strip().lower()
+                if r_status in _REMOTE_FILLED_STATUSES:
                     final_sz = pre_matched if pre_matched > _ZERO else Decimal(str(ord_row["shares_requested"]))
                     await self._apply_fill_and_notify(
                         order_id=order_id,
@@ -725,7 +946,7 @@ class OrderManagementSystem:
                         fee_schedule=fs,
                         is_maker=is_maker,
                         is_final=True,
-                        now_ts=now_ts,
+                        now_ts=self._clock.now_ts(),
                     )
                     self._terminal_order_locks.add(order_id)
                     return True
@@ -741,7 +962,7 @@ class OrderManagementSystem:
                         fee_schedule=fs,
                         is_maker=is_maker,
                         is_final=False,
-                        now_ts=now_ts,
+                        now_ts=self._clock.now_ts(),
                     )
                 return False
 
@@ -753,17 +974,17 @@ class OrderManagementSystem:
                         order_id=order_id,
                         new_state="RECONCILING",
                         error_msg="撤单后订单状态查询失败，转入对账防止漏单",
-                        now_ts=now_ts,
+                        now_ts=self._clock.now_ts(),
                     )
                 return False
 
             matched_sz = _ZERO
-            px = Decimal(str(ord_row.get("avg_fill_price") or ord_row["limit_price"]))
+            px = _fallback_order_price(ord_row)
             if post_remote is not None:
                 matched_sz = Decimal(str(post_remote.get("size_matched") or "0"))
-                px = Decimal(str(post_remote.get("price") or px))
+                px = _resolve_remote_price(post_remote, px)
                 post_status = str(post_remote.get("status") or "").strip().lower()
-                if post_status not in _REMOTE_TERMINAL_STATUSES:
+                if not _is_remote_terminal_status(post_status):
                     if matched_sz > prev_filled:
                         await self._apply_fill_and_notify(
                             order_id=order_id,
@@ -774,7 +995,7 @@ class OrderManagementSystem:
                             is_maker=is_maker,
                             is_final=False,
                             clob_order_id=clob_id,
-                            now_ts=now_ts,
+                            now_ts=self._clock.now_ts(),
                         )
                     msg = (
                         f"[OMS] 撤单后远端订单 {order_id} (clob_id={clob_id}) 仍处于非终态 "
@@ -801,12 +1022,12 @@ class OrderManagementSystem:
                     fee_schedule=fs,
                     is_maker=is_maker,
                     is_final=True,
-                    now_ts=now_ts,
+                    now_ts=self._clock.now_ts(),
                 )
                 self._terminal_order_locks.add(order_id)
                 return True
             ok = await self._ledger.cancel_order_atomic(
-                order_id=order_id, reason=reason, now_ts=now_ts
+                order_id=order_id, reason=reason, now_ts=self._clock.now_ts()
             )
             if ok:
                 self._terminal_order_locks.add(order_id)
@@ -814,7 +1035,7 @@ class OrderManagementSystem:
 
         # Preserve any previously recorded partial fills on cancel
         if prev_filled > _ZERO:
-            px = Decimal(str(ord_row.get("avg_fill_price") or ord_row["limit_price"]))
+            px = _fallback_order_price(ord_row)
             await self._apply_fill_and_notify(
                 order_id=order_id,
                 side=ord_row["side"],
@@ -823,13 +1044,13 @@ class OrderManagementSystem:
                 fee_schedule=fs,
                 is_maker=is_maker,
                 is_final=True,
-                now_ts=now_ts,
+                now_ts=self._clock.now_ts(),
             )
             self._terminal_order_locks.add(order_id)
             return True
 
         ok = await self._ledger.cancel_order_atomic(
-            order_id=order_id, reason=reason, now_ts=now_ts
+            order_id=order_id, reason=reason, now_ts=self._clock.now_ts()
         )
         if ok:
             self._terminal_order_locks.add(order_id)
@@ -854,7 +1075,6 @@ class OrderManagementSystem:
                 return 0
 
         cancelled = 0
-        now_ts = self._clock.now_ts()
         for o in open_orders:
             order_id = o["order_id"]
             async with self._lock_order(order_id):
@@ -871,7 +1091,7 @@ class OrderManagementSystem:
 
                 prev_filled = Decimal(str(fresh.get("shares_filled") or "0"))
                 matched_sz = _ZERO
-                px = Decimal(str(fresh.get("avg_fill_price") or fresh["limit_price"]))
+                px = _fallback_order_price(fresh)
                 fs = (fee_map or {}).get(fresh["market_id"], FeeSchedule())
                 is_maker = bool(fresh.get("post_only"))
                 if clob_id and self._gateway.is_ready:
@@ -882,14 +1102,14 @@ class OrderManagementSystem:
                                 order_id=order_id,
                                 new_state="RECONCILING",
                                 error_msg="批量撤单后订单详情查询失败，转入对账防止漏单",
-                                now_ts=now_ts,
+                                now_ts=self._clock.now_ts(),
                             )
                         continue
                     if remote is not None:
                         matched_sz = Decimal(str(remote.get("size_matched") or "0"))
-                        px = Decimal(str(remote.get("price") or px))
+                        px = _resolve_remote_price(remote, px)
                         remote_status = str(remote.get("status") or "").strip().lower()
-                        if remote_status not in _REMOTE_TERMINAL_STATUSES:
+                        if not _is_remote_terminal_status(remote_status):
                             if matched_sz > prev_filled:
                                 await self._apply_fill_and_notify(
                                     order_id=order_id,
@@ -900,7 +1120,7 @@ class OrderManagementSystem:
                                     is_maker=is_maker,
                                     is_final=False,
                                     clob_order_id=clob_id,
-                                    now_ts=now_ts,
+                                    now_ts=self._clock.now_ts(),
                                 )
                             self.last_cancel_all_remote_ok = False
                             msg = (
@@ -925,13 +1145,13 @@ class OrderManagementSystem:
                         fee_schedule=fs,
                         is_maker=is_maker,
                         is_final=True,
-                        now_ts=now_ts,
+                        now_ts=self._clock.now_ts(),
                     )
                     self._terminal_order_locks.add(order_id)
                     cancelled += 1
                 else:
                     ok = await self._ledger.cancel_order_atomic(
-                        order_id=order_id, reason="一键全部撤单", now_ts=now_ts
+                        order_id=order_id, reason="一键全部撤单", now_ts=self._clock.now_ts()
                     )
                     if ok:
                         self._terminal_order_locks.add(order_id)

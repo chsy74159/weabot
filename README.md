@@ -59,12 +59,16 @@ Open `http://127.0.0.1:8001` in your browser.
 
 ### Option A: Docker Compose + Caddy (Recommended)
 
-1. Copy `.env.example` to `.env`, set `HOST=0.0.0.0`, generate a strong `API_AUTH_TOKEN`, and configure wallet/proxy settings if needed.
-2. Start the container:
+1. Copy `.env.example` to `.env`, set `WEABOT_DOMAIN`, generate a strong `API_AUTH_TOKEN`, and configure wallet/proxy settings if needed.
+2. Prepare host bind-mount directories owned by the container runtime user (`weabot`, UID/GID `10001`):
+   ```bash
+   mkdir -p data logs && sudo chown -R 10001:10001 data logs
+   ```
+3. Start the containers (`docker-compose.yml` mounts `./data:/app/data` and `./logs:/app/logs`, keeping host-side `deploy/backup-sqlite.sh` compatible):
    ```bash
    docker compose up -d --build
    ```
-3. Point Caddy (`deploy/Caddyfile`) at `127.0.0.1:8001` for automatic HTTPS.
+4. Caddy (`deploy/Caddyfile`) proxies `${WEABOT_DOMAIN}` to `weabot:8001` with automatic HTTPS.
 
 ### Option B: Linux `systemd`
 

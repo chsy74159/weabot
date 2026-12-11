@@ -538,6 +538,10 @@ class PolymarketClobAdapter:
         self._env = env
         self._signer = signer
         self._creds_lock = asyncio.Lock()
+        self._book_tick_sizes: dict[str, Decimal] = {}
+
+    def get_book_tick_size(self, token_id: str) -> Decimal | None:
+        return self._book_tick_sizes.get(token_id)
 
     async def ensure_api_creds(self) -> ClobApiCreds:
         if self._signer.creds is not None:
@@ -574,6 +578,14 @@ class PolymarketClobAdapter:
             if resp.status_code != 200:
                 return None
             data = resp.json()
+            raw_tick = data.get("tick_size") or data.get("minimum_tick_size")
+            if raw_tick is not None:
+                try:
+                    tick_val = Decimal(str(raw_tick))
+                    if tick_val > Decimal("0"):
+                        self._book_tick_sizes[token_id] = tick_val
+                except Exception:
+                    pass
             bids = [
                 (Decimal(str(b["price"])), Decimal(str(b["size"])))
                 for b in (data.get("bids") or [])

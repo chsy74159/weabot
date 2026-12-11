@@ -10,7 +10,13 @@ chmod 700 "${BACKUP_DIR}"
 TS=$(date -u +%Y%m%d-%H%M%S)
 for db in live.db strategies.db; do
   if [[ -f "${WEABOT_DIR}/data/${db}" ]]; then
-    sqlite3 "${WEABOT_DIR}/data/${db}" ".timeout 10000" ".backup '${BACKUP_DIR}/${db%.db}_${TS}.db'"
+    dest="${BACKUP_DIR}/${db%.db}_${TS}.db"
+    sqlite3 "${WEABOT_DIR}/data/${db}" ".timeout 10000" ".backup '${dest}'"
+    if ! sqlite3 "${dest}" "PRAGMA quick_check;" | grep -qx ok; then
+      echo "[ERROR] SQLite backup integrity check failed for ${dest}" >&2
+      rm -f "${dest}"
+      exit 1
+    fi
   fi
 done
 

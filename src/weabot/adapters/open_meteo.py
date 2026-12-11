@@ -174,6 +174,7 @@ class OpenMeteoAdapter:
                 "daily": "sunset",
                 "timeformat": "unixtime",
                 "timezone": "UTC",
+                "past_days": "2",
                 "forecast_days": "3",
             }
             try:

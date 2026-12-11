@@ -59,6 +59,14 @@ export interface StrategyConfig {
   fast_yes_min_price: string;
   fast_yes_max_price: string;
   rebound_confirm_seconds: number;
+  rebound_min_rise?: string;
+  rebound_watch_timeout_seconds?: number;
+  rebound_max_spread?: string;
+  rebound_min_bid_depth_usdc?: string;
+  rebound_rival_max_bid?: string;
+  rebound_require_fresh_metar?: boolean;
+  rebound_upper_temp_buffer_c?: string;
+  rebound_allow_post_peak_in_bucket?: boolean;
   safety_weather_check: boolean;
   safety_peak_time_check: boolean;
   safety_temp_gap: string;
@@ -199,6 +207,8 @@ export interface FastReactionTargetView {
   no_price: string;
   window_max_price: string;
   last_drop: string;
+  rebound_stage?: string;
+  rebound_trough?: string;
 }
 
 export interface FastReactionTemplate {

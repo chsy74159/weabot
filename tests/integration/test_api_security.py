@@ -202,7 +202,7 @@ async def test_api_auth_emergency_halt_recovery_and_spa(tmp_path: Path) -> None:
 
             r_fast = await client.get("/api/fast-reaction/status", headers=auth_headers)
             assert r_fast.status_code == 200
-            assert len(r_fast.json()["templates"]) == 4
+            assert len(r_fast.json()["templates"]) == 5
 
             r_fast_tog = await client.post(
                 "/api/fast-reaction/toggle", json={"enabled": True}, headers=auth_headers

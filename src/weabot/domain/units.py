@@ -156,10 +156,17 @@ def build_observation_reading(
 ) -> ObservationReading:
     """Build a normalized reading with exact T-group/NWS precision or quantization bounds."""
     remarks = parse_metar_remarks(raw_metar)
+    valid_nws_c = (
+        nws_exact_temp_c
+        if nws_exact_temp_c is not None
+        and nws_exact_temp_c.is_finite()
+        and nws_exact_temp_c != nws_exact_temp_c.to_integral_value()
+        else None
+    )
     precise_c = (
         remarks.exact_temp_c
         if remarks.exact_temp_c is not None
-        else nws_exact_temp_c
+        else valid_nws_c
     )
 
     if settlement_unit == "C":

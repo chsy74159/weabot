@@ -13,7 +13,8 @@ from ..domain.units import TempUnit, f_to_c_exact
 
 _MIN_SELLABLE_SHARES = Decimal("0.01")
 _MIN_RIVAL_BID_DEPTH_USDC = Decimal("5")
-_MAX_RIVAL_BOOK_AGE_SECONDS = 120.0
+GUARDIAN_MAX_BOOK_AGE_SECONDS = 120.0
+_MAX_RIVAL_BOOK_AGE_SECONDS = GUARDIAN_MAX_BOOK_AGE_SECONDS
 
 
 def _bound_in_celsius(bound_val: Decimal, unit: TempUnit) -> Decimal:
@@ -57,16 +58,23 @@ def evaluate_position_guardian(
         is_stop_loss = False
 
         if settings.guardian_enabled:
+            is_locked_win = False
             if truth is not None and truth.obs_count > 0:
                 s_state = evaluate_bucket_settlement_state(market.bound, truth, event.category)
-                if pos.outcome == "YES" and s_state == "ELIMINATED":
+                if truth.is_fresh and (
+                    (pos.outcome == "YES" and s_state == "LOCKED_WIN")
+                    or (pos.outcome == "NO" and s_state == "ELIMINATED")
+                ):
+                    is_locked_win = True
+                elif pos.outcome == "YES" and s_state == "ELIMINATED":
                     exit_reason = f"Stop-loss: YES bucket {market.bound.label} mathematically ELIMINATED"
                     is_stop_loss = True
                 elif pos.outcome == "NO" and s_state == "LOCKED_WIN":
                     exit_reason = f"Stop-loss: NO bucket {market.bound.label} invalidated (YES LOCKED_WIN)"
                     is_stop_loss = True
                 elif (
-                    pos.outcome == "YES"
+                    truth.is_fresh
+                    and pos.outcome == "YES"
                     and event.category == "highest"
                     and market.bound.hi_int is not None
                     and truth.latest_reading is not None
@@ -84,7 +92,8 @@ def evaluate_position_guardian(
                         )
                         is_stop_loss = True
                 elif (
-                    pos.outcome == "YES"
+                    truth.is_fresh
+                    and pos.outcome == "YES"
                     and event.category == "lowest"
                     and market.bound.lo_int is not None
                     and truth.latest_reading is not None
@@ -103,7 +112,7 @@ def evaluate_position_guardian(
                         is_stop_loss = True
 
             # Orderbook rival breakout or mark-to-market drawdown stop-loss
-            if not is_stop_loss:
+            if not is_stop_loss and not is_locked_win:
                 if pos.outcome == "YES":
                     for other_m in event.markets:
                         if other_m.market_id == market.market_id:
@@ -132,7 +141,15 @@ def evaluate_position_guardian(
                             is_stop_loss = True
                             break
 
-            if not is_stop_loss and pos.avg_entry_price > Decimal("0"):
+            book_is_stale = (
+                top.updated_ts > 0 and (now_ts - top.updated_ts) > _MAX_RIVAL_BOOK_AGE_SECONDS
+            )
+            if (
+                not is_stop_loss
+                and not is_locked_win
+                and not book_is_stale
+                and pos.avg_entry_price > Decimal("0")
+            ):
                 ratio_floor = pos.avg_entry_price * settings.stop_loss_price_ratio
                 if top.best_bid <= ratio_floor:
                     exit_reason = (

@@ -245,7 +245,7 @@ class AiAnomalySentinel:
 
         tz = ZoneInfo(station.tz_name)
         local_hour_key = datetime.fromtimestamp(now_ts, tz=tz).strftime("%Y-%m-%d_%H")
-        cache_key = f"{station.city}_{local_hour_key}_{int(summary.updated_ts)}"
+        cache_key = f"{station.city}_{date_key}_{local_hour_key}_{int(summary.updated_ts)}"
         cached = self._cache.get(cache_key)
         if cached and cached[0] > now_ts:
             self._assessments[(station.city, date_key)] = cached
@@ -291,6 +291,7 @@ class AiAnomalySentinel:
                 "city": station.city,
                 "name_cn": station.name_cn,
                 "icao": station.icao,
+                "target_date": date_key,
                 "current_temp_c": str(summary.current_temp_c) if summary.current_temp_c is not None else None,
                 "today_max_c": str(summary.today_max_c) if summary.today_max_c is not None else None,
                 "max_temp_hour": summary.max_temp_hour,

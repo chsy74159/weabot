@@ -40,6 +40,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   // Proxy form
   const [proxyEnabled, setProxyEnabled] = useState(false);
   const [proxyUrl, setProxyUrl] = useState('');
+  const [proxyUrlDirty, setProxyUrlDirty] = useState(false);
   const [proxyPolymarket, setProxyPolymarket] = useState(true);
   const [proxyWeather, setProxyWeather] = useState(false);
   const [proxyAi, setProxyAi] = useState(true);
@@ -72,6 +73,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setData(res);
     setProxyEnabled(res.proxy.enabled);
     setProxyUrl(res.proxy.url);
+    setProxyUrlDirty(false);
     setProxyPolymarket(res.proxy.polymarket);
     setProxyWeather(res.proxy.weather);
     setProxyAi(res.proxy.ai);
@@ -98,17 +100,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const handleSaveProxy = async (resetToEnv = false) => {
     setSaving(true);
     try {
-      const res = await api.updateSettings(
-        resetToEnv
-          ? { reset_proxy_to_env: true }
-          : {
-              proxy_enabled: proxyEnabled,
-              proxy_url: proxyUrl.trim(),
-              proxy_polymarket: proxyPolymarket,
-              proxy_weather: proxyWeather,
-              proxy_ai: proxyAi,
-            },
-      );
+      const payload: Record<string, unknown> = resetToEnv
+        ? { reset_proxy_to_env: true }
+        : {
+            proxy_enabled: proxyEnabled,
+            proxy_polymarket: proxyPolymarket,
+            proxy_weather: proxyWeather,
+            proxy_ai: proxyAi,
+          };
+      if (!resetToEnv && (proxyUrlDirty || (proxyUrl.trim() === '' && Boolean(data?.proxy.url)))) {
+        payload.proxy_url = proxyUrl.trim();
+      }
+      const res = await api.updateSettings(payload);
       hydrate(res);
       onToast(resetToEnv ? '代理已重置为 .env 默认配置并热重载' : '代理配置已保存并热重载 CLOB WS');
     } catch (err) {
@@ -243,7 +246,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <label className="block text-slate-400 mb-1">代理服务器地址</label>
             <input
               value={proxyUrl}
-              onChange={(e) => setProxyUrl(e.target.value)}
+              onChange={(e) => {
+                setProxyUrl(e.target.value);
+                setProxyUrlDirty(true);
+              }}
               placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-slate-100"
             />

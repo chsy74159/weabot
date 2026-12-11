@@ -91,6 +91,11 @@ class IpAuthRateLimiter:
         with self._lock:
             return self._record_failure_locked(key, now)
 
+    def record_success(self, client_ip: str) -> None:
+        key = client_ip or "unknown"
+        with self._lock:
+            self._hits.pop(key, None)
+
     def check_and_record(self, client_ip: str, *, now_ts: float | None = None) -> tuple[bool, int]:
         now = now_ts if now_ts is not None else time.monotonic()
         key = client_ip or "unknown"
@@ -236,3 +241,5 @@ def enforce_http_auth(
             detail="Invalid or missing Bearer API token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if rate_limiter is not None and client_ip is not None:
+        rate_limiter.record_success(client_ip)

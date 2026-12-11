@@ -23,7 +23,7 @@ COPY src/ ./src/
 RUN pip install --no-cache-dir .
 
 COPY --from=web-builder /build/web/dist ./web/dist
-RUN mkdir -p /app/data /app/logs && chown -R weabot:weabot /app/data /app/logs
+RUN mkdir -p /app/data /app/logs && chown -R 10001:10001 /app/data /app/logs
 
 USER weabot
 EXPOSE 8001

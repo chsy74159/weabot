@@ -59,6 +59,14 @@ const makeBlankFast = (): StrategyConfig => ({
   fast_yes_min_price: '0.15',
   fast_yes_max_price: '0.45',
   rebound_confirm_seconds: 1.0,
+  rebound_min_rise: '0',
+  rebound_watch_timeout_seconds: 60,
+  rebound_max_spread: '0',
+  rebound_min_bid_depth_usdc: '0',
+  rebound_rival_max_bid: '0',
+  rebound_require_fresh_metar: false,
+  rebound_upper_temp_buffer_c: '0',
+  rebound_allow_post_peak_in_bucket: false,
   safety_weather_check: true,
   safety_peak_time_check: true,
   safety_temp_gap: '1.0',
@@ -204,14 +212,14 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
         </button>
       </div>
 
-      {/* 4 套一键预设模板 */}
+      {/* 一键预设模板 */}
       {status?.templates && status.templates.length > 0 && (
         <div className="rounded-xl border border-slate-800 bg-[#131b2b] p-4 shadow-lg">
           <div className="flex items-center gap-2 text-xs font-semibold text-amber-300 mb-2.5">
             <Sparkles className="h-4 w-4" />
-            <span>原版 4 套一键预设策略模板（点击自动填充下方编辑器）</span>
+            <span>一键预设策略模板（含 0.95+ 高位回落反弹，点击自动填充下方编辑器）</span>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-2.5">
             {status.templates.map((tpl) => (
               <button
                 key={tpl.key}
@@ -239,7 +247,7 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
               <tr>
                 <th className="px-3 py-2">城市</th>
                 <th className="px-3 py-2">目标日期</th>
-                <th className="px-3 py-2">当前活跃最低档位</th>
+                <th className="px-3 py-2">当前盯盘档位</th>
                 <th className="px-3 py-2">阶梯进度</th>
                 <th className="px-3 py-2">YES 现价</th>
                 <th className="px-3 py-2">NO 买价</th>
@@ -272,7 +280,11 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                     <td className="px-3 py-2 font-sans">
                       <span
                         className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                          t.status === 'MONITORING'
+                          t.rebound_stage === 'HOLD_CONFIRM'
+                            ? 'bg-cyan-500/20 text-cyan-300'
+                            : t.rebound_stage === 'SEEKING_BOTTOM'
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : t.status === 'MONITORING'
                             ? 'bg-emerald-500/20 text-emerald-300'
                             : t.status === 'TRIGGERED'
                             ? 'bg-fuchsia-500/20 text-fuchsia-300'
@@ -281,7 +293,11 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                             : 'bg-slate-800 text-slate-400'
                         }`}
                       >
-                        {t.status}
+                        {t.rebound_stage === 'HOLD_CONFIRM'
+                          ? '反弹企稳'
+                          : t.rebound_stage === 'SEEKING_BOTTOM'
+                          ? '寻底中'
+                          : t.status}
                       </span>
                     </td>
                     <td className="px-3 py-2 font-sans text-slate-400">{t.status_reason}</td>
@@ -426,7 +442,7 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
           {(form.flash_target_side === 'BUY_YES' || form.flash_target_side === 'BOTH') && (
             <div className="rounded-lg border border-emerald-500/30 bg-slate-950/60 p-3 space-y-2.5">
               <div className="text-[11px] font-semibold text-emerald-300">
-                BUY_YES 假摔抄底 5 重安全防护与反弹确认
+                BUY_YES 高位回落反弹状态机 &amp; 全维度安全防护
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div>
@@ -450,7 +466,18 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-[10px] text-slate-400">反弹确认 (秒)</label>
+                  <label className="block text-[10px] text-slate-400">最小反弹幅度 (0=关)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={form.rebound_min_rise ?? '0'}
+                    onChange={(e) => setForm({ ...form, rebound_min_rise: e.target.value })}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400">反弹企稳 (秒)</label>
                   <input
                     type="number"
                     step="0.1"
@@ -458,6 +485,67 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                     value={form.rebound_confirm_seconds}
                     onChange={(e) =>
                       setForm({ ...form, rebound_confirm_seconds: Number(e.target.value) })
+                    }
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400">寻底超时 (秒)</label>
+                  <input
+                    type="number"
+                    step="5"
+                    min="1"
+                    value={form.rebound_watch_timeout_seconds ?? 60}
+                    onChange={(e) =>
+                      setForm({ ...form, rebound_watch_timeout_seconds: Number(e.target.value) })
+                    }
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400">最大点差 (0=关)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={form.rebound_max_spread ?? '0'}
+                    onChange={(e) => setForm({ ...form, rebound_max_spread: e.target.value })}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400">买盘托底 ($)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="0"
+                    value={form.rebound_min_bid_depth_usdc ?? '0'}
+                    onChange={(e) =>
+                      setForm({ ...form, rebound_min_bid_depth_usdc: e.target.value })
+                    }
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400">竞争档上限 (0=关)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={form.rebound_rival_max_bid ?? '0'}
+                    onChange={(e) => setForm({ ...form, rebound_rival_max_bid: e.target.value })}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400">上限缓冲 (°C)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    value={form.rebound_upper_temp_buffer_c ?? '0'}
+                    onChange={(e) =>
+                      setForm({ ...form, rebound_upper_temp_buffer_c: e.target.value })
                     }
                     className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
                   />
@@ -489,6 +577,26 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                     onChange={(e) => setForm({ ...form, safety_peak_time_check: e.target.checked })}
                   />
                   达峰后禁止抄底 (金牌豁免除外)
+                </label>
+                <label className="inline-flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={form.rebound_allow_post_peak_in_bucket ?? false}
+                    onChange={(e) =>
+                      setForm({ ...form, rebound_allow_post_peak_in_bucket: e.target.checked })
+                    }
+                  />
+                  过峰且实测落档内放行
+                </label>
+                <label className="inline-flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={form.rebound_require_fresh_metar ?? false}
+                    onChange={(e) =>
+                      setForm({ ...form, rebound_require_fresh_metar: e.target.checked })
+                    }
+                  />
+                  强制新鲜 METAR 实测
                 </label>
               </div>
             </div>
@@ -564,12 +672,23 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                   </span>
                   <span>金额 ${s.order_amount_usdc}</span>
                 </div>
+                {(s.flash_target_side === 'BUY_YES' || s.flash_target_side === 'BOTH') &&
+                  Number(s.rebound_min_rise ?? 0) > 0 && (
+                    <div className="flex flex-wrap gap-2 font-mono text-[10px] text-emerald-300/90">
+                      <span>区间 {s.fast_yes_min_price}~{s.fast_yes_max_price}</span>
+                      <span>反弹 &gt;=+{s.rebound_min_rise}</span>
+                      <span>企稳 {s.rebound_confirm_seconds}s</span>
+                      {Number(s.rebound_rival_max_bid ?? 0) > 0 && (
+                        <span>竞争档 &lt;{s.rebound_rival_max_bid}</span>
+                      )}
+                    </div>
+                  )}
 
                 <div className="flex justify-end gap-1.5 pt-2 border-t border-slate-800">
                   <button
                     onClick={() => {
                       setEditingId(s.id ?? null);
-                      setForm(s);
+                      setForm({ ...makeBlankFast(), ...s });
                     }}
                     className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] text-slate-200"
                   >

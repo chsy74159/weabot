@@ -145,7 +145,6 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
 
       let attempt = 0;
       let sawDrop = false;
-      let consecutiveOk = 0;
 
       pollDelayTimer.current = window.setTimeout(() => {
         if (!mountedRef.current || pollSessionRef.current !== session) return;
@@ -165,13 +164,12 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
             if (resp.ok) {
               const data = (await resp.json()) as { pid?: number };
               if (!mountedRef.current || pollSessionRef.current !== session) return;
-              consecutiveOk += 1;
               const pidChanged =
                 typeof data.pid === 'number' &&
                 typeof prevPid === 'number' &&
                 prevPid > 0 &&
                 data.pid !== prevPid;
-              if (sawDrop || pidChanged || consecutiveOk >= 3) {
+              if (sawDrop || pidChanged) {
                 clearPollTimers();
                 if (!mountedRef.current) return;
                 setRestartReady(true);
@@ -185,12 +183,10 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
               }
             } else {
               sawDrop = true;
-              consecutiveOk = 0;
             }
           } catch {
             if (!mountedRef.current || pollSessionRef.current !== session) return;
             sawDrop = true;
-            consecutiveOk = 0;
           } finally {
             if (pollSessionRef.current === session) {
               healthInFlightRef.current = false;
@@ -286,11 +282,16 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
         onToast(res.message);
         startPollOnlineAndReload(prevPid);
       } else {
-        onToast('下发重启指令失败', true);
+        onToast(res.message || '下发重启指令失败', true);
       }
-    } catch {
-      // Process may exit rapidly; fall back to polling health
-      startPollOnlineAndReload(prevPid);
+    } catch (err) {
+      // Only fall back to polling on actual network transport failure (process exited rapidly);
+      // surface HTTP 4xx/5xx API errors (thrown as Error / UnauthorizedError by apiClient).
+      if (err instanceof TypeError) {
+        startPollOnlineAndReload(prevPid);
+        return;
+      }
+      onToast(err instanceof Error ? err.message : '下发重启指令失败', true);
     }
   };
 

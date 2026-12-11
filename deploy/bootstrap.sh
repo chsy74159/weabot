@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 # ==============================================================================
 # Weabot 2.0 Bare-Metal VPS Bootstrap (Ubuntu / Debian)
@@ -10,6 +11,32 @@ set -euo pipefail
 WEABOT_DIR="${WEABOT_DIR:-/opt/weabot}"
 WEABOT_USER="${WEABOT_USER:-weabot}"
 WEABOT_DOMAIN="${WEABOT_DOMAIN:-}"
+
+if [[ ! "${WEABOT_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "${WEABOT_DIR}" == *".."* ]]; then
+  echo "[ERROR] Invalid WEABOT_DIR format: '${WEABOT_DIR}'. Must be a safe absolute path." >&2
+  exit 1
+fi
+
+if [[ ! "${WEABOT_USER}" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+  echo "[ERROR] Invalid WEABOT_USER format: '${WEABOT_USER}'." >&2
+  exit 1
+fi
+
+if [[ -n "${WEABOT_DOMAIN}" ]]; then
+  if [[ ! "${WEABOT_DOMAIN}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]; then
+    echo "[ERROR] Invalid WEABOT_DOMAIN format: '${WEABOT_DOMAIN}'." >&2
+    exit 1
+  fi
+fi
+
+TMP_DIR=""
+cleanup_tmp() {
+  if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
+    rm -rf "${TMP_DIR}"
+  fi
+}
+trap cleanup_tmp EXIT
+TMP_DIR=$(mktemp -d)
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "[ERROR] Please run as root (sudo bash $0)" >&2
@@ -52,13 +79,24 @@ fi
 
 echo "=== [5/9] Installing Node.js 22 & Caddy ==="
 if ! command -v node >/dev/null 2>&1 || [[ "$(node -v | sed 's/^v//' | cut -d. -f1)" -lt 20 ]]; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  curl --proto '=https' --tlsv1.2 -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o "${TMP_DIR}/nodesource.gpg.key"
+  [[ -s "${TMP_DIR}/nodesource.gpg.key" ]]
+  gpg --dearmor --yes -o /usr/share/keyrings/nodesource.gpg < "${TMP_DIR}/nodesource.gpg.key"
+  chmod 644 /usr/share/keyrings/nodesource.gpg
+  printf 'deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main\n' > "${TMP_DIR}/nodesource.list"
+  install -m 644 "${TMP_DIR}/nodesource.list" /etc/apt/sources.list.d/nodesource.list
+  apt-get update -y
   apt-get install -y nodejs
 fi
 
 if ! command -v caddy >/dev/null 2>&1; then
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
+  curl --proto '=https' --tlsv1.2 -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' -o "${TMP_DIR}/caddy.gpg.key"
+  [[ -s "${TMP_DIR}/caddy.gpg.key" ]]
+  gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg < "${TMP_DIR}/caddy.gpg.key"
+  chmod 644 /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+  curl --proto '=https' --tlsv1.2 -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' -o "${TMP_DIR}/caddy-stable.list"
+  [[ -s "${TMP_DIR}/caddy-stable.list" ]]
+  install -m 644 "${TMP_DIR}/caddy-stable.list" /etc/apt/sources.list.d/caddy-stable.list
   apt-get update -y
   apt-get install -y caddy
 fi
@@ -85,46 +123,68 @@ done
 if [[ -n "${PY_BIN}" ]]; then
   echo "Using system Python: ${PY_BIN}"
   apt-get install -y python3-venv || true
-  su - "${WEABOT_USER}" -c "cd '${WEABOT_DIR}' && '${PY_BIN}' -m venv .venv && .venv/bin/pip install --upgrade pip && .venv/bin/pip install -e . 'opentelemetry-api<1.46'"
+  su - "${WEABOT_USER}" -s /bin/bash -c 'cd "$1" && "$2" -m venv .venv && .venv/bin/pip install --upgrade pip && .venv/bin/pip install -e . "opentelemetry-api<1.46"' -- _ "${WEABOT_DIR}" "${PY_BIN}"
 else
   echo "System Python < 3.12; installing uv + managed Python 3.12..."
   if ! command -v uv >/dev/null 2>&1; then
-    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+    curl --proto '=https' --tlsv1.2 -LsSf https://astral.sh/uv/install.sh -o "${TMP_DIR}/uv-install.sh"
+    [[ -s "${TMP_DIR}/uv-install.sh" ]]
+    env UV_INSTALL_DIR=/usr/local/bin sh "${TMP_DIR}/uv-install.sh"
   fi
-  su - "${WEABOT_USER}" -c "cd '${WEABOT_DIR}' && uv python install 3.12 && uv venv --python 3.12 --seed .venv && .venv/bin/pip install --upgrade pip && .venv/bin/pip install -e . 'opentelemetry-api<1.46'"
+  su - "${WEABOT_USER}" -s /bin/bash -c 'cd "$1" && uv python install 3.12 && uv venv --python 3.12 --seed .venv && .venv/bin/pip install --upgrade pip && .venv/bin/pip install -e . "opentelemetry-api<1.46"' -- _ "${WEABOT_DIR}"
 fi
 
 echo "=== [7/9] Building frontend (web/dist) ==="
-su - "${WEABOT_USER}" -c "cd '${WEABOT_DIR}/web' && (npm ci || npm install) && npm run build"
+su - "${WEABOT_USER}" -s /bin/bash -c 'cd "$1/web" && (npm ci || npm install) && npm run build' -- _ "${WEABOT_DIR}"
 
 echo "=== [8/9] Preparing .env and systemd units ==="
 if [[ ! -f "${WEABOT_DIR}/.env" ]]; then
-  cp "${WEABOT_DIR}/.env.example" "${WEABOT_DIR}/.env"
-  TOKEN=$(openssl rand -hex 32)
-  sed -i "s|^API_AUTH_TOKEN=.*|API_AUTH_TOKEN=${TOKEN}|" "${WEABOT_DIR}/.env"
-  if [[ -n "${WEABOT_DOMAIN}" ]]; then
-    sed -i "s|^API_ALLOWED_ORIGINS=.*|API_ALLOWED_ORIGINS=https://${WEABOT_DOMAIN}|" "${WEABOT_DIR}/.env"
-  fi
+  ENV_TMP=$(mktemp "${TMP_DIR}/.env.XXXXXX")
+  chmod 600 "${ENV_TMP}"
+  WEABOT_ENV_EXAMPLE="${WEABOT_DIR}/.env.example" \
+  WEABOT_ENV_OUT="${ENV_TMP}" \
+  WEABOT_DOMAIN_VAL="${WEABOT_DOMAIN}" \
+  "${WEABOT_DIR}/.venv/bin/python" - <<'PY'
+import os
+import secrets
+from pathlib import Path
+
+src = Path(os.environ["WEABOT_ENV_EXAMPLE"]).read_text(encoding="utf-8")
+token = secrets.token_hex(32)
+domain = os.environ.get("WEABOT_DOMAIN_VAL", "").strip()
+out_lines = []
+for line in src.splitlines():
+    if line.startswith("API_AUTH_TOKEN="):
+        out_lines.append(f"API_AUTH_TOKEN={token}")
+    elif domain and line.startswith("API_ALLOWED_ORIGINS="):
+        out_lines.append(f"API_ALLOWED_ORIGINS=https://{domain}")
+    else:
+        out_lines.append(line)
+Path(os.environ["WEABOT_ENV_OUT"]).write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+PY
+  install -m 600 -o "${WEABOT_USER}" -g "${WEABOT_USER}" "${ENV_TMP}" "${WEABOT_DIR}/.env"
+  rm -f "${ENV_TMP}"
   echo "[INFO] Generated new .env with random API_AUTH_TOKEN. Remember to configure wallet keys if live trading."
 fi
 chown "${WEABOT_USER}:${WEABOT_USER}" "${WEABOT_DIR}/.env"
 chmod 600 "${WEABOT_DIR}/.env"
 
-cp "${WEABOT_DIR}/deploy/weabot.service" /etc/systemd/system/weabot.service
-cp "${WEABOT_DIR}/deploy/weabot-backup.service" /etc/systemd/system/weabot-backup.service
-cp "${WEABOT_DIR}/deploy/weabot-backup.timer" /etc/systemd/system/weabot-backup.timer
+install -m 644 "${WEABOT_DIR}/deploy/weabot.service" /etc/systemd/system/weabot.service
+install -m 644 "${WEABOT_DIR}/deploy/weabot-backup.service" /etc/systemd/system/weabot-backup.service
+install -m 644 "${WEABOT_DIR}/deploy/weabot-backup.timer" /etc/systemd/system/weabot-backup.timer
 systemctl daemon-reload
 systemctl enable weabot.service weabot-backup.timer
 
 echo "=== [9/9] Configuring Caddy & UFW firewall ==="
 if [[ -n "${WEABOT_DOMAIN}" ]]; then
-  cp "${WEABOT_DIR}/deploy/Caddyfile" /etc/caddy/Caddyfile
-  mkdir -p /etc/systemd/system/caddy.service.d
-  cat > /etc/systemd/system/caddy.service.d/weabot.conf <<EOF
+  install -m 644 "${WEABOT_DIR}/deploy/Caddyfile" /etc/caddy/Caddyfile
+  install -d -m 755 /etc/systemd/system/caddy.service.d
+  cat > "${TMP_DIR}/caddy-weabot.conf" <<EOF
 [Service]
 Environment="WEABOT_DOMAIN=${WEABOT_DOMAIN}"
 Environment="WEABOT_UPSTREAM=127.0.0.1:8001"
 EOF
+  install -m 644 "${TMP_DIR}/caddy-weabot.conf" /etc/systemd/system/caddy.service.d/weabot.conf
   systemctl daemon-reload
   systemctl enable --now caddy
   systemctl reload caddy || systemctl restart caddy

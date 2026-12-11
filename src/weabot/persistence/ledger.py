@@ -8,6 +8,7 @@ import logging
 import shutil
 import sqlite3
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -390,6 +391,7 @@ class AsyncLedger:
         allow_multi_strategy_same_side: bool,
         allow_existing_position_topup: bool = False,
         wallet_cash_usdc: Decimal | None = None,
+        wallet_cash_reader: Callable[[], Decimal | None] | None = None,
         now_ts: float | None = None,
     ) -> ReserveResult:
         """Atomically verify exposures/quotas, reserve capital, and write SIGNED_PENDING WAL."""
@@ -529,12 +531,17 @@ class AsyncLedger:
                     assert acct is not None
                     acct_reserved = _d(acct["reserved_usdc"])
 
-                    if wallet_cash_usdc is None:
+                    if wallet_cash_reader is not None:
+                        eff_wallet_cash = wallet_cash_reader()
+                    else:
+                        eff_wallet_cash = wallet_cash_usdc
+
+                    if eff_wallet_cash is None:
                         await conn.execute("ROLLBACK;")
                         return ReserveResult(
                             False, None, "Live wallet USDC balance unavailable (Fail-Closed)"
                         )
-                    available_live = wallet_cash_usdc - acct_reserved
+                    available_live = eff_wallet_cash - acct_reserved
                     if available_live < intent.amount_usdc:
                         await conn.execute("ROLLBACK;")
                         return ReserveResult(
@@ -542,7 +549,7 @@ class AsyncLedger:
                             None,
                             f"Insufficient unreserved live USDC ({available_live} < {intent.amount_usdc})",
                         )
-                    new_cash = wallet_cash_usdc
+                    new_cash = eff_wallet_cash
                     new_reserved = acct_reserved + intent.amount_usdc
 
                     await conn.execute(
@@ -775,6 +782,7 @@ class AsyncLedger:
         is_final: bool = True,
         clob_order_id: str | None = None,
         now_ts: float | None = None,
+        on_committed: Callable[[Decimal], None] | None = None,
     ) -> Decimal:
         """Apply cumulative execution fill atomically & idempotently to order, fills, positions, and account state.
 
@@ -841,6 +849,7 @@ class AsyncLedger:
                     )
 
                 reserved_rem = _d(ord_row["reserved_usdc"])
+                actual_cost = _ZERO
                 if ord_row["side"] == "BUY":
                     actual_cost = fill_usdc + eff_fee
                     consumed = min(reserved_rem, actual_cost) if delta_shares > _ZERO else _ZERO
@@ -1040,6 +1049,13 @@ class AsyncLedger:
                     ),
                 )
                 await conn.execute("COMMIT;")
+                if (
+                    on_committed is not None
+                    and delta_shares > _ZERO
+                    and ord_row["side"] == "BUY"
+                    and actual_cost > _ZERO
+                ):
+                    on_committed(actual_cost)
                 return delta_shares
             except Exception:
                 await conn.execute("ROLLBACK;")

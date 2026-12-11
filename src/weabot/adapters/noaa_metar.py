@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -12,13 +13,14 @@ from typing import Any
 import httpx
 
 from ..domain.stations import StationSpec
-from ..domain.units import ObservationReading, build_observation_reading
+from ..domain.units import ObservationReading, build_observation_reading, parse_metar_remarks
 from .http_factory import HttpClientFactory
 
 logger = logging.getLogger("NoaaMetarAdapter")
 
 AWC_METAR_URL = "https://aviationweather.gov/api/data/metar"
 AWC_STATIONINFO_URL = "https://aviationweather.gov/api/data/stationinfo"
+NWS_STATION_URL = "https://api.weather.gov/stations/{icao}"
 NWS_OBS_URL = "https://api.weather.gov/stations/{icao}/observations/latest"
 
 _RETENTION_SECONDS = 48 * 3600
@@ -264,7 +266,11 @@ class NoaaMetarAdapter:
                             nws_reading = await self._try_fetch_nws_exact(
                                 station, readings[-1].obs_ts
                             )
-                            if nws_reading is not None:
+                            if (
+                                nws_reading is not None
+                                and _PRECISION_RANK.get(nws_reading.precision_grade, 0)
+                                > _PRECISION_RANK.get(readings[-1].precision_grade, 0)
+                            ):
                                 readings[-1] = nws_reading
 
                         prev = self._cache.get(icao_key)
@@ -321,28 +327,104 @@ class NoaaMetarAdapter:
                 return None
             props = (resp.json() or {}).get("properties") or {}
             ts_str = props.get("timestamp")
-            temp_val = (props.get("temperature") or {}).get("value")
+            temp_obj = props.get("temperature") or {}
+            temp_val = temp_obj.get("value")
             if ts_str is None or temp_val is None:
                 return None
             obs_ts = int(datetime.fromisoformat(str(ts_str).replace("Z", "+00:00")).timestamp())
-            if abs(obs_ts - target_obs_ts) > 900:
+            if abs(obs_ts - target_obs_ts) > 60:
                 return None
-            exact_c = Decimal(str(temp_val))
+            raw_metar = str(props.get("rawMessage") or "")
+            remarks = parse_metar_remarks(raw_metar)
+            unit_code = str(temp_obj.get("unitCode") or "").strip()
+            is_deg_c = (not unit_code) or unit_code == "degC" or unit_code.endswith(":degC")
+            if not is_deg_c:
+                if remarks.exact_temp_c is None:
+                    return None
+                exact_c = remarks.exact_temp_c
+                nws_exact_c: Decimal | None = None
+            else:
+                exact_c = Decimal(str(temp_val))
+                if not exact_c.is_finite():
+                    return None
+                has_non_integer_c = exact_c != exact_c.to_integral_value()
+                has_t_group = remarks.exact_temp_c is not None
+                nws_exact_c = exact_c if (has_t_group or has_non_integer_c) else None
             return build_observation_reading(
-                obs_ts=target_obs_ts,
+                obs_ts=obs_ts,
                 reported_temp_c=exact_c,
                 settlement_unit=station.unit,
-                raw_metar=str(props.get("rawMessage") or ""),
-                nws_exact_temp_c=exact_c,
+                raw_metar=raw_metar,
+                nws_exact_temp_c=nws_exact_c,
             )
         except Exception:
             return None
 
+    @staticmethod
+    def _is_us_icao(code: str) -> bool:
+        return len(code) == 4 and (
+            code.startswith("K") or code.startswith(("PA", "PH", "TJ"))
+        )
+
+    async def _fetch_nws_station_info(self, code: str) -> dict[str, Any] | None:
+        """Fetch current US ASOS sensor coordinates & elevation from NWS api.weather.gov."""
+        client = self._http.get("weather")
+        try:
+            resp = await client.get(
+                NWS_STATION_URL.format(icao=code),
+                headers={"Accept": "application/geo+json"},
+                timeout=6.0,
+            )
+            if resp.status_code != 200:
+                return None
+            payload = resp.json() or {}
+            geom = payload.get("geometry") or {}
+            coords = geom.get("coordinates")
+            if not isinstance(coords, (list, tuple)) or len(coords) < 2:
+                return None
+            lon = float(coords[0])
+            lat = float(coords[1])
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                return None
+            props = payload.get("properties") or {}
+            elev_obj = props.get("elevation") or {}
+            elev_val = elev_obj.get("value")
+            elev_m = 0.0
+            if elev_val is not None:
+                parsed_elev = float(elev_val)
+                if math.isfinite(parsed_elev):
+                    elev_m = parsed_elev
+                    unit_code = str(elev_obj.get("unitCode") or "").lower()
+                    if "ft" in unit_code or "foot" in unit_code or "feet" in unit_code:
+                        elev_m *= 0.3048
+            site_name = str(props.get("name") or code).strip()
+            return {
+                "icaoId": code,
+                "lat": round(lat, 5),
+                "lon": round(lon, 5),
+                "elev": round(elev_m, 1),
+                "country": "US",
+                "site": site_name,
+                "source": "NWS",
+            }
+        except Exception as e:
+            logger.debug(f"[NOAA METAR] NWS station lookup failed ({code}): {_format_exc(e)}")
+            return None
+
     async def fetch_station_info(self, icao: str) -> dict[str, Any] | None:
-        """Look up airport coordinates, elevation, and country for an unregistered ICAO."""
+        """Look up airport coordinates, elevation, and country for an unregistered ICAO.
+
+        For US ASOS stations, prefers NWS api.weather.gov sensor coordinates over AWC
+        stationinfo (which may retain legacy WMO coordinates) and falls back to AWC.
+        """
         code = (icao or "").strip().upper()
         if not code:
             return None
+        is_us_prefix = self._is_us_icao(code)
+        if is_us_prefix:
+            nws_info = await self._fetch_nws_station_info(code)
+            if nws_info is not None:
+                return nws_info
         client = self._http.get("weather")
         try:
             resp = await client.get(
@@ -361,6 +443,10 @@ class NoaaMetarAdapter:
                     continue
                 item_id = str(item.get("icaoId") or item.get("id") or "").upper()
                 if item_id == code and item.get("lat") is not None and item.get("lon") is not None:
+                    if not is_us_prefix and str(item.get("country") or "").upper() == "US":
+                        nws_info = await self._fetch_nws_station_info(code)
+                        if nws_info is not None:
+                            return nws_info
                     return item
         except Exception as e:
             logger.debug(f"[NOAA METAR] stationinfo lookup failed ({code}): {_format_exc(e)}")

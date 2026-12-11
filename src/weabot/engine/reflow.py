@@ -150,7 +150,13 @@ class ReflowEngine:
                 if best_bid is None or best_bid < target_px:
                     continue
 
-                tick = market.tick_size if market.tick_size > _ZERO else Decimal("0.01")
+                live_tick = self._book_hub.get_tick_size(pos.token_id)
+                eff_tick = (
+                    live_tick
+                    if (live_tick is not None and live_tick > _ZERO)
+                    else market.tick_size
+                )
+                tick = eff_tick if eff_tick > _ZERO else Decimal("0.01")
                 min_sell_p = (target_px / tick).to_integral_value(rounding=ROUND_UP) * tick
                 if min_sell_p < tick:
                     min_sell_p = tick
@@ -177,7 +183,7 @@ class ReflowEngine:
                         limit_price=min_sell_p,
                         amount_usdc=(pos.shares * best_bid).quantize(Decimal("0.01")),
                         shares=pos.shares,
-                        tick_size=market.tick_size,
+                        tick_size=tick,
                         min_order_size=market.min_order_size,
                         neg_risk=ev.neg_risk,
                         post_only=False,

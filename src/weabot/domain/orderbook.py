@@ -230,6 +230,20 @@ class OrderBookHub:
     def __init__(self) -> None:
         self._books: dict[str, L2OrderBook] = {}
         self._pairs: dict[str, str] = {}
+        self._tick_sizes: dict[str, Decimal] = {}
+
+    def set_tick_size(self, token_id: str, tick_size: Decimal | str | float) -> None:
+        if not token_id:
+            return
+        try:
+            val = Decimal(str(tick_size))
+        except Exception:
+            return
+        if val > _ZERO:
+            self._tick_sizes[token_id] = val
+
+    def get_tick_size(self, token_id: str, default: Decimal | None = None) -> Decimal | None:
+        return self._tick_sizes.get(token_id, default)
 
     def register_pair(self, yes_token_id: str, no_token_id: str) -> None:
         if yes_token_id and no_token_id:

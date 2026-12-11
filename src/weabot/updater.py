@@ -581,7 +581,11 @@ class SystemUpdater:
             return f"前端构建异常: {exc}"
 
     def _rollback_if_head_moved(
-        self, prev_commit_full: str, log_step: Callable[[str], None]
+        self,
+        prev_commit_full: str,
+        log_step: Callable[[str], None],
+        *,
+        restore_stash: bool = False,
     ) -> None:
         if not prev_commit_full:
             return
@@ -592,6 +596,13 @@ class SystemUpdater:
         rb_res = self._run_git(["reset", "--hard", prev_commit_full], timeout=15)
         if rb_res.returncode == 0:
             log_step(f"已回滚代码至更新前提交: {prev_commit_full[:8]}")
+            if restore_stash:
+                reapply_res = self._run_git(["stash", "apply"], timeout=15)
+                if reapply_res.returncode == 0:
+                    self._run_git(["stash", "drop"], timeout=10)
+                    log_step("已还原回滚前的本地暂存修改")
+                else:
+                    log_step("⚠️ 回滚后重新应用暂存修改失败，改动仍安全保留在 git stash 中")
         else:
             rb_err = (rb_res.stderr or rb_res.stdout or "").strip()
             log_step(f"⚠️ 代码回滚失败: {rb_err}")
@@ -759,12 +770,14 @@ class SystemUpdater:
                     if line.strip():
                         execution_logs.append(f"  {line.strip()}")
 
-            # Step 3: Restore stash (non-force only) and detect conflicts
+            # Step 3: Apply stash (non-force only), keep stash until all checks pass
+            stash_pending_drop = False
             if stashed and not force:
-                log_step("正在恢复之前暂存的本地修改 (git stash pop)...")
-                pop_res = self._run_git(["stash", "pop"], timeout=15)
-                if pop_res.returncode == 0:
-                    log_step("本地修改已成功还原")
+                log_step("正在应用之前暂存的本地修改 (git stash apply)...")
+                apply_res = self._run_git(["stash", "apply"], timeout=15)
+                if apply_res.returncode == 0:
+                    stash_pending_drop = True
+                    log_step("本地修改已成功应用（暂存将保留至全部校验完成）")
                 else:
                     conflict_res = self._run_git(
                         ["diff", "--name-only", "--diff-filter=U"],
@@ -777,7 +790,7 @@ class SystemUpdater:
                     )
                     if conflicts:
                         conflict_str = ", ".join(conflicts)
-                        log_step(f"❌ 暂存还原发生代码合并冲突！冲突文件: {conflict_str}")
+                        log_step(f"❌ 暂存应用发生代码合并冲突！冲突文件: {conflict_str}")
                         log_step("⚠️ 为防止冲突标记破坏服务，系统已中止自动重启，请手动解决冲突。")
                         return {
                             "success": False,
@@ -785,8 +798,8 @@ class SystemUpdater:
                             "conflicts": conflicts,
                             "logs": execution_logs,
                         }
-                    detail = (pop_res.stderr or pop_res.stdout or "").strip()
-                    log_step(f"⚠️ 暂存还原提示: {detail}")
+                    detail = (apply_res.stderr or apply_res.stdout or "").strip()
+                    log_step(f"⚠️ 暂存应用提示: {detail}")
 
             # Step 4: Python syntax barrier
             pkg_dir = self.root_dir / "src" / "weabot"
@@ -804,7 +817,9 @@ class SystemUpdater:
                         comp_err = (compile_res.stderr or compile_res.stdout or "").strip()
                         log_step(f"❌ Python 代码语法检查未通过: {comp_err[:200]}")
                         log_step("⚠️ 已取消自动重启以保护在线服务！")
-                        self._rollback_if_head_moved(prev_commit_full, log_step)
+                        self._rollback_if_head_moved(
+                            prev_commit_full, log_step, restore_stash=stash_pending_drop
+                        )
                         return {
                             "success": False,
                             "error": f"代码语法检查未通过，取消重启: {comp_err[:120]}",
@@ -827,7 +842,9 @@ class SystemUpdater:
                     log_step=log_step,
                 )
                 if deps_err:
-                    self._rollback_if_head_moved(prev_commit_full, log_step)
+                    self._rollback_if_head_moved(
+                        prev_commit_full, log_step, restore_stash=stash_pending_drop
+                    )
                     return {
                         "success": False,
                         "error": deps_err,
@@ -843,12 +860,22 @@ class SystemUpdater:
                     log_step=log_step,
                 )
                 if build_err:
-                    self._rollback_if_head_moved(prev_commit_full, log_step)
+                    self._rollback_if_head_moved(
+                        prev_commit_full, log_step, restore_stash=stash_pending_drop
+                    )
                     return {
                         "success": False,
                         "error": build_err,
                         "logs": execution_logs,
                     }
+
+            if stash_pending_drop:
+                drop_res = self._run_git(["stash", "drop"], timeout=10)
+                if drop_res.returncode == 0:
+                    log_step("全部校验通过，已清理临时 git stash")
+                else:
+                    drop_err = (drop_res.stderr or drop_res.stdout or "").strip()
+                    log_step(f"⚠️ 清理临时 git stash 提示: {drop_err}")
 
             log_step(f"🎉 系统更新完成！当前运行版本已切换至: {new_commit}")
             get_log_ring_buffer().add_event(
@@ -924,16 +951,21 @@ class SystemUpdater:
 
         if mode in {"exit", "docker", "systemd"}:
             logger.info(f"[Updater] 当前处于 {mode} 托管模式，退出进程等待守护程序拉起...")
-            close_file_handlers()
             if sys.platform != "win32":
-                fallback = threading.Timer(15.0, lambda: os._exit(0))
+                def _force_exit() -> None:
+                    close_file_handlers()
+                    os._exit(0)
+
+                fallback = threading.Timer(15.0, _force_exit)
                 fallback.daemon = True
                 fallback.start()
                 try:
                     os.kill(os.getpid(), signal.SIGTERM)
                 except Exception:
+                    close_file_handlers()
                     os._exit(0)
             else:
+                close_file_handlers()
                 os._exit(0)
             return
 

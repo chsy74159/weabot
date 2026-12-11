@@ -23,7 +23,12 @@ from ..config import EnvSettings, RuntimeConfigStore, RuntimeSettings
 from ..domain.clock import Clock, SystemClock
 from ..domain.fees import FeeSchedule
 from ..domain.models import MarketOutcomeSpec, OpenPositionView, WeatherEventSpec
-from ..domain.oracle import StationDailyTruth, build_station_daily_truth
+from ..domain.oracle import (
+    StationDailyTruth,
+    build_station_daily_truth,
+    evaluate_bucket_settlement_state,
+    evaluate_peak_pass,
+)
 from ..domain.orderbook import OrderBookHub
 from ..domain.orders import OrderIntent, quantize_price_to_tick, quantize_shares
 from ..domain.stations import (
@@ -37,6 +42,9 @@ from ..domain.units import ObservationReading, TempUnit
 from ..domain.weather_risk import (
     CityWeatherSummary,
     build_city_weather_summary,
+    evaluate_high_temp_yes_breach,
+    evaluate_low_temp_yes_breach,
+    evaluate_weather_risk_gate,
     pick_elimination_tier,
 )
 from ..logging_utils import get_log_ring_buffer
@@ -46,9 +54,13 @@ from ..strategies.duty_timer import DebounceSustainTimer, RollingDutyCycleTimer
 from ..strategies.fast_reaction import FastReactionEngine
 from ..strategies.low_temp_eliminator import evaluate_low_temp_eliminator
 from ..strategies.models import StrategyConfig
-from ..strategies.position_guardian import evaluate_position_guardian
+from ..strategies.position_guardian import (
+    GUARDIAN_MAX_BOOK_AGE_SECONDS,
+    evaluate_position_guardian,
+)
 from ..strategies.tail_harvester import (
     CandidateEvaluation,
+    check_bid_solidity,
     compute_maker_limit_price,
     evaluate_tail_harvester,
 )
@@ -102,7 +114,6 @@ class TradingCoordinator:
         self.debounce_timer = DebounceSustainTimer(grace_seconds=8.0)
         self.duty_timer = RollingDutyCycleTimer()
         self.fast_engine = FastReactionEngine(book_hub=self.book_hub)
-        self.fast_engine.set_intent_callback(self._execute_fast_intent)
         self.reflow_engine = ReflowEngine(book_hub=self.book_hub)
 
         self.risk_gate = PreTradeRiskGate()
@@ -113,6 +124,7 @@ class TradingCoordinator:
             gateway=self.gateway,
             on_buy_fill=self._record_filled_buy_debit,
             should_abort_submit=self._should_abort_submit,
+            wallet_cash_reader=lambda: self._live_wallet_cash_usdc,
         )
 
         self.bot_running: bool = False
@@ -187,6 +199,7 @@ class TradingCoordinator:
         *,
         city: str = "",
         interval_sec: float = 60.0,
+        also_log: bool = False,
     ) -> None:
         last = self._risk_log_last_ts.get(key)
         if last is not None and (now_ts - last) < interval_sec:
@@ -197,6 +210,8 @@ class TradingCoordinator:
             self._risk_log_last_ts = {
                 k: ts for k, ts in self._risk_log_last_ts.items() if ts >= cutoff
             }
+        if also_log:
+            logger.warning(message)
         get_log_ring_buffer().add_event("WARNING", message, city=city)
 
     def _active_timer(self, settings: RuntimeSettings) -> DebounceSustainTimer | RollingDutyCycleTimer:
@@ -240,10 +255,13 @@ class TradingCoordinator:
                 name="ws_reconnect_hydrate",
             )
 
-    def _on_ws_book_tick(self, token_id: str) -> None:
-        """Real-time millisecond callback from PolymarketWsAdapter."""
-        now_ts = self.clock.now_ts()
-        intents = self.fast_engine.on_ws_book_tick(token_id, now_ts)
+    def _effective_tick_size(self, token_id: str, fallback: Decimal) -> Decimal:
+        live_tick = self.book_hub.get_tick_size(token_id)
+        if live_tick is not None and live_tick > _ZERO:
+            return live_tick
+        return fallback if fallback > _ZERO else Decimal("0.01")
+
+    def _dispatch_fast_intents(self, intents: list[OrderIntent]) -> None:
         if not intents:
             return
         try:
@@ -256,6 +274,15 @@ class TradingCoordinator:
                 name=f"ws_fast_intent:{intent.token_id}",
             )
 
+    def _on_ws_book_tick(self, token_id: str) -> None:
+        """Real-time millisecond callback from PolymarketWsAdapter."""
+        now_ts = self.clock.now_ts()
+        intents = self.fast_engine.on_ws_book_tick(token_id, now_ts)
+        due_intents = self.fast_engine.poll_due_rebounds(now_ts)
+        if due_intents:
+            intents = [*intents, *due_intents]
+        self._dispatch_fast_intents(intents)
+
     async def _submit_intent_and_sync_cash(
         self,
         *,
@@ -266,14 +293,17 @@ class TradingCoordinator:
         fee_schedule: FeeSchedule | None = None,
     ) -> ExecutionOutcome:
         """Submit order via OMS and immediately deduct FILLED BUY spend from in-memory cash guard."""
-        outcome = await self.oms.submit_intent(
-            intent=intent,
-            risk=risk,
-            allow_multi_same_side=allow_multi_same_side,
-            allow_existing_position_topup=allow_existing_position_topup,
-            fee_schedule=fee_schedule,
-            wallet_cash_usdc=self._live_wallet_cash_usdc,
-        )
+        submit_kwargs: dict[str, Any] = {
+            "intent": intent,
+            "risk": risk,
+            "allow_multi_same_side": allow_multi_same_side,
+            "allow_existing_position_topup": allow_existing_position_topup,
+            "fee_schedule": fee_schedule,
+            "wallet_cash_usdc": self._live_wallet_cash_usdc,
+        }
+        if "wallet_cash_reader" in inspect.signature(self.oms.submit_intent).parameters:
+            submit_kwargs["wallet_cash_reader"] = lambda: self._live_wallet_cash_usdc
+        outcome = await self.oms.submit_intent(**submit_kwargs)
         if (
             intent.side == "BUY"
             and outcome.state == "FILLED"
@@ -366,6 +396,7 @@ class TradingCoordinator:
             asyncio.create_task(self._catalog_loop()),
             asyncio.create_task(self._weather_loop()),
             asyncio.create_task(self._strategy_loop()),
+            asyncio.create_task(self._fast_rebound_loop()),
             asyncio.create_task(self._reconcile_loop()),
             asyncio.create_task(self._broadcast_loop()),
         ]
@@ -374,6 +405,9 @@ class TradingCoordinator:
 
     async def shutdown(self) -> None:
         self.bot_running = False
+        shutdown_fast = getattr(self.fast_engine, "shutdown", None)
+        if callable(shutdown_fast):
+            shutdown_fast()
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
@@ -710,11 +744,15 @@ class TradingCoordinator:
         for ev_id in protected_event_ids:
             if ev_id in events_by_id:
                 continue
-            retained = prev_events_by_id.get(ev_id)
-            if retained is None:
+            retained: WeatherEventSpec | None = None
+            try:
                 retained = await self.gamma.fetch_event_by_id(ev_id)
-                if retained is not None and retained.verification.station is None and retained.verification.extracted_icao:
-                    retained = await self._resolve_dynamic_station(retained)
+            except Exception as exc:
+                logger.debug(f"[Catalog] fetch_event_by_id({ev_id}) error: {exc}")
+            if retained is not None and retained.verification.station is None and retained.verification.extracted_icao:
+                retained = await self._resolve_dynamic_station(retained)
+            if retained is None:
+                retained = prev_events_by_id.get(ev_id)
             if retained is not None:
                 events_by_id[ev_id] = retained
 
@@ -789,6 +827,11 @@ class TradingCoordinator:
                 if snap is None:
                     return False
                 self.book_hub.get_or_create(tok).apply_snapshot(snap[0], snap[1], now_ts)
+                get_tick_fn = getattr(self.clob, "get_book_tick_size", None)
+                if callable(get_tick_fn):
+                    tick = get_tick_fn(tok)
+                    if tick is not None and tick > _ZERO:
+                        self.book_hub.set_tick_size(tok, tick)
                 return True
 
         results = await asyncio.gather(*(_pull(t) for t in targets), return_exceptions=True)
@@ -815,6 +858,97 @@ class TradingCoordinator:
         snap = await self.clob.get_orderbook(token_id)
         if snap is not None:
             self.book_hub.get_or_create(token_id).apply_snapshot(snap[0], snap[1], now_ts)
+            get_tick_fn = getattr(self.clob, "get_book_tick_size", None)
+            if callable(get_tick_fn):
+                tick = get_tick_fn(token_id)
+                if tick is not None and tick > _ZERO:
+                    self.book_hub.set_tick_size(token_id, tick)
+
+    async def _refresh_stale_guardian_books(
+        self,
+        *,
+        positions: list[Any],
+        events_by_id: dict[str, WeatherEventSpec],
+        now_ts: float,
+    ) -> None:
+        """REST-refresh stale/missing orderbooks for open positions before PositionGuardian runs."""
+        stale_tokens: set[str] = set()
+        active_positions: list[tuple[Any, WeatherEventSpec, Any]] = []
+
+        for pos in positions:
+            ev = events_by_id.get(pos.event_id)
+            if ev is None:
+                continue
+            market = next((m for m in ev.markets if m.market_id == pos.market_id), None)
+            if market is None or market.resolved or market.closed or not market.accepting_orders:
+                continue
+            active_positions.append((pos, ev, market))
+
+            top = self.book_hub.top_of_book(pos.token_id)
+            if (
+                top is None
+                or top.best_bid is None
+                or (top.updated_ts > 0 and (now_ts - top.updated_ts) > GUARDIAN_MAX_BOOK_AGE_SECONDS)
+            ):
+                stale_tokens.add(pos.token_id)
+                if pos.counter_token_id:
+                    stale_tokens.add(pos.counter_token_id)
+
+            if pos.outcome == "YES":
+                for other_m in ev.markets:
+                    if other_m.market_id == market.market_id:
+                        continue
+                    is_rival = (
+                        (ev.category == "highest" and other_m.bound.sort_key > market.bound.sort_key)
+                        or (ev.category == "lowest" and other_m.bound.sort_key < market.bound.sort_key)
+                    )
+                    if not is_rival:
+                        continue
+                    other_top = self.book_hub.top_of_book(other_m.yes_token_id)
+                    if (
+                        other_top is not None
+                        and other_top.updated_ts > 0
+                        and (now_ts - other_top.updated_ts) > GUARDIAN_MAX_BOOK_AGE_SECONDS
+                    ):
+                        stale_tokens.add(other_m.yes_token_id)
+                        if other_m.no_token_id:
+                            stale_tokens.add(other_m.no_token_id)
+
+        if stale_tokens:
+            sem = asyncio.Semaphore(10)
+
+            async def _refresh_one(tok: str) -> None:
+                async with sem:
+                    try:
+                        await self._force_refresh_single_book(tok)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(f"[PositionGuardian] REST book refresh failed for {tok}: {exc}")
+
+            await asyncio.gather(*(_refresh_one(tok) for tok in sorted(stale_tokens)))
+
+        # Alert if any held position's book remains stale after REST fallback
+        refreshed_ts = self.clock.now_ts()
+        for pos, _ev, _market in active_positions:
+            top = self.book_hub.top_of_book(pos.token_id)
+            if top is None or top.best_bid is None:
+                self._log_throttled_warning(
+                    ("guardian_stale_book", pos.position_id, pos.city),
+                    refreshed_ts,
+                    f"[持仓守卫告警] {pos.city} {pos.bucket_label} ({pos.outcome}) 缺少买一盘口且 REST 兜底未恢复，盘口止损暂不可用",
+                    city=pos.city,
+                    also_log=True,
+                )
+            elif top.updated_ts > 0 and (refreshed_ts - top.updated_ts) > GUARDIAN_MAX_BOOK_AGE_SECONDS:
+                age_sec = int(refreshed_ts - top.updated_ts)
+                self._log_throttled_warning(
+                    ("guardian_stale_book", pos.position_id, pos.city),
+                    refreshed_ts,
+                    f"[持仓守卫告警] {pos.city} {pos.bucket_label} ({pos.outcome}) 盘口已过期 {age_sec}s 且 REST 兜底刷新失败，价格回撤止损已暂停（METAR 实况止损仍生效）",
+                    city=pos.city,
+                    also_log=True,
+                )
 
     async def sync_weather_once(self, force: bool = False) -> None:
         now_ts = self.clock.now_ts()
@@ -897,24 +1031,24 @@ class TradingCoordinator:
             top = self.book_hub.top_of_book(token_id)
             timer_key = f"{strat.id}:{token_id}"
 
-            # 1. Cancel on Bid2 invalidation (protects against collapsing support beneath our resting bid)
+            # 1. Cancel on Bid2 invalidation (protects against collapsing or vanished support beneath our resting bid)
             if (
                 strat.cancel_on_invalidation
                 and strat.min_bid2_price_enabled
                 and top is not None
-                and top.best_bid2 is not None
-                and top.best_bid2 < strat.min_bid2_price
+                and (top.best_bid2 is None or top.best_bid2 < strat.min_bid2_price)
             ):
+                bid2_desc = f"{top.best_bid2:.3f}" if top.best_bid2 is not None else "买二缺失(空档)"
                 ok = await self.oms.cancel_order(
                     order_id=order_id,
-                    reason=f"买二支撑跌破 ({top.best_bid2:.3f} < {strat.min_bid2_price}) 自动撤单",
+                    reason=f"买二支撑跌破 ({bid2_desc} < {strat.min_bid2_price}) 自动撤单",
                     fee_schedule=fs,
                 )
                 timer.set_cooldown(timer_key, now_ts=now_ts, seconds=60.0)
                 if ok:
                     get_log_ring_buffer().add_event(
                         "WARNING",
-                        f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} 买二跌破 {strat.min_bid2_price} 已撤单并冷却 60s",
+                        f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} 买二支撑失效 ({bid2_desc} < {strat.min_bid2_price}) 已撤单并冷却 60s",
                         city=ord_row["city"],
                     )
                 continue
@@ -925,13 +1059,151 @@ class TradingCoordinator:
                 if policy == "keep_until_expiry":
                     continue
 
-                if policy == "cancel_and_reprice" and strat.enabled and ev is not None and market is not None and top is not None:
+                if (
+                    policy == "cancel_and_reprice"
+                    and strat.enabled
+                    and ev is not None
+                    and ev.is_tradable
+                    and ev.verification.station is not None
+                    and market is not None
+                    and not market.closed
+                    and not market.resolved
+                    and market.accepting_orders
+                    and top is not None
+                ):
+                    st = ev.verification.station
+                    city_ov = settings.city_overrides.get(st.city)
+                    city_ok = (city_ov is None or city_ov.enabled) and st.city not in strat.disabled_cities
+                    book_fresh = not (top.updated_ts > 0 and (now_ts - top.updated_ts) > 120.0)
                     spread_ok = (
                         top.spread is not None
                         and strat.min_spread <= top.spread <= strat.max_spread
                     )
-                    new_px, _ = compute_maker_limit_price(strat, market, top)
-                    if spread_ok and new_px is not None:
+                    eff_tick = self._effective_tick_size(token_id, market.tick_size)
+                    eff_market = replace(market, tick_size=eff_tick)
+                    new_px, _ = compute_maker_limit_price(strat, eff_market, top)
+                    bid_min_ok = (
+                        (top.best_bid is not None and top.best_bid >= strat.min_bid_price)
+                        if strat.min_bid_price_enabled
+                        else (top.best_bid is not None and top.best_bid > _ZERO)
+                    )
+                    price_ok = (
+                        new_px is not None
+                        and new_px >= strat.min_price
+                        and top.best_bid is not None
+                        and top.best_bid <= strat.max_limit_price
+                        and bid_min_ok
+                    )
+                    bid_depth_ok = top.bid_depth_usdc >= strat.min_bid_depth_usdc
+                    bid2_price_ok = (
+                        not strat.min_bid2_price_enabled
+                        or (top.best_bid2 is not None and top.best_bid2 >= strat.min_bid2_price)
+                    )
+                    bid2_depth_ok = (
+                        strat.min_bid2_depth_usdc <= _ZERO
+                        or top.bid2_depth_usdc >= strat.min_bid2_depth_usdc
+                    )
+                    solidity_ok, _ = check_bid_solidity(strat, top)
+
+                    truth = self._truths_by_event.get(ev.event_id)
+                    s_state = (
+                        evaluate_bucket_settlement_state(market.bound, truth, ev.category)
+                        if truth is not None
+                        else "STILL_LIVE"
+                    )
+                    peak_ovr = city_ov.hard_min_peak_minute if city_ov else None
+                    trough_ovr = city_ov.hard_min_trough_minute if city_ov else None
+                    peak_hour_cfg = (
+                        city_ov.peak_hour
+                        if (city_ov is not None and city_ov.peak_hour is not None)
+                        else (peak_ovr // 60 if peak_ovr is not None else settings.peak_default_hour)
+                    )
+                    trough_hour_cfg = (
+                        city_ov.trough_hour
+                        if (city_ov is not None and city_ov.trough_hour is not None)
+                        else (trough_ovr // 60 if trough_ovr is not None else settings.trough_default_hour)
+                    )
+                    metar_ok = True
+                    if settings.metar_hard_gate_enabled:
+                        metar_ok = truth is not None and evaluate_peak_pass(
+                            station=st,
+                            truth=truth,
+                            forecast=self.open_meteo.get_cached(st.city),
+                            now_ts=now_ts,
+                            category=ev.category,
+                            target_bound=market.bound,
+                            hard_min_peak_minute_override=peak_ovr,
+                            hard_min_trough_minute_override=trough_ovr,
+                        ).passed
+                    elif settings.metar_breach_guard_enabled:
+                        metar_ok = s_state not in ("ELIMINATED", "QUANTIZATION_AMBIGUOUS")
+
+                    ai_assess = self._get_ai_assessment(
+                        st.city, target_date=ev.target_date, now_ts=now_ts
+                    )
+                    ai_dec = ai_assess.decision if ai_assess is not None else None
+                    summary = self._summaries_by_event.get(ev.event_id) or self._build_event_weather_summary(
+                        ev, settings, now_ts
+                    )
+                    weather_ok = True
+                    temp_ok = True
+                    weather_cap: Decimal | None = None
+                    if summary is not None:
+                        weather_gate = evaluate_weather_risk_gate(
+                            summary=summary,
+                            category=ev.category,
+                            settings=settings,
+                            strategy_weather_risk_enabled=strat.weather_risk_enabled,
+                            is_no=False,
+                            peak_hour_override=peak_hour_cfg,
+                            trough_hour_override=trough_hour_cfg,
+                            ai_decision=ai_dec,
+                        )
+                        weather_ok = weather_gate.can_trade
+                        if weather_gate.should_limit and weather_gate.max_amount_usdc is not None:
+                            weather_cap = weather_gate.max_amount_usdc
+                        if s_state != "LOCKED_WIN":
+                            best_bid_by_yes: dict[str, Decimal | None] = {
+                                mk.yes_token_id: (
+                                    tb.best_bid
+                                    if (tb := self.book_hub.top_of_book(mk.yes_token_id))
+                                    else None
+                                )
+                                for mk in ev.markets
+                            }
+                            if ev.category == "highest":
+                                breached, _ = evaluate_high_temp_yes_breach(
+                                    target_market=market,
+                                    all_markets=ev.markets,
+                                    best_bid_by_yes_token=best_bid_by_yes,
+                                    summary=summary,
+                                )
+                            else:
+                                breached, _ = evaluate_low_temp_yes_breach(
+                                    target_market=market,
+                                    all_markets=ev.markets,
+                                    best_bid_by_yes_token=best_bid_by_yes,
+                                    summary=summary,
+                                    cold_front_guard=settings.low_temp_cold_front_guard,
+                                    cold_front_margin_c=settings.low_temp_cold_front_margin_deg,
+                                )
+                            temp_ok = not breached
+
+                    can_reprice = (
+                        city_ok
+                        and book_fresh
+                        and spread_ok
+                        and price_ok
+                        and bid_depth_ok
+                        and bid2_price_ok
+                        and bid2_depth_ok
+                        and solidity_ok
+                        and metar_ok
+                        and weather_ok
+                        and temp_ok
+                        and new_px is not None
+                    )
+                    if can_reprice and new_px is not None:
                         cancelled = await self.oms.cancel_order(
                             order_id=order_id,
                             reason="限价超时自动撤单重挂",
@@ -952,6 +1224,8 @@ class TradingCoordinator:
                         if rem_sh <= _ZERO:
                             continue
                         rem_usdc = (rem_sh * new_px).quantize(Decimal("0.01"))
+                        if weather_cap is not None:
+                            rem_usdc = min(rem_usdc, weather_cap)
                         new_shares = quantize_shares(rem_usdc, new_px)
                         if rem_usdc >= Decimal("1") and new_shares >= market.min_order_size:
                             reprice_intent = OrderIntent(
@@ -973,7 +1247,7 @@ class TradingCoordinator:
                                 limit_price=new_px,
                                 amount_usdc=rem_usdc,
                                 shares=new_shares,
-                                tick_size=market.tick_size,
+                                tick_size=eff_tick,
                                 min_order_size=market.min_order_size,
                                 neg_risk=ev.neg_risk,
                                 post_only=strat.strict_maker,
@@ -985,10 +1259,11 @@ class TradingCoordinator:
                             risk = self.risk_gate.evaluate(
                                 intent=reprice_intent,
                                 event=ev,
-                                truth=self._truths_by_event.get(ev.event_id),
+                                truth=truth,
                                 settings=settings,
                                 bot_running=self.bot_running,
                                 emergency_halted=self.emergency_halted,
+                                ai_assessment=ai_assess,
                                 is_manual=False,
                             )
                             if risk.approved:
@@ -1125,6 +1400,7 @@ class TradingCoordinator:
         if "truths_by_event" in inspect.signature(self.fast_engine.sync_context).parameters:
             sync_kwargs["truths_by_event"] = truths_by_event
         self.fast_engine.sync_context(**sync_kwargs)
+        self._dispatch_fast_intents(self.fast_engine.poll_due_rebounds(self.clock.now_ts()))
 
         open_positions = await self.ledger.list_open_positions()
         active_orders_for_ws = await self.ledger.list_orders(
@@ -1155,6 +1431,12 @@ class TradingCoordinator:
 
         # 1. Optional Position Guardian Stop-Loss (default OFF; reflow is handled by ReflowEngine below)
         if settings.guardian_enabled:
+            if open_positions:
+                await self._refresh_stale_guardian_books(
+                    positions=open_positions,
+                    events_by_id=events_by_id_snap,
+                    now_ts=now_ts,
+                )
             guardian_settings = settings.model_copy(update={"reflow_enabled": False})
             guardian_intents = evaluate_position_guardian(
                 positions=open_positions,
@@ -1162,7 +1444,7 @@ class TradingCoordinator:
                 truths_by_event=truths_by_event,
                 book_hub=self.book_hub,
                 settings=guardian_settings,
-                now_ts=now_ts,
+                now_ts=self.clock.now_ts(),
             )
             for gi in guardian_intents:
                 ev = events_by_id_snap.get(gi.event_id)
@@ -1234,6 +1516,13 @@ class TradingCoordinator:
 
         outcomes: list[ExecutionOutcome] = []
         for intent, ev, truth, timer_key in intents:
+            live_tick = self.book_hub.get_tick_size(intent.token_id)
+            if live_tick is not None and live_tick > _ZERO and live_tick != intent.tick_size:
+                intent = replace(
+                    intent,
+                    tick_size=live_tick,
+                    limit_price=quantize_price_to_tick(intent.limit_price, live_tick),
+                )
             ai_assess = self._get_ai_assessment(
                 intent.city, target_date=ev.target_date, now_ts=now_ts
             )
@@ -1408,9 +1697,10 @@ class TradingCoordinator:
 
         settings = self.runtime_store.settings
         now_ts = self.clock.now_ts()
-        fill_p = quantize_price_to_tick(top.best_ask, market.tick_size)
+        tick_size = self._effective_tick_size(token_id, market.tick_size)
+        fill_p = quantize_price_to_tick(top.best_ask, tick_size)
         cap_p = min(
-            quantize_price_to_tick(fill_p + settings.max_slippage, market.tick_size),
+            quantize_price_to_tick(fill_p + settings.max_slippage, tick_size),
             Decimal("0.999"),
         )
         shares = quantize_shares(amount_usdc, fill_p)
@@ -1435,7 +1725,7 @@ class TradingCoordinator:
             limit_price=cap_p,
             amount_usdc=amount_usdc.quantize(Decimal("0.01")),
             shares=shares,
-            tick_size=market.tick_size,
+            tick_size=tick_size,
             min_order_size=market.min_order_size,
             neg_risk=ev.neg_risk,
             post_only=False,
@@ -1488,7 +1778,8 @@ class TradingCoordinator:
             if ev is not None
             else None
         )
-        tick_size = market.tick_size if market is not None else pos.tick_size
+        fallback_tick = market.tick_size if market is not None else pos.tick_size
+        tick_size = self._effective_tick_size(pos.token_id, fallback_tick)
         min_order_size = market.min_order_size if market is not None else pos.min_order_size
 
         now_ts = self.clock.now_ts()
@@ -1593,6 +1884,17 @@ class TradingCoordinator:
             except Exception as e:
                 logger.warning(f"[StrategyLoop] Error: {e}")
             await asyncio.sleep(self.runtime_store.settings.scan_interval_seconds)
+
+    async def _fast_rebound_loop(self) -> None:
+        while True:
+            try:
+                due = self.fast_engine.poll_due_rebounds(self.clock.now_ts())
+                self._dispatch_fast_intents(due)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"[FastReboundLoop] Error: {e}")
+            await asyncio.sleep(0.1)
 
     async def _reconcile_loop(self) -> None:
         while True:

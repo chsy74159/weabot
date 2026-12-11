@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -818,10 +817,6 @@ async def test_p1_18d_fast_reaction_reconnect_future_date_shares_category_and_re
         HourlyForecastPoint(ts=int(datetime(2026, 8, 10, 16, 0, tzinfo=tz).timestamp()), temp_c=Decimal("33.2")),
     ]
     summary = build_city_weather_summary(station=st, forecast=fc, target_date=date(2026, 8, 10), now_ts=t0)
-    emitted: list = []
-
-    async def _cb(intent):
-        emitted.append(intent)
 
     hub2 = OrderBookHub()
     for m in ev_today.markets:
@@ -844,7 +839,6 @@ async def test_p1_18d_fast_reaction_reconnect_future_date_shares_category_and_re
         order_shares=Decimal("20"),
     )
     engine2 = FastReactionEngine(book_hub=hub2)
-    engine2.set_intent_callback(_cb)
     engine2.sync_context(
         events=[ev_today],
         summaries_by_event={ev_today.event_id: summary},
@@ -857,9 +851,9 @@ async def test_p1_18d_fast_reaction_reconnect_future_date_shares_category_and_re
         [(Decimal("0.35"), Decimal("50"))], [(Decimal("0.36"), Decimal("50"))], ts=t0 + 0.2
     )
     engine2.on_ws_book_tick("y33", t0 + 0.2)
-    assert len(engine2._rebound_tasks) == 1
+    assert len(engine2._pending_rebounds) == 1
 
-    # Disable fast_reaction during rebound sleep -> must NOT emit!
+    # Disable fast_reaction during rebound confirm -> clears pending rebounds and must NOT emit!
     engine2.sync_context(
         events=[ev_today],
         summaries_by_event={ev_today.event_id: summary},
@@ -867,9 +861,8 @@ async def test_p1_18d_fast_reaction_reconnect_future_date_shares_category_and_re
         settings=RuntimeSettings(fast_reaction_enabled=False),
         now_ts=t0 + 0.21,
     )
-    await asyncio.sleep(0.1)
-    assert emitted == []
-    assert len(engine2._rebound_tasks) == 0
+    assert engine2.poll_due_rebounds(t0 + 0.3) == []
+    assert len(engine2._pending_rebounds) == 0
 
     # Also verify rebound aborts if target.active_market changes during wait, and succeeds with shares mode when unchanged
     hub3 = OrderBookHub()
@@ -878,13 +871,7 @@ async def test_p1_18d_fast_reaction_reconnect_future_date_shares_category_and_re
     hub3.get_or_create("y33").apply_snapshot(
         [(Decimal("0.85"), Decimal("50"))], [(Decimal("0.86"), Decimal("50"))], ts=t0
     )
-    emitted3: list = []
-
-    async def _cb3(intent):
-        emitted3.append(intent)
-
     engine3 = FastReactionEngine(book_hub=hub3)
-    engine3.set_intent_callback(_cb3)
     engine3.sync_context(
         events=[ev_today],
         summaries_by_event={ev_today.event_id: summary},
@@ -897,7 +884,7 @@ async def test_p1_18d_fast_reaction_reconnect_future_date_shares_category_and_re
         [(Decimal("0.35"), Decimal("50"))], [(Decimal("0.36"), Decimal("50"))], ts=t0 + 0.2
     )
     engine3.on_ws_book_tick("y33", t0 + 0.2)
-    await asyncio.sleep(0.1)
+    emitted3 = engine3.poll_due_rebounds(t0 + 0.3)
     assert len(emitted3) == 1
     assert emitted3[0].shares == Decimal("20.00")
     assert emitted3[0].amount_usdc == Decimal("7.20")
@@ -909,13 +896,7 @@ async def test_p1_18d_fast_reaction_reconnect_future_date_shares_category_and_re
     hub4.get_or_create("y33").apply_snapshot(
         [(Decimal("0.85"), Decimal("50"))], [(Decimal("0.86"), Decimal("50"))], ts=t0
     )
-    emitted4: list = []
-
-    async def _cb4(intent):
-        emitted4.append(intent)
-
     engine4 = FastReactionEngine(book_hub=hub4)
-    engine4.set_intent_callback(_cb4)
     engine4.sync_context(
         events=[ev_today],
         summaries_by_event={ev_today.event_id: summary},
@@ -929,5 +910,4 @@ async def test_p1_18d_fast_reaction_reconnect_future_date_shares_category_and_re
     )
     engine4.on_ws_book_tick("y33", t0 + 0.2)
     engine4._targets["ev_sh"].active_index = 1
-    await asyncio.sleep(0.1)
-    assert emitted4 == []
+    assert engine4.poll_due_rebounds(t0 + 0.3) == []

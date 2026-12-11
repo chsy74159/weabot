@@ -92,15 +92,25 @@ class StrategyConfig(BaseModel):
         default=Decimal("0.99"), gt=Decimal("0"), le=Decimal("1")
     )
     fast_timeout_release_seconds: int = Field(default=300, ge=5, le=86400)
-    flash_window_seconds: float = Field(default=1.0, ge=0.2, le=30.0)
+    flash_window_seconds: float = Field(default=1.0, ge=0.2, le=600.0)
     flash_drop_threshold: Decimal = Field(
-        default=Decimal("0.50"), gt=Decimal("0.02"), lt=Decimal("0.95")
+        default=Decimal("0.50"), ge=Decimal("0.01"), lt=Decimal("0.95")
     )
     flash_target_side: FlashTargetSide = "BUY_NO"
     fast_no_max_price: Decimal = Field(default=Decimal("0.40"), gt=Decimal("0"), lt=Decimal("1"))
     fast_yes_min_price: Decimal = Field(default=Decimal("0.15"), gt=Decimal("0"), lt=Decimal("1"))
     fast_yes_max_price: Decimal = Field(default=Decimal("0.45"), gt=Decimal("0"), lt=Decimal("1"))
     rebound_confirm_seconds: float = Field(default=1.0, ge=0.0, le=30.0)
+    rebound_min_rise: Decimal = Field(default=Decimal("0"), ge=Decimal("0"), lt=Decimal("0.90"))
+    rebound_watch_timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
+    rebound_max_spread: Decimal = Field(default=Decimal("0"), ge=Decimal("0"), lt=Decimal("1"))
+    rebound_min_bid_depth_usdc: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    rebound_rival_max_bid: Decimal = Field(default=Decimal("0"), ge=Decimal("0"), lt=Decimal("1"))
+    rebound_require_fresh_metar: bool = False
+    rebound_upper_temp_buffer_c: Decimal = Field(
+        default=Decimal("0"), ge=Decimal("0"), le=Decimal("5")
+    )
+    rebound_allow_post_peak_in_bucket: bool = False
     safety_weather_check: bool = True
     safety_peak_time_check: bool = True
     safety_temp_gap: Decimal = Field(default=Decimal("1.0"), ge=Decimal("0"), le=Decimal("10"))
@@ -189,13 +199,23 @@ class StrategyUpdate(BaseModel):
     fast_trigger_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     fast_max_price_release: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("1"))
     fast_timeout_release_seconds: int | None = Field(default=None, ge=5, le=86400)
-    flash_window_seconds: float | None = Field(default=None, ge=0.2, le=30.0)
-    flash_drop_threshold: Decimal | None = Field(default=None, gt=Decimal("0.02"), lt=Decimal("0.95"))
+    flash_window_seconds: float | None = Field(default=None, ge=0.2, le=600.0)
+    flash_drop_threshold: Decimal | None = Field(default=None, ge=Decimal("0.01"), lt=Decimal("0.95"))
     flash_target_side: FlashTargetSide | None = None
     fast_no_max_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     fast_yes_min_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     fast_yes_max_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     rebound_confirm_seconds: float | None = Field(default=None, ge=0.0, le=30.0)
+    rebound_min_rise: Decimal | None = Field(default=None, ge=Decimal("0"), lt=Decimal("0.90"))
+    rebound_watch_timeout_seconds: float | None = Field(default=None, ge=1.0, le=600.0)
+    rebound_max_spread: Decimal | None = Field(default=None, ge=Decimal("0"), lt=Decimal("1"))
+    rebound_min_bid_depth_usdc: Decimal | None = Field(default=None, ge=Decimal("0"))
+    rebound_rival_max_bid: Decimal | None = Field(default=None, ge=Decimal("0"), lt=Decimal("1"))
+    rebound_require_fresh_metar: bool | None = None
+    rebound_upper_temp_buffer_c: Decimal | None = Field(
+        default=None, ge=Decimal("0"), le=Decimal("5")
+    )
+    rebound_allow_post_peak_in_bucket: bool | None = None
     safety_weather_check: bool | None = None
     safety_peak_time_check: bool | None = None
     safety_temp_gap: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("10"))

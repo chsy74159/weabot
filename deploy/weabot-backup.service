@@ -12,4 +12,4 @@ UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict
 PrivateTmp=true
-ReadWritePaths=/opt/weabot/backups
+ReadWritePaths=/opt/weabot/backups /opt/weabot/data
