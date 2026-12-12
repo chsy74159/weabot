@@ -124,6 +124,7 @@ export interface PositionRecord {
   unrealized_pnl_usdc?: string;
   status: string;
   strategy_id: string;
+  strategy_name?: string;
   opened_ts: number;
 }
 
@@ -131,6 +132,7 @@ export interface OrderRecord {
   order_id: string;
   clob_order_id: string | null;
   strategy_id: string;
+  strategy_name?: string;
   strategy_type: string;
   city: string;
   station_local_date: string;
@@ -166,6 +168,8 @@ export interface FillRecord {
   filled_ts?: number;
   city?: string;
   bucket_label?: string;
+  strategy_id?: string;
+  strategy_name?: string;
   strategy_type?: string;
   station_local_date?: string;
 }

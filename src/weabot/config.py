@@ -294,6 +294,9 @@ SustainTimerMode = Literal["debounce_8s", "duty_cycle"]
 class RuntimeSettings(BaseModel):
     """Operator runtime settings persisted in data/runtime_config.json."""
 
+    # Persisted bot run state (auto-restored on clean restart; never mutated via PUT /api/settings)
+    bot_running: bool = False
+
     # General trading & caps (aligned with original Weatherbot defaults)
     allow_multi_strategy_same_side: bool = False
     default_city_daily_cap_usdc: Decimal = Field(default=Decimal("50"), ge=Decimal("1"))

@@ -180,6 +180,7 @@ def evaluate_position_guardian(
                 idempotency_key=f"guardian:{pos.position_id}:{kind_tag}:{slot}",
                 strategy_id="position_guardian",
                 strategy_type=kind_tag.lower(),
+                strategy_name="持仓守护 (止损)" if is_stop_loss else "持仓守护 (回流)",
                 city=pos.city,
                 station_local_date=pos.station_local_date,
                 event_id=pos.event_id,

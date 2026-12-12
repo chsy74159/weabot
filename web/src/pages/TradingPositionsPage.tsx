@@ -234,8 +234,18 @@ export const TradingPositionsPage: React.FC<TradingPositionsPageProps> = ({
                     )}
                   </div>
                   <div className="flex items-center justify-between pt-1.5 border-t border-slate-800">
-                    <span className="text-[11px] text-slate-500 truncate max-w-[160px]">
-                      {o.strategy_id}
+                    <span
+                      className="text-[11px] text-slate-400 truncate max-w-[180px]"
+                      title={[
+                        o.strategy_name && o.strategy_name !== o.strategy_id
+                          ? `${o.strategy_name} (${o.strategy_id})`
+                          : o.strategy_id,
+                        o.reason,
+                      ]
+                        .filter(Boolean)
+                        .join('\n')}
+                    >
+                      {o.strategy_name || o.strategy_id}
                     </span>
                     <button
                       onClick={() =>
@@ -320,6 +330,17 @@ export const TradingPositionsPage: React.FC<TradingPositionsPageProps> = ({
                         <span>均价: {p.avg_entry_price}</span>
                         <span>现价: {p.mark_price ?? '-'}</span>
                         <span>市值: ${p.market_value_usdc ?? '-'}</span>
+                      </div>
+
+                      <div
+                        className="text-[11px] text-slate-400 truncate"
+                        title={
+                          p.strategy_name && p.strategy_name !== p.strategy_id
+                            ? `${p.strategy_name} (${p.strategy_id})`
+                            : p.strategy_id
+                        }
+                      >
+                        策略: {p.strategy_name || p.strategy_id}
                       </div>
 
                       <div className="flex items-center justify-between pt-1.5 border-t border-slate-800">
@@ -436,8 +457,18 @@ export const TradingPositionsPage: React.FC<TradingPositionsPageProps> = ({
                       </span>
                     </td>
                     <td className="px-2.5 py-2 text-slate-300">{o.order_kind}</td>
-                    <td className="px-2.5 py-2 font-sans text-slate-300 max-w-[130px] truncate" title={o.reason}>
-                      {o.strategy_id}
+                    <td
+                      className="px-2.5 py-2 font-sans text-slate-200 max-w-[180px] truncate"
+                      title={[
+                        o.strategy_name && o.strategy_name !== o.strategy_id
+                          ? `${o.strategy_name} (${o.strategy_id})`
+                          : o.strategy_id,
+                        o.reason,
+                      ]
+                        .filter(Boolean)
+                        .join('\n')}
+                    >
+                      {o.strategy_name || o.strategy_id}
                     </td>
                     <td className="px-2.5 py-2 text-slate-300">{o.limit_price}</td>
                     <td className="px-2.5 py-2 text-emerald-300">

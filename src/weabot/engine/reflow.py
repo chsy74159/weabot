@@ -168,6 +168,7 @@ class ReflowEngine:
                         idempotency_key=f"reflow:{pos.position_id}:{slot}",
                         strategy_id="capital_reflow",
                         strategy_type="reflow",
+                        strategy_name="资金回流",
                         city=pos.city,
                         station_local_date=pos.station_local_date,
                         event_id=pos.event_id,

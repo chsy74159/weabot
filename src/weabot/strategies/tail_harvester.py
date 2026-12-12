@@ -475,6 +475,7 @@ def evaluate_tail_harvester(
                 idempotency_key=f"{strategy.id}:{m.yes_token_id}:BUY:{bucket_slot}",
                 strategy_id=strategy.id,
                 strategy_type=strategy.strategy_type,
+                strategy_name=strategy.name,
                 city=station.city,
                 station_local_date=event.target_date.isoformat(),
                 event_id=event.event_id,

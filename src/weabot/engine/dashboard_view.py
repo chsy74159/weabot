@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -33,6 +34,99 @@ if TYPE_CHECKING:
 logger = logging.getLogger("DashboardViewBuilder")
 _ZERO = Decimal("0")
 
+BUILTIN_STRATEGY_NAMES: dict[str, str] = {
+    "manual_buy": "手动买入",
+    "manual_close": "手动平仓",
+    "capital_reflow": "资金回流",
+    "position_guardian": "持仓守护",
+}
+
+
+def _extract_metadata_strategy_name(metadata_raw: Any) -> str:
+    if not metadata_raw:
+        return ""
+    if isinstance(metadata_raw, dict):
+        val = metadata_raw.get("strategy_name")
+        return str(val).strip() if val else ""
+    if isinstance(metadata_raw, str):
+        try:
+            parsed = json.loads(metadata_raw)
+        except (ValueError, TypeError):
+            return ""
+        if isinstance(parsed, dict):
+            val = parsed.get("strategy_name")
+            return str(val).strip() if val else ""
+    return ""
+
+
+def build_strategy_name_map(
+    strategies: list[StrategyConfig],
+    orders: list[dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    names: dict[str, str] = {}
+    if orders:
+        for o in orders:
+            sid = str(o.get("strategy_id") or "").strip()
+            if sid and sid not in names:
+                snap = _extract_metadata_strategy_name(o.get("metadata_json"))
+                if snap:
+                    names[sid] = snap
+    for s in strategies:
+        names[s.id] = s.name
+    return names
+
+
+def resolve_strategy_name(
+    record: dict[str, Any],
+    strategy_names: dict[str, str],
+) -> str:
+    explicit = str(record.get("strategy_name") or "").strip()
+    if explicit:
+        return explicit
+    snap = _extract_metadata_strategy_name(
+        record.get("metadata_json") or record.get("order_metadata_json")
+    )
+    if snap:
+        return snap
+    strategy_id = str(record.get("strategy_id") or "").strip()
+    if strategy_id in strategy_names:
+        return strategy_names[strategy_id]
+    if strategy_id == "position_guardian":
+        stype = str(record.get("strategy_type") or "").lower()
+        if stype == "stoploss":
+            return "持仓守护 (止损)"
+        if stype == "reflow":
+            return "持仓守护 (回流)"
+        return BUILTIN_STRATEGY_NAMES["position_guardian"]
+    if strategy_id in BUILTIN_STRATEGY_NAMES:
+        return BUILTIN_STRATEGY_NAMES[strategy_id]
+    return strategy_id
+
+
+def enrich_orders_with_strategy_name(
+    orders: list[dict[str, Any]],
+    strategy_names: dict[str, str],
+) -> list[dict[str, Any]]:
+    enriched: list[dict[str, Any]] = []
+    for o in orders:
+        item = dict(o)
+        item["strategy_name"] = resolve_strategy_name(o, strategy_names)
+        enriched.append(item)
+    return enriched
+
+
+def enrich_fills_with_strategy_name(
+    fills: list[dict[str, Any]],
+    strategy_names: dict[str, str],
+) -> list[dict[str, Any]]:
+    enriched: list[dict[str, Any]] = []
+    for f in fills:
+        item = dict(f)
+        item["strategy_name"] = resolve_strategy_name(f, strategy_names)
+        item.pop("order_metadata_json", None)
+        enriched.append(item)
+    return enriched
+
 
 class DashboardViewBuilder:
     """Builds dashboard snapshots, market/station views, and log exports from coordinator state."""
@@ -44,6 +138,12 @@ class DashboardViewBuilder:
         """Render recent ring-buffer logs and recent ledger orders as plain text."""
         logs = get_log_ring_buffer().recent(300)
         orders = await self._c.ledger.list_orders(limit=150)
+        try:
+            strategies = await self._c.strategy_store.list_all()
+        except Exception:
+            strategies = []
+        strategy_names = build_strategy_name_map(strategies, orders)
+        enriched_orders = enrich_orders_with_strategy_name(orders, strategy_names)
         lines = [
             f"# Weabot 2.0 日志与交易导出 ({datetime.now(timezone.utc).isoformat()})",
             "",
@@ -57,12 +157,40 @@ class DashboardViewBuilder:
                 f"[{ts_str}] [{entry['level']}] [{entry.get('logger', 'Weabot')}] {entry['message']}"
             )
         lines.extend(["", "=== 最近订单记录 ==="])
-        for o in orders:
+        for o in enriched_orders:
+            strat_label = o.get("strategy_name") or o.get("strategy_id") or "-"
             lines.append(
                 f"{o['order_id']} | {o['city']} {o['bucket_label']} | {o['side']} {o['outcome']} "
-                f"| {o['order_kind']} | {o['amount_usdc']}U @{o['limit_price']} | state={o['state']}"
+                f"| {o['order_kind']} | {strat_label} | {o['amount_usdc']}U @{o['limit_price']} | state={o['state']}"
             )
         return "\n".join(lines) + "\n"
+
+    async def list_enriched_orders(self, *, limit: int = 150) -> list[dict[str, Any]]:
+        orders = await self._c.ledger.list_orders(limit=limit)
+        try:
+            strategies = await self._c.strategy_store.list_all()
+        except Exception:
+            strategies = []
+        strategy_names = build_strategy_name_map(strategies, orders)
+        return enrich_orders_with_strategy_name(orders, strategy_names)
+
+    async def list_enriched_positions_and_fills(
+        self, *, limit: int = 200
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        positions = await self._c.ledger.list_positions(limit=limit)
+        fills = await self._c.ledger.list_fills(limit=limit)
+        orders = await self._c.ledger.list_orders(limit=limit)
+        try:
+            strategies = await self._c.strategy_store.list_all()
+        except Exception:
+            strategies = []
+        strategy_names = build_strategy_name_map(strategies, orders)
+        enriched_pos = [
+            {**p, "strategy_name": resolve_strategy_name(p, strategy_names)}
+            for p in positions
+        ]
+        enriched_fills = enrich_fills_with_strategy_name(fills, strategy_names)
+        return enriched_pos, enriched_fills
 
     async def get_dashboard_snapshot(self) -> dict[str, Any]:
         """Build the full dashboard JSON payload for HTTP and WebSocket consumers."""
@@ -87,8 +215,14 @@ class DashboardViewBuilder:
         all_orders = await c.ledger.list_orders(limit=150)
         fills = await c.ledger.list_fills(limit=100)
         strategies = await c.strategy_store.list_all()
+        strategy_names = build_strategy_name_map(strategies, all_orders)
 
-        enriched_pos, position_value, unrealized_total = self._enrich_positions(positions)
+        enriched_pos, position_value, unrealized_total = self._enrich_positions(
+            positions, strategy_names=strategy_names
+        )
+        enriched_open_orders = enrich_orders_with_strategy_name(open_orders, strategy_names)
+        enriched_recent_orders = enrich_orders_with_strategy_name(all_orders[:80], strategy_names)
+        enriched_fills = enrich_fills_with_strategy_name(fills, strategy_names)
         today_spend, today_trades = await self._compute_today_summary(
             now_ts=now_ts, all_orders=all_orders
         )
@@ -158,9 +292,9 @@ class DashboardViewBuilder:
             "markets": self.get_markets_view(),
             "candidates": [self._serialize_candidate(cand) for cand in c._candidates[:60]],
             "positions": enriched_pos,
-            "open_orders": open_orders,
-            "recent_orders": all_orders[:80],
-            "recent_fills": fills,
+            "open_orders": enriched_open_orders,
+            "recent_orders": enriched_recent_orders,
+            "recent_fills": enriched_fills,
             "logs": get_log_ring_buffer().recent(120),
         }
 
@@ -217,13 +351,17 @@ class DashboardViewBuilder:
         }
 
     def _enrich_positions(
-        self, positions: list[dict[str, Any]]
+        self,
+        positions: list[dict[str, Any]],
+        strategy_names: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], Decimal, Decimal]:
         enriched_pos: list[dict[str, Any]] = []
         unrealized_total = _ZERO
         position_value = _ZERO
+        name_map = strategy_names or {}
         for p in positions:
             item = dict(p)
+            item["strategy_name"] = resolve_strategy_name(p, name_map)
             if p["status"] == "OPEN":
                 top = self._c.book_hub.top_of_book(p["token_id"])
                 mark = (

@@ -129,7 +129,7 @@ def create_app(
             active_ws_sockets.discard(ws)
 
     def _on_before_restart() -> None:
-        coordinator.stop_bot()
+        coordinator.stop_bot(persist=False)
         loop = event_loop_ref[0]
         if loop is not None and loop.is_running():
             try:
@@ -159,7 +159,7 @@ def create_app(
             except LedgerCorruptionError as e:
                 coordinator.emergency_halted = True
                 coordinator.emergency_reason = str(e)
-                coordinator.bot_running = False
+                coordinator.stop_bot(persist=True)
         try:
             yield
         finally:
@@ -578,7 +578,7 @@ def create_app(
 
     @app.get("/api/orders", dependencies=[Depends(_auth_dep)])
     async def list_orders(limit: int = Query(default=150, ge=1, le=500)) -> dict[str, Any]:
-        orders = await coordinator.ledger.list_orders(limit=limit)
+        orders = await coordinator.list_enriched_orders(limit=limit)
         return {"orders": orders}
 
     @app.post("/api/orders/{order_id}/cancel", dependencies=[Depends(_auth_dep)])
@@ -602,8 +602,7 @@ def create_app(
 
     @app.get("/api/positions", dependencies=[Depends(_auth_dep)])
     async def list_positions() -> dict[str, Any]:
-        positions = await coordinator.ledger.list_positions(limit=200)
-        fills = await coordinator.ledger.list_fills(limit=200)
+        positions, fills = await coordinator.list_enriched_positions_and_fills(limit=200)
         return {"positions": positions, "fills": fills}
 
     @app.post("/api/positions/{position_id}/close", dependencies=[Depends(_auth_dep)])

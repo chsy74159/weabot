@@ -384,11 +384,25 @@ class TradingCoordinator:
             self.emergency_halted = True
             self.emergency_reason = str(e)
             self.bot_running = False
+            self._persist_bot_running(False)
             logger.critical(f"[Fail-Closed] {e}")
             get_log_ring_buffer().add_event("ERROR", f"[Fail-Closed] {e}", logger_name="Coordinator")
             self._started = True
             self._tasks = [asyncio.create_task(self._broadcast_loop())]
             return
+
+        if self.runtime_store.settings.bot_running:
+            if self.signer.is_ready and not self.emergency_halted:
+                self.bot_running = True
+                logger.info("[Startup] 检测到持久化运行状态，已自动恢复实盘自动交易策略")
+                get_log_ring_buffer().add_event(
+                    "INFO", "检测到重启前处于运行状态，已自动恢复实盘自动交易策略"
+                )
+            else:
+                self.bot_running = False
+                logger.warning(
+                    "[Startup] 持久化状态为运行中，但当前签名器未就绪或处于紧急熔断状态，已保持暂停"
+                )
 
         self._started = True
         await self.clob_ws.start()
@@ -428,6 +442,13 @@ class TradingCoordinator:
         await self.strategy_store.close()
         self._started = False
 
+    def _persist_bot_running(self, running: bool) -> None:
+        try:
+            if self.runtime_store.settings.bot_running != running:
+                self.runtime_store.update({"bot_running": running})
+        except Exception as exc:
+            logger.warning(f"[Coordinator] 持久化 bot_running={running} 失败: {exc}")
+
     def start_bot(self, *, clear_emergency_halt: bool = False) -> tuple[bool, str]:
         if not self.signer.is_ready:
             return (
@@ -443,17 +464,21 @@ class TradingCoordinator:
                 "WARNING", "操作员已解除紧急熔断并恢复交易", logger_name="Audit"
             )
         self.bot_running = True
+        self._persist_bot_running(True)
         get_log_ring_buffer().add_event("INFO", "实盘自动交易策略已启动")
         return True, "策略已启动"
 
-    def stop_bot(self) -> None:
+    def stop_bot(self, *, persist: bool = True) -> None:
         self.bot_running = False
+        if persist:
+            self._persist_bot_running(False)
         get_log_ring_buffer().add_event("INFO", "实盘自动交易策略已暂停")
 
     async def trigger_emergency_halt(self, reason: str = "操作员手动触发紧急熔断") -> int:
         self.bot_running = False
         self.emergency_halted = True
         self.emergency_reason = reason
+        self._persist_bot_running(False)
         cancelled = await self.oms.cancel_all_orders(fee_map=self._fee_map)
         remote_note = (
             f"已撤销 {cancelled} 笔活跃挂单"
@@ -1232,6 +1257,7 @@ class TradingCoordinator:
                                 idempotency_key=f"{strat.id}:{token_id}:REPRICE:{int(now_ts)}",
                                 strategy_id=strat.id,
                                 strategy_type=strat.strategy_type,
+                                strategy_name=strat.name,
                                 city=fresh["city"],
                                 station_local_date=fresh["station_local_date"],
                                 event_id=ev.event_id,
@@ -1710,6 +1736,7 @@ class TradingCoordinator:
             idempotency_key=f"manual_buy:{token_id}:{int(now_ts * 10)}",
             strategy_id="manual_buy",
             strategy_type="manual_buy",
+            strategy_name="手动买入",
             city=city,
             station_local_date=ev.target_date.isoformat(),
             event_id=ev.event_id,
@@ -1790,6 +1817,7 @@ class TradingCoordinator:
             idempotency_key=f"manual_close:{pos.position_id}:{int(now_ts * 10)}",
             strategy_id="manual_close",
             strategy_type="manual_close",
+            strategy_name="手动平仓",
             city=pos.city,
             station_local_date=pos.station_local_date,
             event_id=pos.event_id,
@@ -1938,6 +1966,14 @@ class TradingCoordinator:
 
     async def get_dashboard_snapshot(self) -> dict[str, Any]:
         return await self._view_builder.get_dashboard_snapshot()
+
+    async def list_enriched_orders(self, *, limit: int = 150) -> list[dict[str, Any]]:
+        return await self._view_builder.list_enriched_orders(limit=limit)
+
+    async def list_enriched_positions_and_fills(
+        self, *, limit: int = 200
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        return await self._view_builder.list_enriched_positions_and_fills(limit=limit)
 
     def get_markets_view(self) -> list[dict[str, Any]]:
         return self._view_builder.get_markets_view()

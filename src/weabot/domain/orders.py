@@ -125,3 +125,4 @@ class OrderIntent:
     position_id: str | None = None
     created_ts: float = 0.0
     metadata: dict[str, str] = field(default_factory=dict)
+    strategy_name: str = ""

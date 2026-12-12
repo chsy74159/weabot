@@ -368,7 +368,8 @@ class AsyncLedger:
         conn = self._require_read_conn()
         async with conn.execute(
             """
-            SELECT f.*, o.city, o.bucket_label, o.outcome, o.strategy_type, o.station_local_date
+            SELECT f.*, o.city, o.bucket_label, o.outcome, o.strategy_id, o.strategy_type,
+                   o.metadata_json AS order_metadata_json, o.station_local_date
             FROM fills f
             JOIN orders o ON f.order_id = o.order_id
             ORDER BY f.ts DESC
@@ -623,6 +624,10 @@ class AsyncLedger:
                         )
                     reserved_for_order = _ZERO
 
+                metadata_payload = dict(intent.metadata)
+                if intent.strategy_name and not metadata_payload.get("strategy_name"):
+                    metadata_payload["strategy_name"] = intent.strategy_name
+
                 await conn.execute(
                     """
                     INSERT INTO orders (
@@ -668,7 +673,7 @@ class AsyncLedger:
                         intent.reason,
                         _s(intent.tick_size),
                         _s(intent.min_order_size),
-                        json.dumps(intent.metadata),
+                        json.dumps(metadata_payload, ensure_ascii=False),
                         ts,
                         ts,
                     ),

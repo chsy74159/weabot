@@ -175,6 +175,14 @@ install -m 644 "${WEABOT_DIR}/deploy/weabot-backup.timer" /etc/systemd/system/we
 systemctl daemon-reload
 systemctl enable weabot.service weabot-backup.timer
 
+if [[ -d /etc/needrestart/conf.d ]]; then
+  cat > "${TMP_DIR}/99-weabot.conf" <<'EOF'
+# Prevent unattended-upgrades/needrestart from automatically restarting weabot.service
+$nrconf{override_rc}{qr(^weabot\.service$)} = 0;
+EOF
+  install -m 644 "${TMP_DIR}/99-weabot.conf" /etc/needrestart/conf.d/99-weabot.conf
+fi
+
 echo "=== [9/9] Configuring Caddy & UFW firewall ==="
 if [[ -n "${WEABOT_DOMAIN}" ]]; then
   install -m 644 "${WEABOT_DIR}/deploy/Caddyfile" /etc/caddy/Caddyfile

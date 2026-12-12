@@ -108,6 +108,7 @@ class FlashDislocationEvaluator:
             idempotency_key=f"{strategy.id}:{token_id}:{key_tag}:{slot}",
             strategy_id=strategy.id,
             strategy_type=strategy.strategy_type,
+            strategy_name=strategy.name,
             city=city,
             station_local_date=target_date_str,
             event_id=event.event_id,

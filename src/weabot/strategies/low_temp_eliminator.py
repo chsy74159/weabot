@@ -289,6 +289,7 @@ def evaluate_low_temp_eliminator(
             idempotency_key=f"{strategy.id}:{elim_market.no_token_id}:BUY:{slot}",
             strategy_id=strategy.id,
             strategy_type=strategy.strategy_type,
+            strategy_name=strategy.name,
             city=station.city,
             station_local_date=event.target_date.isoformat(),
             event_id=event.event_id,
