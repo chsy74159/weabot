@@ -403,16 +403,46 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
               />
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">单笔金额 (USDC)</label>
-              <input
-                type="number"
-                step="1"
-                min="1"
-                value={form.order_amount_usdc}
-                onChange={(e) => setForm({ ...form, order_amount_usdc: e.target.value })}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-              />
+              <label className="block text-slate-400 mb-1">下单量模式</label>
+              <select
+                value={form.order_size_mode}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    order_size_mode: e.target.value as 'usdc' | 'shares',
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              >
+                <option value="usdc">按固定金额 (USDC)</option>
+                <option value="shares">按固定份额 (Shares)</option>
+              </select>
             </div>
+            {form.order_size_mode === 'usdc' ? (
+              <div>
+                <label className="block text-slate-400 mb-1">单笔金额 (USDC)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="1"
+                  value={form.order_amount_usdc}
+                  onChange={(e) => setForm({ ...form, order_amount_usdc: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                />
+              </div>
+            ) : (
+              <div>
+                <label className="block text-slate-400 mb-1">单笔份额 (Shares · 最小5股)</label>
+                <input
+                  type="number"
+                  step="1"
+                  min="1"
+                  value={form.order_shares}
+                  onChange={(e) => setForm({ ...form, order_shares: e.target.value })}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                />
+              </div>
+            )}
             <div>
               <label className="block text-slate-400 mb-1">超时退订时间 (秒)</label>
               <input
@@ -423,6 +453,22 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                 }
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
               />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">市价成交方式</label>
+              <select
+                value={form.taker_order_type}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    taker_order_type: e.target.value as 'IOC' | 'FOK',
+                  })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              >
+                <option value="IOC">IOC (部分成交，余单立撤)</option>
+                <option value="FOK">FOK (全部成交，否则取消)</option>
+              </select>
             </div>
           </div>
 
@@ -670,7 +716,11 @@ export const FastReactionPage: React.FC<FastReactionPageProps> = ({
                   <span>
                     {s.flash_window_seconds}s 跌 &gt;={s.flash_drop_threshold}
                   </span>
-                  <span>金额 ${s.order_amount_usdc}</span>
+                  <span>
+                    {s.order_size_mode === 'shares'
+                      ? `份额 ${s.order_shares} 股`
+                      : `金额 $${s.order_amount_usdc}`}
+                  </span>
                 </div>
                 {(s.flash_target_side === 'BUY_YES' || s.flash_target_side === 'BOTH') &&
                   Number(s.rebound_min_rise ?? 0) > 0 && (
