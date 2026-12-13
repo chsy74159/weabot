@@ -71,6 +71,7 @@ from .risk_gate import PreTradeRiskGate
 
 logger = logging.getLogger("TradingCoordinator")
 _ZERO = Decimal("0")
+_GUARDIAN_BOOK_REFRESH_LEAD_SECONDS = 10.0
 
 
 class TradingCoordinator:
@@ -899,6 +900,9 @@ class TradingCoordinator:
         """REST-refresh stale/missing orderbooks for open positions before PositionGuardian runs."""
         stale_tokens: set[str] = set()
         active_positions: list[tuple[Any, WeatherEventSpec, Any]] = []
+        refresh_age_threshold = max(
+            0.0, GUARDIAN_MAX_BOOK_AGE_SECONDS - _GUARDIAN_BOOK_REFRESH_LEAD_SECONDS
+        )
 
         for pos in positions:
             ev = events_by_id.get(pos.event_id)
@@ -913,7 +917,7 @@ class TradingCoordinator:
             if (
                 top is None
                 or top.best_bid is None
-                or (top.updated_ts > 0 and (now_ts - top.updated_ts) > GUARDIAN_MAX_BOOK_AGE_SECONDS)
+                or (top.updated_ts > 0 and (now_ts - top.updated_ts) > refresh_age_threshold)
             ):
                 stale_tokens.add(pos.token_id)
                 if pos.counter_token_id:
@@ -933,7 +937,7 @@ class TradingCoordinator:
                     if (
                         other_top is not None
                         and other_top.updated_ts > 0
-                        and (now_ts - other_top.updated_ts) > GUARDIAN_MAX_BOOK_AGE_SECONDS
+                        and (now_ts - other_top.updated_ts) > refresh_age_threshold
                     ):
                         stale_tokens.add(other_m.yes_token_id)
                         if other_m.no_token_id:

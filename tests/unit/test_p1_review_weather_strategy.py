@@ -357,7 +357,9 @@ def test_p1_12_position_guardian_lock_win_exemption_and_freshness_guards() -> No
 
     hub = OrderBookHub()
     hub.register_pair("y35", "n35")
-    hub.get_or_create("y35").apply_snapshot([(Decimal("0.20"), Decimal("50"))], [], ts=now_ts)
+    hub.get_or_create("y35").apply_snapshot(
+        [(Decimal("0.20"), Decimal("50"))], [(Decimal("0.22"), Decimal("50"))], ts=now_ts
+    )
     settings = RuntimeSettings(
         guardian_enabled=True,
         reflow_enabled=True,
@@ -414,7 +416,9 @@ def test_p1_12_position_guardian_lock_win_exemption_and_freshness_guards() -> No
         opened_ts=now_ts - 600,
     )
     hub.register_pair("y33", "n33")
-    hub.get_or_create("n33").apply_snapshot([(Decimal("0.20"), Decimal("50"))], [], ts=now_ts)
+    hub.get_or_create("n33").apply_snapshot(
+        [(Decimal("0.20"), Decimal("50"))], [(Decimal("0.22"), Decimal("50"))], ts=now_ts
+    )
     assert (
         evaluate_position_guardian(
             positions=[pos_no_locked],
@@ -436,7 +440,9 @@ def test_p1_12_position_guardian_lock_win_exemption_and_freshness_guards() -> No
     )
     truth_stale_35 = build_station_daily_truth(st, [r_35_stale], target_date=day, now_ts=now_ts)
     assert truth_stale_35.is_fresh is False
-    hub.get_or_create("y35").apply_snapshot([(Decimal("0.20"), Decimal("50"))], [], ts=now_ts)
+    hub.get_or_create("y35").apply_snapshot(
+        [(Decimal("0.20"), Decimal("50"))], [(Decimal("0.22"), Decimal("50"))], ts=now_ts
+    )
     sl_when_stale_truth = evaluate_position_guardian(
         positions=[pos_yes_locked],
         events_by_id={ev.event_id: ev},
@@ -449,7 +455,9 @@ def test_p1_12_position_guardian_lock_win_exemption_and_freshness_guards() -> No
     assert sl_when_stale_truth[0].strategy_type == "stoploss"
 
     # 4. Stale book (updated_ts > 120s old) skips drawdown stop-loss
-    hub.get_or_create("y35").apply_snapshot([(Decimal("0.20"), Decimal("50"))], [], ts=now_ts - 150)
+    hub.get_or_create("y35").apply_snapshot(
+        [(Decimal("0.20"), Decimal("50"))], [(Decimal("0.22"), Decimal("50"))], ts=now_ts - 150
+    )
     assert (
         evaluate_position_guardian(
             positions=[pos_yes_locked],
@@ -599,3 +607,125 @@ async def test_p1_13_ai_sentinel_cache_key_and_payload_include_target_date(tmp_p
     assert captured_payloads[0]["target_date"] == "2026-07-10"
     assert captured_payloads[1]["target_date"] == "2026-07-11"
     assert len(sentinel._cache) == 2
+
+
+def test_guardian_drawdown_requires_best_ask_and_min_ask_depth() -> None:
+    """Drawdown stop-loss must check mirrored best_ask <= ratio_floor with ask_depth_usdc >= $5."""
+    day = date(2026, 8, 10)
+    st, ev = _make_shanghai_high_event(day)
+    tz = ZoneInfo(st.tz_name)
+    now_ts = datetime(2026, 8, 10, 15, 0, tzinfo=tz).timestamp()
+    reading_34 = build_observation_reading(
+        obs_ts=int(now_ts - 300),
+        reported_temp_c=Decimal("34"),
+        settlement_unit="C",
+        raw_metar="METAR ZSPD 100655Z 34/24",
+    )
+    truth_34 = build_station_daily_truth(st, [reading_34], target_date=day, now_ts=now_ts)
+    pos = OpenPositionView(
+        position_id="p_busan_like",
+        city="Shanghai",
+        station_local_date="2026-08-10",
+        event_id=ev.event_id,
+        condition_id="c_m2",
+        market_id="m2",
+        market_question="34°C",
+        bucket_label="34°C",
+        token_id="y34",
+        counter_token_id="n34",
+        outcome="YES",
+        shares=Decimal("5.1"),
+        avg_entry_price=Decimal("0.98"),
+        cost_basis_usdc=Decimal("5.00"),
+        neg_risk=True,
+        tick_size=Decimal("0.001"),
+        min_order_size=Decimal("5"),
+        strategy_id="s1",
+        opened_ts=now_ts - 600,
+    )
+    settings = RuntimeSettings(
+        guardian_enabled=True,
+        reflow_enabled=False,
+        stop_loss_price_ratio=Decimal("0.5"),
+    )
+
+    # 1. Pure bid-side vacuum (bid=0.171, ask=0.980) -> must NOT stop-loss
+    hub = OrderBookHub()
+    hub.register_pair("y34", "n34")
+    hub.get_or_create("y34").apply_snapshot(
+        [(Decimal("0.171"), Decimal("20"))], [(Decimal("0.980"), Decimal("50"))], ts=now_ts
+    )
+    assert (
+        evaluate_position_guardian(
+            positions=[pos],
+            events_by_id={ev.event_id: ev},
+            truths_by_event={ev.event_id: truth_34},
+            book_hub=hub,
+            settings=settings,
+            now_ts=now_ts,
+        )
+        == []
+    )
+
+    # 2. Dust fat-finger ask (ask=0.400 x 5 shares = $2.00 < $5) -> must NOT stop-loss
+    hub.get_or_create("y34").apply_snapshot(
+        [(Decimal("0.171"), Decimal("20"))], [(Decimal("0.400"), Decimal("5"))], ts=now_ts
+    )
+    assert (
+        evaluate_position_guardian(
+            positions=[pos],
+            events_by_id={ev.event_id: ev},
+            truths_by_event={ev.event_id: truth_34},
+            book_hub=hub,
+            settings=settings,
+            now_ts=now_ts,
+        )
+        == []
+    )
+
+    # 3. Empty ask side (best_ask is None) -> must NOT stop-loss
+    hub.get_or_create("y34").apply_snapshot([(Decimal("0.171"), Decimal("20"))], [], ts=now_ts)
+    assert (
+        evaluate_position_guardian(
+            positions=[pos],
+            events_by_id={ev.event_id: ev},
+            truths_by_event={ev.event_id: truth_34},
+            book_hub=hub,
+            settings=settings,
+            now_ts=now_ts,
+        )
+        == []
+    )
+
+    # 4. Genuine ask breakdown (ask=0.450 x 20 shares = $9.00 >= $5) -> MUST stop-loss
+    hub.get_or_create("y34").apply_snapshot(
+        [(Decimal("0.420"), Decimal("20"))], [(Decimal("0.450"), Decimal("20"))], ts=now_ts
+    )
+    intents = evaluate_position_guardian(
+        positions=[pos],
+        events_by_id={ev.event_id: ev},
+        truths_by_event={ev.event_id: truth_34},
+        book_hub=hub,
+        settings=settings,
+        now_ts=now_ts,
+    )
+    assert len(intents) == 1
+    assert intents[0].strategy_type == "stoploss"
+    assert "ask 0.450" in intents[0].reason
+
+    # 5. Mirrored NO bid breakdown (n34 bid=0.550 x 20 -> effective y34 ask=0.450, depth=$9 >= $5) -> MUST stop-loss
+    hub2 = OrderBookHub()
+    hub2.register_pair("y34", "n34")
+    hub2.get_or_create("y34").apply_snapshot([(Decimal("0.420"), Decimal("20"))], [], ts=now_ts)
+    hub2.get_or_create("n34").apply_snapshot([(Decimal("0.550"), Decimal("20"))], [], ts=now_ts)
+    mirrored_intents = evaluate_position_guardian(
+        positions=[pos],
+        events_by_id={ev.event_id: ev},
+        truths_by_event={ev.event_id: truth_34},
+        book_hub=hub2,
+        settings=settings,
+        now_ts=now_ts,
+    )
+    assert len(mirrored_intents) == 1
+    assert mirrored_intents[0].strategy_type == "stoploss"
+    assert "ask 0.450" in mirrored_intents[0].reason

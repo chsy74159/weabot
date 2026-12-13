@@ -1115,3 +1115,85 @@ async def test_guardian_refreshes_stale_books_and_alerts_on_failure(
         await coord.http_factory.close_all()
         await ld.close()
         await ss.close()
+
+
+@pytest.mark.asyncio
+async def test_guardian_proactively_refreshes_book_10s_before_expiry(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Books aged >110s (10s lead before 120s expiry) must be refreshed before crossing 120s."""
+    import logging
+
+    clock = VirtualClock(1_786_380_000.0)
+    coord, _rt, ss, ld = _make_coord(tmp_path, clock)
+    await ld.init()
+    await ss.init()
+    try:
+        ev = _make_london_event()
+        coord._events_by_id = {ev.event_id: ev}
+        coord.book_hub.register_pair("y20", "n20")
+        coord.book_hub.register_pair("y21", "n21")
+
+        # Position book is 115s old (under 120s, but past the 110s proactive refresh threshold);
+        # rival book is 125s old. Simulate 6s REST latency so an unrefreshed book would cross 120s.
+        coord.book_hub.get_or_create("y20").apply_snapshot(
+            [(Decimal("0.98"), Decimal("50"))], [(Decimal("0.99"), Decimal("50"))], ts=clock.now_ts() - 115
+        )
+        coord.book_hub.get_or_create("n20").apply_snapshot(
+            [(Decimal("0.01"), Decimal("50"))], [(Decimal("0.02"), Decimal("50"))], ts=clock.now_ts() - 115
+        )
+        coord.book_hub.get_or_create("y21").apply_snapshot(
+            [(Decimal("0.01"), Decimal("50"))], [(Decimal("0.02"), Decimal("50"))], ts=clock.now_ts() - 125
+        )
+        coord.book_hub.get_or_create("n21").apply_snapshot(
+            [(Decimal("0.98"), Decimal("50"))], [(Decimal("0.99"), Decimal("50"))], ts=clock.now_ts() - 125
+        )
+
+        pos = OpenPositionView(
+            position_id="pos_guard_proactive",
+            city="London",
+            station_local_date="2026-08-10",
+            event_id=ev.event_id,
+            condition_id="c_m1",
+            market_id="m1",
+            market_question="20°C or below",
+            bucket_label="20°C or below",
+            token_id="y20",
+            counter_token_id="n20",
+            outcome="YES",
+            shares=Decimal("10"),
+            avg_entry_price=Decimal("0.98"),
+            cost_basis_usdc=Decimal("9.80"),
+            neg_risk=True,
+            tick_size=Decimal("0.01"),
+            min_order_size=Decimal("5"),
+            strategy_id="s1",
+            opened_ts=clock.now_ts() - 300,
+        )
+
+        refreshed: list[str] = []
+
+        async def _slow_get_orderbook(tok: str) -> Any:
+            refreshed.append(tok)
+            clock.advance(1.5)
+            if tok in ("y20", "n21"):
+                return ([(Decimal("0.98"), Decimal("50"))], [(Decimal("0.99"), Decimal("50"))])
+            if tok in ("n20", "y21"):
+                return ([(Decimal("0.01"), Decimal("50"))], [(Decimal("0.02"), Decimal("50"))])
+            return None
+
+        coord.clob.get_orderbook = _slow_get_orderbook  # type: ignore[method-assign]
+        with caplog.at_level(logging.WARNING, logger="TradingCoordinator"):
+            await coord._refresh_stale_guardian_books(
+                positions=[pos], events_by_id=coord._events_by_id, now_ts=clock.now_ts()
+            )
+
+        assert {"y20", "n20", "y21", "n21"}.issubset(set(refreshed))
+        assert not any("持仓守卫告警" in rec.message for rec in caplog.records)
+        top = coord.book_hub.top_of_book("y20")
+        assert top is not None
+        assert (clock.now_ts() - top.updated_ts) <= 10.0
+    finally:
+        await coord.http_factory.close_all()
+        await ld.close()
+        await ss.close()

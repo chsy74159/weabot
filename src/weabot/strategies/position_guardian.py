@@ -13,6 +13,7 @@ from ..domain.units import TempUnit, f_to_c_exact
 
 _MIN_SELLABLE_SHARES = Decimal("0.01")
 _MIN_RIVAL_BID_DEPTH_USDC = Decimal("5")
+_MIN_DRAWDOWN_ASK_DEPTH_USDC = Decimal("5")
 GUARDIAN_MAX_BOOK_AGE_SECONDS = 120.0
 _MAX_RIVAL_BOOK_AGE_SECONDS = GUARDIAN_MAX_BOOK_AGE_SECONDS
 
@@ -151,10 +152,14 @@ def evaluate_position_guardian(
                 and pos.avg_entry_price > Decimal("0")
             ):
                 ratio_floor = pos.avg_entry_price * settings.stop_loss_price_ratio
-                if top.best_bid <= ratio_floor:
+                if (
+                    top.best_ask is not None
+                    and top.best_ask <= ratio_floor
+                    and top.ask_depth_usdc >= _MIN_DRAWDOWN_ASK_DEPTH_USDC
+                ):
                     exit_reason = (
-                        f"Stop-loss: bid {top.best_bid} <= {settings.stop_loss_price_ratio} "
-                        f"* entry {pos.avg_entry_price}"
+                        f"Stop-loss: ask {top.best_ask} (depth ${top.ask_depth_usdc:.2f}) <= "
+                        f"{settings.stop_loss_price_ratio} * entry {pos.avg_entry_price}"
                     )
                     is_stop_loss = True
 
