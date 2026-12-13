@@ -370,25 +370,25 @@ def test_high_pullback_leader_selection_non_release_at_099_and_three_stage_rebou
     assert len(engine._pending_rebounds) == 1
     obs = next(iter(engine._pending_rebounds.values()))
     assert obs["stage"] == "SEEKING_BOTTOM"
-    assert obs["trough_bid"] == Decimal("0.86")
+    assert obs["trough_ask"] == Decimal("0.87")
     assert engine.poll_due_rebounds(t0 + 48.0) == []  # Never buys before actual rebound!
 
-    # Continues dipping to 0.82 -> updates trough_bid, still SEEKING_BOTTOM
+    # Continues dipping to ask 0.83 -> updates trough_ask, still SEEKING_BOTTOM
     hub.get_or_create("y34").apply_snapshot(
         [(Decimal("0.82"), Decimal("50"))], [(Decimal("0.83"), Decimal("50"))], ts=t0 + 49.0
     )
     assert engine.on_ws_book_tick("y34", t0 + 49.0) == []
-    assert obs["trough_bid"] == Decimal("0.82")
+    assert obs["trough_ask"] == Decimal("0.83")
     assert obs["stage"] == "SEEKING_BOTTOM"
 
-    # Weak bounce +0.02 (0.84 < 0.82 + 0.03) -> still SEEKING_BOTTOM
+    # Weak bounce +0.02 (ask 0.85 < 0.83 + 0.03) -> still SEEKING_BOTTOM
     hub.get_or_create("y34").apply_snapshot(
         [(Decimal("0.84"), Decimal("50"))], [(Decimal("0.85"), Decimal("50"))], ts=t0 + 50.0
     )
     assert engine.on_ws_book_tick("y34", t0 + 50.0) == []
     assert obs["stage"] == "SEEKING_BOTTOM"
 
-    # True bounce +0.04 (0.86 >= 0.82 + 0.03) -> enters HOLD_CONFIRM for 2.0s
+    # True bounce +0.04 (ask 0.87 >= 0.83 + 0.03) -> enters HOLD_CONFIRM for 2.0s
     hub.get_or_create("y34").apply_snapshot(
         [(Decimal("0.86"), Decimal("50"))], [(Decimal("0.87"), Decimal("50"))], ts=t0 + 51.0
     )
@@ -396,7 +396,7 @@ def test_high_pullback_leader_selection_non_release_at_099_and_three_stage_rebou
     assert obs["stage"] == "HOLD_CONFIRM"
     assert engine.get_status_snapshot("CONNECTED")["targets"][0]["rebound_stage"] == "HOLD_CONFIRM"
 
-    # False slip back to 0.84 before 2.0s hold completes -> resets back to SEEKING_BOTTOM!
+    # False slip back to ask 0.85 before 2.0s hold completes -> resets back to SEEKING_BOTTOM!
     hub.get_or_create("y34").apply_snapshot(
         [(Decimal("0.84"), Decimal("50"))], [(Decimal("0.85"), Decimal("50"))], ts=t0 + 52.0
     )
@@ -404,7 +404,7 @@ def test_high_pullback_leader_selection_non_release_at_099_and_three_stage_rebou
     assert obs["stage"] == "SEEKING_BOTTOM"
     assert engine.poll_due_rebounds(t0 + 53.5) == []
 
-    # Solid bounce back to 0.86 and holds >= 2.0s -> emits BUY YES @ 0.87!
+    # Solid bounce back to ask 0.87 and holds >= 2.0s -> emits BUY YES @ 0.87!
     hub.get_or_create("y34").apply_snapshot(
         [(Decimal("0.86"), Decimal("50"))], [(Decimal("0.87"), Decimal("50"))], ts=t0 + 54.0
     )
@@ -417,8 +417,8 @@ def test_high_pullback_leader_selection_non_release_at_099_and_three_stage_rebou
     assert emitted[0].outcome == "YES"
     assert emitted[0].token_id == "y34"
     assert emitted[0].limit_price == Decimal("0.87")
-    assert "谷底0.820" in emitted[0].reason
-    assert emitted[0].metadata["rebound_trough_bid"] == "0.82"
+    assert "谷底0.830" in emitted[0].reason
+    assert emitted[0].metadata["rebound_trough_ask"] == "0.83"
 
 
 def test_high_pullback_rival_breakout_cancels_rebound_immediately() -> None:
@@ -649,3 +649,101 @@ def test_high_pullback_watch_timeout_expires_stale_dip() -> None:
     # Never bounces within 10s -> poll expires watch cleanly
     assert engine.poll_due_rebounds(t0 + 12.5) == []
     assert len(engine._pending_rebounds) == 0
+
+
+def test_high_pullback_ignores_bid_only_fake_drop_when_ask_unchanged() -> None:
+    """Bid-side liquidity vacuum with steady best_ask must NOT trigger BUY_YES rebound watch."""
+    st, ev = _build_event()
+    tz = ZoneInfo(st.tz_name)
+    t0 = datetime(2026, 8, 10, 16, 30, tzinfo=tz).timestamp()
+    truth, summary = _make_post_peak_weather(st, t0)
+
+    hub = OrderBookHub()
+    for m in ev.markets:
+        hub.register_pair(m.yes_token_id, m.no_token_id)
+    hub.get_or_create("y34").apply_snapshot(
+        [(Decimal("0.96"), Decimal("80"))], [(Decimal("0.97"), Decimal("80"))], ts=t0
+    )
+    hub.get_or_create("y35").apply_snapshot(
+        [(Decimal("0.02"), Decimal("80"))], [(Decimal("0.03"), Decimal("80"))], ts=t0
+    )
+
+    strat = _make_high_pullback_strat()
+    engine = FastReactionEngine(book_hub=hub)
+    engine.sync_context(
+        events=[ev],
+        summaries_by_event={ev.event_id: summary},
+        strategies=[strat],
+        settings=RuntimeSettings(fast_reaction_enabled=True),
+        now_ts=t0,
+        truths_by_event={ev.event_id: truth},
+    )
+    engine.on_ws_book_tick("y34", t0 + 1.0)
+
+    # Bid crashes from 0.96 -> 0.80 while ask stays steady at 0.97 -> NO trigger!
+    hub.get_or_create("y34").apply_snapshot(
+        [(Decimal("0.80"), Decimal("80"))], [(Decimal("0.97"), Decimal("80"))], ts=t0 + 2.0
+    )
+    assert engine.on_ws_book_tick("y34", t0 + 2.0) == []
+    assert len(engine._pending_rebounds) == 0
+
+
+def test_high_pullback_tracks_mirrored_no_token_ask_drop_and_logs_min_shares(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Mirrored NO-side bid ticks drive BUY_YES ask tracking, and undersized orders log a warning."""
+    import logging
+
+    st, ev = _build_event()
+    tz = ZoneInfo(st.tz_name)
+    t0 = datetime(2026, 8, 10, 16, 30, tzinfo=tz).timestamp()
+    truth, summary = _make_post_peak_weather(st, t0)
+
+    hub = OrderBookHub()
+    for m in ev.markets:
+        hub.register_pair(m.yes_token_id, m.no_token_id)
+    hub.get_or_create("y34").apply_snapshot(
+        [(Decimal("0.96"), Decimal("80"))], [(Decimal("0.97"), Decimal("80"))], ts=t0
+    )
+    hub.get_or_create("y35").apply_snapshot(
+        [(Decimal("0.02"), Decimal("80"))], [(Decimal("0.03"), Decimal("80"))], ts=t0
+    )
+
+    strat_small = _make_high_pullback_strat(order_amount_usdc=Decimal("2"))
+    engine = FastReactionEngine(book_hub=hub)
+    engine.sync_context(
+        events=[ev],
+        summaries_by_event={ev.event_id: summary},
+        strategies=[strat_small],
+        settings=RuntimeSettings(fast_reaction_enabled=True),
+        now_ts=t0,
+        truths_by_event={ev.event_id: truth},
+    )
+    engine.on_ws_book_tick("y34", t0 + 1.0)
+
+    # NO-token bid surges to 0.17 (mirrored YES ask = 0.83, drop 0.14 >= 0.08) -> triggers via n34 tick!
+    hub.get_or_create("y34").apply_snapshot(
+        [(Decimal("0.82"), Decimal("80"))], [(Decimal("0.97"), Decimal("80"))], ts=t0 + 2.0
+    )
+    hub.get_or_create("n34").apply_snapshot(
+        [(Decimal("0.17"), Decimal("80"))], [(Decimal("0.18"), Decimal("80"))], ts=t0 + 2.0
+    )
+    engine.on_ws_book_tick("n34", t0 + 2.0)
+    assert len(engine._pending_rebounds) == 1
+    obs = next(iter(engine._pending_rebounds.values()))
+    assert obs["trough_ask"] == Decimal("0.83")
+
+    # NO-token bid eases back to 0.13 (mirrored YES ask = 0.87 >= 0.83 + 0.03) -> HOLD_CONFIRM
+    hub.get_or_create("y34").apply_snapshot(
+        [(Decimal("0.86"), Decimal("80"))], [(Decimal("0.97"), Decimal("80"))], ts=t0 + 3.0
+    )
+    hub.get_or_create("n34").apply_snapshot(
+        [(Decimal("0.13"), Decimal("80"))], [(Decimal("0.14"), Decimal("80"))], ts=t0 + 3.0
+    )
+    engine.on_ws_book_tick("n34", t0 + 3.0)
+    assert obs["stage"] == "HOLD_CONFIRM"
+
+    with caplog.at_level(logging.WARNING, logger="FastReactionEngine"):
+        emitted = engine.poll_due_rebounds(t0 + 5.5)
+    assert emitted == []
+    assert any("下单份额拦截" in rec.message for rec in caplog.records)

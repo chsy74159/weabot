@@ -108,7 +108,7 @@ FAST_REACTION_TEMPLATES: list[dict[str, Any]] = [
     {
         "key": "high_pullback_rebound_yes",
         "name": "0.95+ 高位回落反弹 (BUY_YES)",
-        "description": "0.95+ 高位 120s 记忆窗 + 寻底/反弹 >=0.03/企稳 2s 状态机 + 盘口深度/点差/竞争档/鲜METAR/过峰档内全校验",
+        "description": "0.95+ 卖一(ask) 120s 记忆窗 + 寻底/反弹 >=0.03/企稳 2s 状态机 + 盘口深度/点差/竞争档/鲜METAR/过峰档内全校验",
         "config": {
             "strategy_type": "flash_dislocation",
             "market_category": "highest",
@@ -252,7 +252,8 @@ class FastReactionEngine:
 
     def __init__(self, *, book_hub: OrderBookHub) -> None:
         self._book_hub = book_hub
-        self._detector = PriceDropDetector()
+        self._detector = PriceDropDetector()  # YES best_bid window (BUY_NO flash-crash)
+        self._ask_detector = PriceDropDetector()  # YES best_ask window (BUY_YES pullback/rebound)
         self._targets: dict[str, MonitoredLadderTarget] = {}  # event_id -> target
         self._token_to_event: dict[str, str] = {}  # yes_token_id -> event_id
         self._rival_token_to_event: dict[str, str] = {}  # rival yes_token_id -> event_id
@@ -294,6 +295,7 @@ class FastReactionEngine:
 
     def reset_on_ws_reconnect(self) -> None:
         self._detector.reset_all()
+        self._ask_detector.reset_all()
         self.shutdown()
         logger.info("[迅捷下单] WS 重连已清空滑窗价格历史，防止跨断线误触发")
 
@@ -436,7 +438,9 @@ class FastReactionEngine:
                     if leader_idx is not None and leader_idx != target.active_index:
                         if prev_am is not None:
                             self._token_to_event.pop(prev_am.yes_token_id, None)
+                            self._token_to_event.pop(prev_am.no_token_id, None)
                             self._detector.clear_token(prev_am.yes_token_id)
+                            self._ask_detector.clear_token(prev_am.yes_token_id)
                         target.active_index = leader_idx
                         target.last_seen_above_threshold_ts = now_ts
 
@@ -447,11 +451,16 @@ class FastReactionEngine:
                 continue
 
             self._token_to_event[am.yes_token_id] = ev.event_id
+            self._token_to_event[am.no_token_id] = ev.event_id
             top = self._book_hub.top_of_book(am.yes_token_id)
             yes_p = (
                 top.best_bid
                 if (top is not None and top.best_bid is not None)
-                else am.gamma_yes_price
+                else (
+                    top.best_ask
+                    if (top is not None and top.best_ask is not None)
+                    else am.gamma_yes_price
+                )
             )
             no_p = (_ONE - yes_p) if yes_p > _ZERO else am.gamma_no_price
             target.last_yes_price = yes_p
@@ -466,6 +475,7 @@ class FastReactionEngine:
                 target.status = "RELEASED"
                 target.status_reason = "PRICE_LIMIT (>= 释放上限)"
                 self._detector.clear_token(am.yes_token_id)
+                self._ask_detector.clear_token(am.yes_token_id)
                 self._cancel_pending_rebounds_for_token(am.yes_token_id)
                 continue
 
@@ -481,6 +491,7 @@ class FastReactionEngine:
                     target.status = "RELEASED"
                     target.status_reason = f"TIMEOUT ({max_timeout}s 低于触发阈值)"
                     self._detector.clear_token(am.yes_token_id)
+                    self._ask_detector.clear_token(am.yes_token_id)
                     self._cancel_pending_rebounds_for_token(am.yes_token_id)
             else:
                 target.status = "IDLE"
@@ -495,9 +506,12 @@ class FastReactionEngine:
                 if vanished is not None:
                     for m in vanished.ladder:
                         self._detector.clear_token(m.yes_token_id)
+                        self._ask_detector.clear_token(m.yes_token_id)
                         self._cancel_pending_rebounds_for_token(m.yes_token_id)
                         self._token_to_event.pop(m.yes_token_id, None)
+                        self._token_to_event.pop(m.no_token_id, None)
                         self._rival_token_to_event.pop(m.yes_token_id, None)
+                        self._rival_token_to_event.pop(m.no_token_id, None)
             else:
                 for m in self._targets[eid].ladder:
                     active_tokens.add(m.yes_token_id)
@@ -584,8 +598,10 @@ class FastReactionEngine:
         if am is not None:
             target.exhausted_tokens.add(am.yes_token_id)
             self._detector.clear_token(am.yes_token_id)
+            self._ask_detector.clear_token(am.yes_token_id)
             self._cancel_pending_rebounds_for_token(am.yes_token_id)
             self._token_to_event.pop(am.yes_token_id, None)
+            self._token_to_event.pop(am.no_token_id, None)
         if self._strategies:
             min_trigger = min(s.fast_trigger_price for s in self._strategies)
             max_release = max(s.fast_max_price_release for s in self._strategies)
@@ -601,6 +617,7 @@ class FastReactionEngine:
         if next_idx < len(target.ladder):
             nxt = target.ladder[next_idx]
             self._token_to_event[nxt.yes_token_id] = target.event_id
+            self._token_to_event[nxt.no_token_id] = target.event_id
             self._rival_token_to_event.pop(nxt.yes_token_id, None)
             self._rival_token_to_event.pop(nxt.no_token_id, None)
             for rival_m in target.ladder[next_idx + 1 :]:
@@ -670,9 +687,9 @@ class FastReactionEngine:
                     self._pending_rebounds.pop(key, None)
                     continue
 
-            trough_bid: Decimal = obs["trough_bid"]
-            if cur_price < trough_bid:
-                obs["trough_bid"] = cur_price
+            trough_ask: Decimal = obs["trough_ask"]
+            if cur_price < trough_ask:
+                obs["trough_ask"] = cur_price
                 obs["drop"] = max(
                     obs["drop"],
                     (obs["high_anchor"] - cur_price).quantize(Decimal("0.0001")),
@@ -681,7 +698,7 @@ class FastReactionEngine:
                 obs["hold_start_ts"] = None
                 obs["confirm_at_ts"] = None
             else:
-                rebound_target = trough_bid + min_rise
+                rebound_target = trough_ask + min_rise
                 if rebound_target <= cur_price <= obs["yes_max_price"]:
                     if obs["stage"] != "HOLD_CONFIRM":
                         obs["stage"] = "HOLD_CONFIRM"
@@ -695,8 +712,9 @@ class FastReactionEngine:
     def on_ws_book_tick(self, token_id: str, now_ts: float) -> list[OrderIntent]:
         """Synchronous tick entry called directly from PolymarketWsAdapter on every L2 update.
 
-        Returns immediate BUY_NO intents and registers/updates clock-driven BUY_YES rebound
-        state machines evaluated via poll_due_rebounds().
+        Returns immediate BUY_NO intents (driven by YES best_bid) and registers/updates
+        clock-driven BUY_YES rebound state machines (driven by YES best_ask) evaluated via
+        poll_due_rebounds().
         """
         if not self._settings.fast_reaction_enabled or not self._strategies:
             return []
@@ -712,120 +730,160 @@ class FastReactionEngine:
         if target is None or event is None or target.active_market is None:
             return []
         market = target.active_market
-        if market.yes_token_id != token_id:
+        if token_id not in (market.yes_token_id, market.no_token_id):
             rival_eid = self._rival_token_to_event.get(token_id)
             if rival_eid is not None:
                 self._check_cancel_pending_rebounds_on_rival(rival_eid, now_ts)
             return []
 
-        top = self._book_hub.top_of_book(token_id)
-        if top is None or top.best_bid is None:
+        yes_token_id = market.yes_token_id
+        top = self._book_hub.top_of_book(yes_token_id)
+        if top is None or (top.best_bid is None and top.best_ask is None):
             return []
 
         self._ws_tick_count += 1
         self._last_tick_ts = now_ts
-        cur_price = top.best_bid
+        bid_price = top.best_bid
+        ask_price = top.best_ask
+        lifecycle_price = bid_price if bid_price is not None else ask_price
+        assert lifecycle_price is not None
+
         no_top = self._book_hub.top_of_book(market.no_token_id)
         no_ask = (
             no_top.best_ask
             if (no_top is not None and no_top.best_ask is not None)
-            else (_ONE - cur_price)
+            else (_ONE - lifecycle_price)
         )
-        target.last_yes_price = cur_price
+        target.last_yes_price = lifecycle_price
         target.last_no_price = no_ask
 
-        # Update active BUY_YES rebound monitors (meltdown cancel, trough tracking, hold state)
-        self._update_pending_rebounds_on_tick(token_id, cur_price, now_ts)
+        # Update active BUY_YES rebound monitors using mirrored YES best_ask
+        if ask_price is not None:
+            self._update_pending_rebounds_on_tick(yes_token_id, ask_price, now_ts)
 
         if target.status != "MONITORING":
-            self._cancel_pending_rebounds_for_token(token_id)
+            self._cancel_pending_rebounds_for_token(yes_token_id)
             return []
 
         # Refresh timeout anchor when >= 0.70
-        if cur_price >= Decimal("0.70"):
+        if lifecycle_price >= Decimal("0.70"):
             target.last_seen_above_threshold_ts = now_ts
 
         # Check elimination or release
-        if cur_price <= Decimal("0.05"):
-            self._cancel_pending_rebounds_for_token(token_id)
+        if lifecycle_price <= Decimal("0.05"):
+            self._cancel_pending_rebounds_for_token(yes_token_id)
             self._handover(target, reason="ELIMINATED", now_ts=now_ts)
             return []
 
         max_release = max(s.fast_max_price_release for s in self._strategies)
-        if cur_price >= max_release:
+        if lifecycle_price >= max_release:
             target.status = "RELEASED"
-            target.status_reason = f"PRICE_LIMIT (YES {cur_price:.3f} >= {max_release})"
-            self._detector.clear_token(token_id)
-            self._cancel_pending_rebounds_for_token(token_id)
+            target.status_reason = f"PRICE_LIMIT (YES {lifecycle_price:.3f} >= {max_release})"
+            self._detector.clear_token(yes_token_id)
+            self._ask_detector.clear_token(yes_token_id)
+            self._cancel_pending_rebounds_for_token(yes_token_id)
             return []
 
         emitted: list[OrderIntent] = []
         summary = self._summaries_by_event.get(event_id)
 
-        # Record price ONCE per WS tick using the widest window across all enabled strategies
-        # so short-window strategies never truncate long-window history or duplicate samples.
+        # Record prices ONCE per WS tick using the widest window across all enabled strategies:
+        # - _detector tracks YES best_bid (for BUY_NO flash-crash follow)
+        # - _ask_detector tracks YES best_ask (for BUY_YES pullback/rebound)
         max_window = max(s.flash_window_seconds for s in self._strategies)
-        self._detector.record(
-            token_id,
-            price=cur_price,
-            now_ts=now_ts,
-            keep_seconds=max(max_window * 2.0, 5.0),
-        )
+        keep_secs = max(max_window * 2.0, 5.0)
+        if bid_price is not None:
+            self._detector.record(
+                yes_token_id,
+                price=bid_price,
+                now_ts=now_ts,
+                keep_seconds=keep_secs,
+            )
+        if ask_price is not None:
+            self._ask_detector.record(
+                yes_token_id,
+                price=ask_price,
+                now_ts=now_ts,
+                keep_seconds=keep_secs,
+            )
 
-        tick_win_max = cur_price
+        tick_win_max = _ZERO
         tick_max_drop = _ZERO
         for strat in self._strategies:
             if strat.market_category not in ("both", event.category):
                 continue
             if target.city in strat.disabled_cities:
                 continue
-            is_trig, win_max, drop = self._detector.check(
-                token_id,
-                price=cur_price,
-                now_ts=now_ts,
-                window_seconds=strat.flash_window_seconds,
-                drop_threshold=strat.flash_drop_threshold,
-            )
-            if win_max > tick_win_max:
-                tick_win_max = win_max
-            if drop > tick_max_drop:
-                tick_max_drop = drop
 
-            if not is_trig:
-                continue
-            if win_max < strat.fast_trigger_price or cur_price >= strat.fast_max_price_release:
-                continue
-
-            trig_key = f"{strat.id}:{token_id}"
-            if (
+            trig_key = f"{strat.id}:{yes_token_id}"
+            can_trigger = not (
                 trig_key in self._triggered_keys
                 or trig_key in self._inflight_keys
                 or now_ts < self._cooldown_until.get(trig_key, 0.0)
-                or self._has_token_reservation(token_id)
-            ):
-                continue
+                or self._has_token_reservation(yes_token_id)
+            )
 
-            if strat.flash_target_side in ("BUY_NO", "BOTH"):
-                intent = self._build_buy_no_intent(
-                    strat=strat,
-                    event=event,
-                    market=market,
-                    price_after=cur_price,
-                    no_book_ask=no_ask,
-                    drop=drop,
+            # 1. BUY_NO branch: driven by YES best_bid
+            if strat.flash_target_side in ("BUY_NO", "BOTH") and bid_price is not None:
+                is_trig, win_max, drop = self._detector.check(
+                    yes_token_id,
+                    price=bid_price,
                     now_ts=now_ts,
+                    window_seconds=strat.flash_window_seconds,
+                    drop_threshold=strat.flash_drop_threshold,
                 )
-                if intent is not None:
-                    self._inflight_keys.add(trig_key)
-                    emitted.append(intent)
-                    break
+                if win_max > tick_win_max:
+                    tick_win_max = win_max
+                if drop > tick_max_drop:
+                    tick_max_drop = drop
 
-            if strat.flash_target_side in ("BUY_YES", "BOTH"):
+                if (
+                    is_trig
+                    and can_trigger
+                    and win_max >= strat.fast_trigger_price
+                    and bid_price < strat.fast_max_price_release
+                ):
+                    intent = self._build_buy_no_intent(
+                        strat=strat,
+                        event=event,
+                        market=market,
+                        price_after=bid_price,
+                        no_book_ask=no_ask,
+                        drop=drop,
+                        now_ts=now_ts,
+                    )
+                    if intent is not None:
+                        self._inflight_keys.add(trig_key)
+                        emitted.append(intent)
+                        break
+
+            # 2. BUY_YES branch: driven by mirrored YES best_ask
+            if strat.flash_target_side in ("BUY_YES", "BOTH") and ask_price is not None:
+                is_ask_trig, ask_win_max, ask_drop = self._ask_detector.check(
+                    yes_token_id,
+                    price=ask_price,
+                    now_ts=now_ts,
+                    window_seconds=strat.flash_window_seconds,
+                    drop_threshold=strat.flash_drop_threshold,
+                )
+                if ask_win_max > tick_win_max:
+                    tick_win_max = ask_win_max
+                if ask_drop > tick_max_drop:
+                    tick_max_drop = ask_drop
+
+                if (
+                    not is_ask_trig
+                    or not can_trigger
+                    or ask_win_max < strat.fast_trigger_price
+                    or ask_price >= strat.fast_max_price_release
+                ):
+                    continue
+
                 ok_safe, safe_reason = self._check_buy_yes_safeguards(
                     strat=strat,
                     event=event,
                     market=market,
-                    cur_price=cur_price,
+                    cur_price=ask_price,
                     summary=summary,
                     now_ts=now_ts,
                 )
@@ -847,8 +905,8 @@ class FastReactionEngine:
                         strat=strat,
                         event=event,
                         market=market,
-                        cur_price=cur_price,
-                        drop=drop,
+                        cur_price=ask_price,
+                        drop=ask_drop,
                         now_ts=now_ts,
                     )
                     if intent is not None:
@@ -861,14 +919,14 @@ class FastReactionEngine:
                         target=target,
                         event=event,
                         market=market,
-                        win_max=win_max,
-                        cur_price=cur_price,
-                        drop=drop,
+                        win_max=ask_win_max,
+                        cur_price=ask_price,
+                        drop=ask_drop,
                         now_ts=now_ts,
                     ):
                         break
 
-        target.window_max_price = tick_win_max
+        target.window_max_price = tick_win_max if tick_win_max > _ZERO else lifecycle_price
         target.last_drop = tick_max_drop
         return emitted
 
@@ -897,6 +955,11 @@ class FastReactionEngine:
         limit_p = min(strat.fast_no_max_price, fill_p)
         amount_usdc, shares = compute_order_sizing(strat, limit_p)
         if shares < market.min_order_size:
+            city_name = event.verification.station.city if event.verification.station else event.city_hint
+            logger.warning(
+                f"[迅捷下单 BUY_NO] {city_name} {market.bound.label} 下单份额拦截: "
+                f"份额 {shares} < 最小要求 {market.min_order_size} (金额=${amount_usdc}, 价格={limit_p:.3f})"
+            )
             return None
         order_kind = "MARKET_FOK" if strat.taker_order_type == "FOK" else "MARKET_IOC"
         return OrderIntent(
@@ -942,17 +1005,26 @@ class FastReactionEngine:
         drop: Decimal,
         now_ts: float,
         high_anchor: Decimal | None = None,
-        trough_bid: Decimal | None = None,
+        trough_ask: Decimal | None = None,
     ) -> OrderIntent | None:
         top = self._book_hub.top_of_book(market.yes_token_id)
         ask_p = top.best_ask if (top is not None and top.best_ask is not None) else cur_price
+        city_name = event.verification.station.city if event.verification.station else event.city_hint
         if ask_p < strat.fast_yes_min_price or ask_p > strat.fast_yes_max_price:
+            logger.info(
+                f"[迅捷下单 BUY_YES] {city_name} {market.bound.label} 卖一价拦截: "
+                f"ask={ask_p:.3f} 超出 [{strat.fast_yes_min_price}, {strat.fast_yes_max_price}]"
+            )
             return None
         eff_tick = self._book_hub.get_tick_size(market.yes_token_id) or market.tick_size
         fill_p = quantize_price_to_tick(ask_p, eff_tick)
         limit_p = min(strat.fast_yes_max_price, fill_p)
         amount_usdc, shares = compute_order_sizing(strat, limit_p)
         if shares < market.min_order_size:
+            logger.warning(
+                f"[迅捷下单 BUY_YES] {city_name} {market.bound.label} 下单份额拦截: "
+                f"份额 {shares} < 最小要求 {market.min_order_size} (金额=${amount_usdc}, 价格={limit_p:.3f})"
+            )
             return None
 
         # Verify executable ask depth / VWAP when enhanced rebound guards are active
@@ -971,13 +1043,17 @@ class FastReactionEngine:
                     or vwap <= _ZERO
                     or vwap > strat.fast_yes_max_price
                 ):
+                    logger.info(
+                        f"[迅捷下单 BUY_YES] {city_name} {market.bound.label} 卖盘深度/VWAP拦截: "
+                        f"可成交份额={filled_shares} (<{market.min_order_size}), VWAP={vwap:.3f} (上限={strat.fast_yes_max_price})"
+                    )
                     return None
 
         order_kind = "MARKET_FOK" if strat.taker_order_type == "FOK" else "MARKET_IOC"
-        if high_anchor is not None and trough_bid is not None and strat.rebound_min_rise > _ZERO:
-            rise = max(_ZERO, cur_price - trough_bid)
+        if high_anchor is not None and trough_ask is not None and strat.rebound_min_rise > _ZERO:
+            rise = max(_ZERO, cur_price - trough_ask)
             reason = (
-                f"[迅捷下单 BUY_YES] {strat.name} 高位{high_anchor:.3f}→谷底{trough_bid:.3f}"
+                f"[迅捷下单 BUY_YES] {strat.name} 高位{high_anchor:.3f}→谷底{trough_ask:.3f}"
                 f"→反弹+{rise:.3f} 抄底YES@{fill_p:.3f}"
             )
         else:
@@ -988,7 +1064,7 @@ class FastReactionEngine:
             strategy_id=strat.id,
             strategy_type="flash_dislocation",
             strategy_name=strat.name,
-            city=event.verification.station.city if event.verification.station else event.city_hint,
+            city=city_name,
             station_local_date=event.target_date.isoformat(),
             event_id=event.event_id,
             condition_id=market.condition_id,
@@ -1016,9 +1092,9 @@ class FastReactionEngine:
                 **(
                     {
                         "rebound_high_anchor": str(high_anchor),
-                        "rebound_trough_bid": str(trough_bid),
+                        "rebound_trough_ask": str(trough_ask),
                     }
-                    if high_anchor is not None and trough_bid is not None
+                    if high_anchor is not None and trough_ask is not None
                     else {}
                 ),
             },
@@ -1259,7 +1335,7 @@ class FastReactionEngine:
             "confirm_seconds": confirm_seconds,
             "watch_timeout_seconds": float(strat.rebound_watch_timeout_seconds),
             "high_anchor": win_max,
-            "trough_bid": cur_price,
+            "trough_ask": cur_price,
             "stage": "SEEKING_BOTTOM" if use_inflection else "HOLD_CONFIRM",
             "cancelled": False,
             "cancel_reason": "",
@@ -1309,7 +1385,7 @@ class FastReactionEngine:
         strat: StrategyConfig = obs["strat"]
         drop: Decimal = obs["drop"]
         token_id: str = obs["token_id"]
-        trough_bid: Decimal = obs["trough_bid"]
+        trough_ask: Decimal = obs["trough_ask"]
         high_anchor: Decimal = obs["high_anchor"]
         min_rise: Decimal = obs["rebound_min_rise"]
 
@@ -1326,15 +1402,15 @@ class FastReactionEngine:
         if target.active_market is None or target.active_market.market_id != market.market_id:
             return None
         top = self._book_hub.top_of_book(token_id)
-        if top is None or top.best_bid is None:
+        if top is None or top.best_ask is None:
             return None
-        cur_price = top.best_bid
+        cur_price = top.best_ask
         if cur_price < obs["yes_min_price"] or cur_price <= Decimal("0.05"):
-            logger.info(f"[迅捷下单 BUY_YES] {target.city} {market.bound.label} 确认到期价格击穿，熔断取消")
+            logger.info(f"[迅捷下单 BUY_YES] {target.city} {market.bound.label} 确认到期卖一价击穿，熔断取消")
             return None
-        if min_rise > _ZERO and cur_price < (trough_bid + min_rise):
+        if min_rise > _ZERO and cur_price < (trough_ask + min_rise):
             logger.info(
-                f"[迅捷下单 BUY_YES] {target.city} {market.bound.label} 到期价格 {cur_price:.3f} 回落至反弹线 {trough_bid + min_rise:.3f} 下方，取消"
+                f"[迅捷下单 BUY_YES] {target.city} {market.bound.label} 到期卖一价 {cur_price:.3f} 回落至反弹线 {trough_ask + min_rise:.3f} 下方，取消"
             )
             return None
         ok_l2, l2_reason = self._check_l2_microstructure(strat=strat, market=market)
@@ -1367,7 +1443,7 @@ class FastReactionEngine:
             drop=drop,
             now_ts=now_ts,
             high_anchor=high_anchor,
-            trough_bid=trough_bid,
+            trough_ask=trough_ask,
         )
         if intent is not None:
             self._inflight_keys.add(key)
@@ -1391,7 +1467,7 @@ class FastReactionEngine:
             rebound_trough = ""
             if rebound_obs is not None:
                 rebound_stage = str(rebound_obs.get("stage") or "")
-                trough_val = rebound_obs.get("trough_bid")
+                trough_val = rebound_obs.get("trough_ask")
                 high_val = rebound_obs.get("high_anchor")
                 rebound_trough = str(trough_val) if trough_val is not None else ""
                 stage_cn = "寻底中" if rebound_stage == "SEEKING_BOTTOM" else "反弹企稳中"
