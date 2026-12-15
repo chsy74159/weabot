@@ -30,6 +30,7 @@ def evaluate_position_guardian(
     book_hub: OrderBookHub,
     settings: RuntimeSettings,
     now_ts: float,
+    excluded_strategy_ids: set[str] | None = None,
 ) -> list[OrderIntent]:
     """Emit SELL IOC intents for stop-loss breaches or high-bid capital reflow."""
     if not settings.guardian_enabled and not settings.reflow_enabled:
@@ -57,8 +58,9 @@ def evaluate_position_guardian(
         truth = truths_by_event.get(pos.event_id)
         exit_reason: str | None = None
         is_stop_loss = False
+        is_excluded = bool(excluded_strategy_ids and pos.strategy_id in excluded_strategy_ids)
 
-        if settings.guardian_enabled:
+        if settings.guardian_enabled and not is_excluded:
             is_locked_win = False
             if truth is not None and truth.obs_count > 0:
                 s_state = evaluate_bucket_settlement_state(market.bound, truth, event.category)

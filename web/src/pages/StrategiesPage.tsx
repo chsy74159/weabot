@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Copy, Flame, Plus, Save, Snowflake, Trash2 } from 'lucide-react';
 import type {
   RepricePolicy,
+  ReversalTargetMode,
   RuntimeSettingsData,
   StrategyConfig,
   StrategyType,
@@ -25,23 +26,46 @@ const makeBlankStrategy = (
       ? `${category === 'highest' ? '高温' : '低温'}尾盘市价吃单`
       : type === 'tail_limit_maker'
       ? `${category === 'highest' ? '高温' : '低温'}尾盘限价挂单`
+      : type === 'high_temp_reversal'
+      ? '高温高价反转猎杀 (A型向上突破)'
       : `${category === 'highest' ? '高温' : '低温'}排除档买 NO`,
   strategy_type: type,
   enabled: true,
-  market_category: category,
+  market_category: type === 'high_temp_reversal' ? 'highest' : category,
   order_size_mode: 'usdc',
-  order_amount_usdc: '5',
+  order_amount_usdc: type === 'high_temp_reversal' ? '2' : '5',
   order_shares: '10',
-  min_price: type === 'low_temp_no' ? '0.001' : type === 'tail_limit_maker' ? '0.95' : '0.97',
-  max_price: type === 'low_temp_no' ? '0.10' : type === 'tail_limit_maker' ? '0.985' : '0.99',
+  min_price:
+    type === 'low_temp_no'
+      ? '0.001'
+      : type === 'high_temp_reversal'
+      ? '0.02'
+      : type === 'tail_limit_maker'
+      ? '0.95'
+      : '0.97',
+  max_price:
+    type === 'low_temp_no'
+      ? '0.10'
+      : type === 'high_temp_reversal'
+      ? '0.22'
+      : type === 'tail_limit_maker'
+      ? '0.985'
+      : '0.99',
   min_spread: type === 'tail_limit_maker' ? '0.001' : '0.0',
-  max_spread: '0.02',
+  max_spread: type === 'high_temp_reversal' ? '0.04' : '0.02',
   min_ask_depth_usdc: '5',
-  min_bid_depth_usdc: '5',
+  min_bid_depth_usdc: type === 'high_temp_reversal' ? '2' : '5',
   min_bid_price_enabled: false,
   min_bid_price: type === 'low_temp_no' ? '0.001' : '0.95',
-  min_net_ev_per_usdc: '0',
-  sustain_seconds: type === 'tail_limit_maker' ? 10 : type === 'low_temp_no' ? 60 : 300,
+  min_net_ev_per_usdc: type === 'high_temp_reversal' ? '0.15' : '0',
+  sustain_seconds:
+    type === 'tail_limit_maker'
+      ? 10
+      : type === 'high_temp_reversal'
+      ? 30
+      : type === 'low_temp_no'
+      ? 60
+      : 300,
   duty_cycle_ratio: '0.95',
   taker_order_type: 'IOC',
   bid_solidity_enabled: false,
@@ -84,6 +108,18 @@ const makeBlankStrategy = (
   safety_weather_check: true,
   safety_peak_time_check: true,
   safety_temp_gap: '1.0',
+  observe_only: type === 'high_temp_reversal',
+  reversal_target_mode: 'buy_consensus_no',
+  reversal_min_score: 45,
+  reversal_consensus_min_bid: '0.80',
+  reversal_consensus_max_bid: '0.96',
+  reversal_min_entry_price: '0.02',
+  reversal_max_entry_price: '0.22',
+  reversal_hard_max_gap_c: '2.2',
+  reversal_peak_buffer_hours: '0.5',
+  reversal_auto_exit_enabled: true,
+  reversal_take_profit_multiple: '2.5',
+  reversal_time_stop_hours: '1.0',
 });
 
 export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
@@ -129,9 +165,12 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
     e.preventDefault();
     setSaving(true);
     try {
+      const isReversal = form.strategy_type === 'high_temp_reversal';
       const payload: StrategyConfig = {
         ...form,
-        market_category: form.market_category || subTab,
+        market_category: isReversal ? 'highest' : form.market_category || subTab,
+        min_price: isReversal ? form.reversal_min_entry_price ?? form.min_price : form.min_price,
+        max_price: isReversal ? form.reversal_max_entry_price ?? form.max_price : form.max_price,
         post_only: form.strict_maker,
         min_bid2_support: form.min_bid2_price,
       };
@@ -243,6 +282,8 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
       ? '尾盘市价吃单 (Taker)'
       : t === 'tail_limit_maker'
       ? '尾盘限价挂单 (Maker)'
+      : t === 'high_temp_reversal'
+      ? '高价反转猎杀 (A型突破)'
       : '排除档买 NO';
 
   return (
@@ -317,10 +358,22 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                   const nextType = e.target.value as StrategyType;
                   setForm(
                     editingId
-                      ? { ...form, strategy_type: nextType }
+                      ? {
+                          ...form,
+                          strategy_type: nextType,
+                          market_category:
+                            nextType === 'high_temp_reversal' ? 'highest' : form.market_category,
+                          ...(nextType === 'high_temp_reversal'
+                            ? {
+                                reversal_min_entry_price: form.reversal_min_entry_price ?? '0.02',
+                                reversal_max_entry_price: form.reversal_max_entry_price ?? '0.22',
+                              }
+                            : {}),
+                        }
                       : {
                           ...makeBlankStrategy(subTab, nextType),
-                          market_category: form.market_category,
+                          market_category:
+                            nextType === 'high_temp_reversal' ? 'highest' : form.market_category,
                         },
                   );
                 }}
@@ -331,20 +384,24 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                 <option value="low_temp_no">
                   排除档买 NO ({subTab === 'highest' ? '最低温档' : '最高温档'})
                 </option>
+                {(subTab === 'highest' || form.strategy_type === 'high_temp_reversal') && (
+                  <option value="high_temp_reversal">高价反转猎杀 (A型向上突破)</option>
+                )}
               </select>
             </div>
 
             <div className="col-span-2">
               <label className="block text-slate-400 mb-1">适用盘口类别</label>
               <select
-                value={form.market_category}
+                value={form.strategy_type === 'high_temp_reversal' ? 'highest' : form.market_category}
+                disabled={form.strategy_type === 'high_temp_reversal'}
                 onChange={(e) =>
                   setForm({
                     ...form,
                     market_category: e.target.value as 'highest' | 'lowest' | 'both',
                   })
                 }
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100 disabled:opacity-60"
               >
                 <option value="highest">仅高温盘 (highest)</option>
                 <option value="lowest">仅低温盘 (lowest)</option>
@@ -392,31 +449,35 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
               </div>
             )}
 
-            <div>
-              <label className="block text-slate-400 mb-1">
-                {form.strategy_type === 'low_temp_no' ? 'YES 卖一最低价' : '触发最低价'}
-              </label>
-              <input
-                type="number"
-                step="0.001"
-                value={form.min_price}
-                onChange={(e) => setForm({ ...form, min_price: e.target.value })}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-              />
-            </div>
+            {form.strategy_type !== 'high_temp_reversal' && (
+              <>
+                <div>
+                  <label className="block text-slate-400 mb-1">
+                    {form.strategy_type === 'low_temp_no' ? 'YES 卖一最低价' : '触发最低价'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    value={form.min_price}
+                    onChange={(e) => setForm({ ...form, min_price: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
 
-            <div>
-              <label className="block text-slate-400 mb-1">
-                {form.strategy_type === 'low_temp_no' ? 'YES 卖一最高价' : '触发最高价'}
-              </label>
-              <input
-                type="number"
-                step="0.001"
-                value={form.max_price}
-                onChange={(e) => setForm({ ...form, max_price: e.target.value })}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
-              />
-            </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">
+                    {form.strategy_type === 'low_temp_no' ? 'YES 卖一最高价' : '触发最高价'}
+                  </label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    value={form.max_price}
+                    onChange={(e) => setForm({ ...form, max_price: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+              </>
+            )}
 
             <div>
               <label className="block text-slate-400 mb-1">最小点差 (min_spread)</label>
@@ -626,6 +687,209 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
             </div>
           )}
 
+          {form.strategy_type === 'high_temp_reversal' && (
+            <div className="space-y-3 rounded-lg border border-amber-500/35 bg-amber-950/15 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-amber-300">高价反转猎杀专属参数 (S1–S8 打分制)</span>
+                <label className="inline-flex items-center gap-1.5 text-amber-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.observe_only)}
+                    onChange={(e) => setForm({ ...form, observe_only: e.target.checked })}
+                    className="accent-amber-500"
+                  />
+                  仅观察信号模式 (不发实盘单)
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1">下单标的模式</label>
+                  <select
+                    value={form.reversal_target_mode ?? 'buy_consensus_no'}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        reversal_target_mode: e.target.value as ReversalTargetMode,
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  >
+                    <option value="buy_consensus_no">买共识档 B 的 NO (默认稳健)</option>
+                    <option value="buy_next_yes">买下一高温档 B+1 的 YES (高赔率)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">吃单类型</label>
+                  <select
+                    value={form.taker_order_type}
+                    onChange={(e) =>
+                      setForm({ ...form, taker_order_type: e.target.value as 'IOC' | 'FOK' })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+                  >
+                    <option value="IOC">IOC (即时部分成交)</option>
+                    <option value="FOK">FOK (全部成交或取消)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">触发总分阈值 (10–100)</label>
+                  <input
+                    type="number"
+                    min="10"
+                    max="100"
+                    value={form.reversal_min_score ?? 45}
+                    onChange={(e) =>
+                      setForm({ ...form, reversal_min_score: Number(e.target.value) })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">最低费后净 EV</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={form.min_net_ev_per_usdc}
+                    onChange={(e) => setForm({ ...form, min_net_ev_per_usdc: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">共识档 B 最低买一价</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={form.reversal_consensus_min_bid ?? '0.80'}
+                    onChange={(e) =>
+                      setForm({ ...form, reversal_consensus_min_bid: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">共识档 B 最高买一价</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={form.reversal_consensus_max_bid ?? '0.96'}
+                    onChange={(e) =>
+                      setForm({ ...form, reversal_consensus_max_bid: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">目标入场最低价</label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    value={form.reversal_min_entry_price ?? '0.02'}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        reversal_min_entry_price: e.target.value,
+                        min_price: e.target.value,
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">目标入场最高价</label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    value={form.reversal_max_entry_price ?? '0.22'}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        reversal_max_entry_price: e.target.value,
+                        max_price: e.target.value,
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">最大允许突破温差 (°C)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={form.reversal_hard_max_gap_c ?? '2.2'}
+                    onChange={(e) =>
+                      setForm({ ...form, reversal_hard_max_gap_c: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">峰值时间缓冲 (小时)</label>
+                  <input
+                    type="number"
+                    step="0.25"
+                    value={form.reversal_peak_buffer_hours ?? '0.5'}
+                    onChange={(e) =>
+                      setForm({ ...form, reversal_peak_buffer_hours: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div className="border-t border-amber-500/20 pt-2 space-y-2">
+                <label className="inline-flex items-center gap-1.5 text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.reversal_auto_exit_enabled ?? true}
+                    onChange={(e) =>
+                      setForm({ ...form, reversal_auto_exit_enabled: e.target.checked })
+                    }
+                    className="accent-amber-500"
+                  />
+                  启用专属自动出场 (倍数止盈 + 过峰未破止损)
+                </label>
+                {(form.reversal_auto_exit_enabled ?? true) && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-slate-400 mb-1">止盈倍数 (相对入场价)</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={form.reversal_take_profit_multiple ?? '2.5'}
+                        onChange={(e) =>
+                          setForm({ ...form, reversal_take_profit_multiple: e.target.value })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">过峰未击穿退出 (小时)</label>
+                      <input
+                        type="number"
+                        step="0.25"
+                        value={form.reversal_time_stop_hours ?? '1.0'}
+                        onChange={(e) =>
+                          setForm({ ...form, reversal_time_stop_hours: e.target.value })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* 通用勾选：最低买一、买盘厚度、天气风控豁免 */}
           <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
             <div className="flex flex-wrap items-center gap-4">
@@ -638,27 +902,31 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                 />
                 受全局气象风控约束
               </label>
-              <label className="inline-flex items-center gap-1.5 text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={form.min_bid_price_enabled}
-                  onChange={(e) => setForm({ ...form, min_bid_price_enabled: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                启用最低买一价门槛
-              </label>
-              <label className="inline-flex items-center gap-1.5 text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={form.bid_solidity_enabled}
-                  onChange={(e) => setForm({ ...form, bid_solidity_enabled: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-                启用买盘厚度校验 (Bid Solidity)
-              </label>
+              {form.strategy_type !== 'high_temp_reversal' && (
+                <>
+                  <label className="inline-flex items-center gap-1.5 text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={form.min_bid_price_enabled}
+                      onChange={(e) => setForm({ ...form, min_bid_price_enabled: e.target.checked })}
+                      className="accent-emerald-500"
+                    />
+                    启用最低买一价门槛
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={form.bid_solidity_enabled}
+                      onChange={(e) => setForm({ ...form, bid_solidity_enabled: e.target.checked })}
+                      className="accent-emerald-500"
+                    />
+                    启用买盘厚度校验 (Bid Solidity)
+                  </label>
+                </>
+              )}
             </div>
 
-            {form.min_bid_price_enabled && (
+            {form.strategy_type !== 'high_temp_reversal' && form.min_bid_price_enabled && (
               <div className="w-44">
                 <label className="block text-slate-400 mb-1">最低买一价</label>
                 <input
@@ -671,7 +939,7 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
               </div>
             )}
 
-            {form.bid_solidity_enabled && (
+            {form.strategy_type !== 'high_temp_reversal' && form.bid_solidity_enabled && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
                 <div>
                   <label className="block text-[10px] text-slate-400">最大买一二差</label>
@@ -784,6 +1052,11 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                         高/低温通用
                       </span>
                     )}
+                    {s.strategy_type === 'high_temp_reversal' && s.observe_only && (
+                      <span className="ml-1.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300 border border-amber-500/30">
+                        仅观察
+                      </span>
+                    )}
                   </div>
                 </div>
                 <button
@@ -800,10 +1073,15 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
 
               <div className="grid grid-cols-2 gap-1 font-mono text-[11px] text-slate-300">
                 <span>
-                  区间: {s.min_price}~{s.max_price}
+                  区间:{' '}
+                  {s.strategy_type === 'high_temp_reversal'
+                    ? `${s.reversal_min_entry_price ?? s.min_price}~${s.reversal_max_entry_price ?? s.max_price}`
+                    : `${s.min_price}~${s.max_price}`}
                 </span>
                 <span>
-                  点差: {s.min_spread}~{s.max_spread}
+                  {s.strategy_type === 'high_temp_reversal'
+                    ? `阈值: >=${s.reversal_min_score ?? 45}分`
+                    : `点差: ${s.min_spread}~${s.max_spread}`}
                 </span>
                 <span>
                   维持: {s.sustain_seconds}s

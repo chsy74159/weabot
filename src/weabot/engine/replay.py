@@ -18,9 +18,15 @@ from ..domain.oracle import HourlyForecastPoint, build_station_daily_truth
 from ..domain.orderbook import OrderBookHub, simulate_buy_vwap, simulate_sell_vwap
 from ..domain.orders import OrderIntent
 from ..domain.units import ObservationReading
+from ..domain.weather_risk import build_city_weather_summary
 from ..persistence.ledger import AsyncLedger
 from ..strategies.duty_timer import RollingDutyCycleTimer
 from ..strategies.flash_dislocation import FlashDislocationEvaluator
+from ..strategies.high_temp_reversal import (
+    evaluate_high_temp_reversal,
+    evaluate_reversal_exits,
+)
+from ..strategies.low_temp_eliminator import evaluate_low_temp_eliminator
 from ..strategies.models import StrategyConfig
 from ..strategies.position_guardian import evaluate_position_guardian
 from ..strategies.tail_harvester import evaluate_tail_harvester
@@ -271,6 +277,10 @@ class ReplayHarness:
                 self.book_hub.register_pair(m.yes_token_id, m.no_token_id)
 
             fee_map = {m.market_id: m.fee_schedule for m in event.markets}
+            strategies_by_id = {s.id: s for s in strategies}
+            reversal_strat_ids = {
+                s.id for s in strategies if s.strategy_type == "high_temp_reversal"
+            }
             outcomes: list[ExecutionOutcome] = []
 
             for frame in frames:
@@ -292,6 +302,23 @@ class ReplayHarness:
                     if station is not None
                     else None
                 )
+                summary = (
+                    build_city_weather_summary(
+                        station=station,
+                        forecast=forecast,
+                        target_date=event.target_date,
+                        now_ts=frame.ts,
+                        peak_tolerance_deg=self.settings.peak_tolerance_deg,
+                        trough_tolerance_deg=self.settings.trough_tolerance_deg,
+                        prob_threshold=(
+                            self.settings.weather_risk_prob_threshold
+                            if event.category == "highest"
+                            else self.settings.low_weather_risk_prob_threshold
+                        ),
+                    )
+                    if station is not None
+                    else None
+                )
 
                 open_positions = await self.ledger.list_open_positions()
                 guardian_intents = evaluate_position_guardian(
@@ -301,6 +328,7 @@ class ReplayHarness:
                     book_hub=self.book_hub,
                     settings=self.settings,
                     now_ts=frame.ts,
+                    excluded_strategy_ids=reversal_strat_ids,
                 )
                 for gi in guardian_intents:
                     risk = self.risk_gate.evaluate(
@@ -320,7 +348,41 @@ class ReplayHarness:
                             )
                         )
 
+                if reversal_strat_ids and open_positions:
+                    rev_exits = evaluate_reversal_exits(
+                        positions=open_positions,
+                        strategies_by_id=strategies_by_id,
+                        events_by_id={event.event_id: event},
+                        truths_by_event={event.event_id: truth} if truth is not None else {},
+                        summaries_by_event={event.event_id: summary} if summary is not None else {},
+                        book_hub=self.book_hub,
+                        settings=self.settings,
+                        now_ts=frame.ts,
+                    )
+                    for ri in rev_exits:
+                        risk = self.risk_gate.evaluate(
+                            intent=ri,
+                            event=event,
+                            truth=truth,
+                            settings=self.settings,
+                            bot_running=True,
+                            emergency_halted=False,
+                        )
+                        if risk.approved:
+                            outcomes.append(
+                                await self._submit_and_track_cash(
+                                    intent=ri,
+                                    risk=risk,
+                                    fee_schedule=fee_map.get(ri.market_id),
+                                )
+                            )
+
                 if event.is_tradable and truth is not None:
+                    open_positions = await self.ledger.list_open_positions()
+                    open_buy_orders = await self.ledger.list_orders(
+                        states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
+                        limit=100,
+                    )
                     for strat in strategies:
                         if not strat.enabled:
                             continue
@@ -334,6 +396,77 @@ class ReplayHarness:
                                 timer=self.timer,
                                 now_ts=frame.ts,
                                 settings=self.settings,
+                                weather_summary=summary,
+                            )
+                            for c in evals:
+                                if c.intent is not None:
+                                    risk = self.risk_gate.evaluate(
+                                        intent=c.intent,
+                                        event=event,
+                                        truth=truth,
+                                        settings=self.settings,
+                                        bot_running=True,
+                                        emergency_halted=False,
+                                    )
+                                    if risk.approved:
+                                        outcomes.append(
+                                            await self._submit_and_track_cash(
+                                                intent=c.intent,
+                                                risk=risk,
+                                                fee_schedule=fee_map.get(c.intent.market_id),
+                                            )
+                                        )
+                        elif strat.strategy_type == "low_temp_no":
+                            evals = evaluate_low_temp_eliminator(
+                                strategy=strat,
+                                event=event,
+                                truth=truth,
+                                forecast=forecast,
+                                book_hub=self.book_hub,
+                                timer=self.timer,
+                                now_ts=frame.ts,
+                                settings=self.settings,
+                                weather_summary=summary,
+                            )
+                            for c in evals:
+                                if c.intent is not None:
+                                    risk = self.risk_gate.evaluate(
+                                        intent=c.intent,
+                                        event=event,
+                                        truth=truth,
+                                        settings=self.settings,
+                                        bot_running=True,
+                                        emergency_halted=False,
+                                    )
+                                    if risk.approved:
+                                        outcomes.append(
+                                            await self._submit_and_track_cash(
+                                                intent=c.intent,
+                                                risk=risk,
+                                                fee_schedule=fee_map.get(c.intent.market_id),
+                                            )
+                                        )
+                        elif strat.strategy_type == "high_temp_reversal":
+                            active_ev_ids = {
+                                p.event_id
+                                for p in open_positions
+                                if p.strategy_id == strat.id and p.event_id
+                            } | {
+                                str(o.get("event_id") or "")
+                                for o in open_buy_orders
+                                if o.get("strategy_id") == strat.id and o.get("side") == "BUY"
+                            }
+                            evals = evaluate_high_temp_reversal(
+                                strategy=strat,
+                                event=event,
+                                truth=truth,
+                                forecast=forecast,
+                                book_hub=self.book_hub,
+                                timer=self.timer,
+                                now_ts=frame.ts,
+                                settings=self.settings,
+                                weather_summary=summary,
+                                active_event_ids=active_ev_ids,
                             )
                             for c in evals:
                                 if c.intent is not None:

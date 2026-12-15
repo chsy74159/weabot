@@ -31,6 +31,12 @@ _RMK_NON_6H_TEMP_RE = re.compile(
 _MIN_VALID_TEMP_C = Decimal("-80")
 _MAX_VALID_TEMP_C = Decimal("70")
 _TEMP_6H_TOLERANCE_C = Decimal("0.2")
+_KT_TO_KMH = Decimal("1.852")
+_MPS_TO_KMH = Decimal("3.6")
+_TENTH = Decimal("0.1")
+
+_METAR_WIND_RE = re.compile(r"\b(VRB|\d{3})(\d{2,3})(?:G(\d{2,3}))?(KT|MPS|KMH)\b")
+_METAR_TEMP_DEW_RE = re.compile(r"(?<!\S)(M?\d{2})/(M?\d{2})?(?!\S)")
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,17 @@ class MetarRemarks:
     exact_dewpoint_c: Decimal | None
     six_hour_max_c: Decimal | None
     six_hour_min_c: Decimal | None
+
+
+@dataclass(frozen=True)
+class MetarBodyWeather:
+    """Parsed wind and integer dewpoint from the main METAR body (before RMK)."""
+
+    wind_matched: bool
+    wind_dir_deg: int | None
+    wind_speed_kmh: Decimal | None
+    wind_gust_kmh: Decimal | None
+    body_dewpoint_c: Decimal | None
 
 
 @dataclass(frozen=True)
@@ -61,6 +78,10 @@ class ObservationReading:
     six_hour_min_settlement: int | None = None
     daily_max_settlement: int | None = None
     daily_min_settlement: int | None = None
+    dewpoint_c: Decimal | None = None
+    wind_dir_deg: int | None = None
+    wind_speed_kmh: Decimal | None = None
+    wind_gust_kmh: Decimal | None = None
 
 
 def _decode_signed_tenths(sign_digit: str, digits: str) -> Decimal:
@@ -125,6 +146,60 @@ def parse_metar_remarks(raw_metar: str) -> MetarRemarks:
     )
 
 
+def _convert_wind_to_kmh(val: int, unit: str) -> Decimal:
+    raw = Decimal(val)
+    if unit == "KT":
+        return (raw * _KT_TO_KMH).quantize(_TENTH, rounding=ROUND_HALF_UP)
+    if unit == "MPS":
+        return (raw * _MPS_TO_KMH).quantize(_TENTH, rounding=ROUND_HALF_UP)
+    return raw.quantize(_TENTH, rounding=ROUND_HALF_UP)
+
+
+def _decode_metar_signed_int(token: str) -> Decimal:
+    if token.startswith("M"):
+        return Decimal(-int(token[1:]))
+    return Decimal(int(token))
+
+
+def parse_metar_body(raw_metar: str) -> MetarBodyWeather:
+    """Parse wind direction/speed/gust and body dewpoint from raw METAR before RMK."""
+    raw = (raw_metar or "").strip().upper()
+    body = raw.split(" RMK ", 1)[0]
+
+    wind_matched = False
+    wind_dir_deg: int | None = None
+    wind_speed_kmh: Decimal | None = None
+    wind_gust_kmh: Decimal | None = None
+
+    w_match = _METAR_WIND_RE.search(body)
+    if w_match:
+        wind_matched = True
+        dir_tok, spd_tok, gust_tok, unit_tok = w_match.groups()
+        spd_val = int(spd_tok)
+        wind_speed_kmh = _convert_wind_to_kmh(spd_val, unit_tok)
+        if dir_tok != "VRB":
+            dir_val = int(dir_tok)
+            if not (dir_val == 0 and spd_val == 0) and 0 <= dir_val <= 360:
+                wind_dir_deg = dir_val % 360
+        if gust_tok is not None:
+            wind_gust_kmh = _convert_wind_to_kmh(int(gust_tok), unit_tok)
+
+    body_dewpoint_c: Decimal | None = None
+    td_match = _METAR_TEMP_DEW_RE.search(body)
+    if td_match and td_match.group(2):
+        dew_val = _decode_metar_signed_int(td_match.group(2))
+        if _MIN_VALID_TEMP_C <= dew_val <= _MAX_VALID_TEMP_C:
+            body_dewpoint_c = dew_val
+
+    return MetarBodyWeather(
+        wind_matched=wind_matched,
+        wind_dir_deg=wind_dir_deg,
+        wind_speed_kmh=wind_speed_kmh,
+        wind_gust_kmh=wind_gust_kmh,
+        body_dewpoint_c=body_dewpoint_c,
+    )
+
+
 def round_half_up_int(val: Decimal) -> int:
     """Standard meteorological half-up rounding to whole integer (avoids Python banker's round)."""
     return int(val.quantize(_ONE, rounding=ROUND_HALF_UP))
@@ -153,9 +228,61 @@ def build_observation_reading(
     nws_exact_temp_c: Decimal | None = None,
     daily_max_settlement: int | None = None,
     daily_min_settlement: int | None = None,
+    fallback_dewpoint_c: Decimal | None = None,
+    fallback_wind_dir_deg: int | None = None,
+    fallback_wind_speed_kmh: Decimal | None = None,
+    fallback_wind_gust_kmh: Decimal | None = None,
 ) -> ObservationReading:
     """Build a normalized reading with exact T-group/NWS precision or quantization bounds."""
     remarks = parse_metar_remarks(raw_metar)
+    body_wx = parse_metar_body(raw_metar)
+
+    valid_fb_dew = (
+        fallback_dewpoint_c
+        if fallback_dewpoint_c is not None
+        and fallback_dewpoint_c.is_finite()
+        and _MIN_VALID_TEMP_C <= fallback_dewpoint_c <= _MAX_VALID_TEMP_C
+        else None
+    )
+    if remarks.exact_dewpoint_c is not None:
+        eff_dewpoint_c: Decimal | None = remarks.exact_dewpoint_c
+    elif valid_fb_dew is not None and valid_fb_dew != valid_fb_dew.to_integral_value():
+        eff_dewpoint_c = valid_fb_dew
+    elif body_wx.body_dewpoint_c is not None:
+        eff_dewpoint_c = body_wx.body_dewpoint_c
+    else:
+        eff_dewpoint_c = valid_fb_dew
+
+    if body_wx.wind_matched:
+        eff_wind_dir = body_wx.wind_dir_deg
+    elif fallback_wind_dir_deg is not None and 0 <= fallback_wind_dir_deg <= 360:
+        eff_wind_dir = fallback_wind_dir_deg % 360
+    else:
+        eff_wind_dir = None
+
+    eff_wind_speed = (
+        body_wx.wind_speed_kmh
+        if body_wx.wind_speed_kmh is not None
+        else (
+            fallback_wind_speed_kmh.quantize(_TENTH, rounding=ROUND_HALF_UP)
+            if fallback_wind_speed_kmh is not None
+            and fallback_wind_speed_kmh.is_finite()
+            and fallback_wind_speed_kmh >= Decimal("0")
+            else None
+        )
+    )
+    eff_wind_gust = (
+        body_wx.wind_gust_kmh
+        if body_wx.wind_gust_kmh is not None
+        else (
+            fallback_wind_gust_kmh.quantize(_TENTH, rounding=ROUND_HALF_UP)
+            if fallback_wind_gust_kmh is not None
+            and fallback_wind_gust_kmh.is_finite()
+            and fallback_wind_gust_kmh >= Decimal("0")
+            else None
+        )
+    )
+
     valid_nws_c = (
         nws_exact_temp_c
         if nws_exact_temp_c is not None
@@ -196,6 +323,10 @@ def build_observation_reading(
             six_hour_min_settlement=min6,
             daily_max_settlement=daily_max_settlement,
             daily_min_settlement=daily_min_settlement,
+            dewpoint_c=eff_dewpoint_c,
+            wind_dir_deg=eff_wind_dir,
+            wind_speed_kmh=eff_wind_speed,
+            wind_gust_kmh=eff_wind_gust,
         )
 
     # Fahrenheit (US ASOS)
@@ -225,6 +356,10 @@ def build_observation_reading(
             six_hour_min_settlement=min6_f,
             daily_max_settlement=daily_max_settlement,
             daily_min_settlement=daily_min_settlement,
+            dewpoint_c=eff_dewpoint_c,
+            wind_dir_deg=eff_wind_dir,
+            wind_speed_kmh=eff_wind_speed,
+            wind_gust_kmh=eff_wind_gust,
         )
 
     # Quantized whole-°C fallback: underlying °C lies in [reported_temp_c - 0.5, reported_temp_c + 0.5]
@@ -245,4 +380,8 @@ def build_observation_reading(
         six_hour_min_settlement=min6_f,
         daily_max_settlement=daily_max_settlement,
         daily_min_settlement=daily_min_settlement,
+        dewpoint_c=eff_dewpoint_c,
+        wind_dir_deg=eff_wind_dir,
+        wind_speed_kmh=eff_wind_speed,
+        wind_gust_kmh=eff_wind_gust,
     )

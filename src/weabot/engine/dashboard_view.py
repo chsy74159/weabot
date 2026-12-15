@@ -803,6 +803,16 @@ class DashboardViewBuilder:
                     "precip_mm": str(p.precip_mm),
                     "weather_code": p.weather_code,
                     "shortwave_radiation": str(p.shortwave_radiation),
+                    "wind_direction_deg": p.wind_direction_deg,
+                    "dewpoint_c": str(p.dewpoint_c) if p.dewpoint_c is not None else None,
+                    "relative_humidity_pct": (
+                        str(p.relative_humidity_pct)
+                        if p.relative_humidity_pct is not None
+                        else None
+                    ),
+                    "cloud_cover_pct": (
+                        str(p.cloud_cover_pct) if p.cloud_cover_pct is not None else None
+                    ),
                 }
                 for p in fc
                 if c.clock.now_utc().fromtimestamp(p.ts, tz=tz).date() == local_dt.date()
@@ -854,6 +864,17 @@ class DashboardViewBuilder:
                     "trough_hour": t_hr,
                     "peak_hour_override": ovr.peak_hour if ovr else None,
                     "trough_hour_override": ovr.trough_hour if ovr else None,
+                    "is_coastal": (
+                        ovr.is_coastal_override
+                        if (ovr and ovr.is_coastal_override is not None)
+                        else st.is_coastal
+                    ),
+                    "is_coastal_default": st.is_coastal,
+                    "is_coastal_override": ovr.is_coastal_override if ovr else None,
+                    "has_onshore_sectors": bool(st.onshore_wind_sectors),
+                    "default_foehn_sectors": [list(sec) for sec in st.foehn_wind_sectors],
+                    "foehn_sector_start_deg": ovr.foehn_sector_start_deg if ovr else None,
+                    "foehn_sector_end_deg": ovr.foehn_sector_end_deg if ovr else None,
                     "enabled": ovr.enabled if ovr else True,
                     "daily_cap_usdc": (
                         str(ovr.daily_cap_usdc)

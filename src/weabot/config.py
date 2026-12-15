@@ -282,6 +282,9 @@ class CityOverride(BaseModel):
     hard_min_trough_minute: int | None = Field(default=None, ge=0, le=1439)
     peak_hour: int | None = Field(default=None, ge=0, le=23)
     trough_hour: int | None = Field(default=None, ge=0, le=23)
+    foehn_sector_start_deg: int | None = Field(default=None, ge=0, le=360)
+    foehn_sector_end_deg: int | None = Field(default=None, ge=0, le=360)
+    is_coastal_override: bool | None = None
 
     @model_validator(mode="after")
     def _sync_hours_and_minutes(self) -> CityOverride:
@@ -293,6 +296,14 @@ class CityOverride(BaseModel):
             self.hard_min_trough_minute = self.trough_hour * 60
         elif self.hard_min_trough_minute is not None and self.trough_hour is None:
             self.trough_hour = self.hard_min_trough_minute // 60
+        return self
+
+    @model_validator(mode="after")
+    def _validate_foehn_sector_pair(self) -> CityOverride:
+        if (self.foehn_sector_start_deg is None) != (self.foehn_sector_end_deg is None):
+            raise ValueError(
+                "foehn_sector_start_deg and foehn_sector_end_deg must both be provided or both omitted"
+            )
         return self
 
 

@@ -32,6 +32,10 @@ class HourlyForecastPoint:
     weather_code: int = 0
     wind_speed_kmh: Decimal = Decimal("0")
     shortwave_radiation: Decimal = Decimal("0")
+    wind_direction_deg: int | None = None
+    dewpoint_c: Decimal | None = None
+    relative_humidity_pct: Decimal | None = None
+    cloud_cover_pct: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +56,7 @@ class StationDailyTruth:
     max_observed_ts: int | None
     min_observed_ts: int | None
     report_age_seconds: float | None
+    day_readings: tuple[ObservationReading, ...] = ()
 
     @property
     def is_fresh(self) -> bool:
@@ -114,6 +119,7 @@ def build_station_daily_truth(
             max_observed_ts=None,
             min_observed_ts=None,
             report_age_seconds=overall_age,
+            day_readings=(),
         )
 
     latest = day_readings[-1]
@@ -173,6 +179,7 @@ def build_station_daily_truth(
         max_observed_ts=max_obs_ts,
         min_observed_ts=min_obs_ts,
         report_age_seconds=overall_age,
+        day_readings=tuple(day_readings),
     )
 
 

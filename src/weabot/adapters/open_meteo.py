@@ -25,6 +25,10 @@ def parse_open_meteo_hourly(payload: dict[str, Any]) -> list[HourlyForecastPoint
     p_mms = hourly.get("precipitation") or []
     codes = hourly.get("weather_code") or []
     winds = hourly.get("wind_speed_10m") or []
+    wind_dirs = hourly.get("wind_direction_10m") or []
+    dewpoints = hourly.get("dew_point_2m") or []
+    rhs = hourly.get("relative_humidity_2m") or []
+    clouds = hourly.get("cloud_cover") or []
     rads = hourly.get("shortwave_radiation") or []
 
     points: list[HourlyForecastPoint] = []
@@ -37,6 +41,10 @@ def parse_open_meteo_hourly(payload: dict[str, Any]) -> list[HourlyForecastPoint
                 if isinstance(t_raw, (int, float))
                 else int(datetime.fromisoformat(str(t_raw).replace("Z", "+00:00")).timestamp())
             )
+            wdir_raw = wind_dirs[idx] if idx < len(wind_dirs) else None
+            dew_raw = dewpoints[idx] if idx < len(dewpoints) else None
+            rh_raw = rhs[idx] if idx < len(rhs) else None
+            cloud_raw = clouds[idx] if idx < len(clouds) else None
             points.append(
                 HourlyForecastPoint(
                     ts=ts,
@@ -56,6 +64,12 @@ def parse_open_meteo_hourly(payload: dict[str, Any]) -> list[HourlyForecastPoint
                     shortwave_radiation=Decimal(
                         str(rads[idx] if idx < len(rads) and rads[idx] is not None else 0)
                     ),
+                    wind_direction_deg=(
+                        int(round(float(wdir_raw))) % 360 if wdir_raw is not None else None
+                    ),
+                    dewpoint_c=Decimal(str(dew_raw)) if dew_raw is not None else None,
+                    relative_humidity_pct=Decimal(str(rh_raw)) if rh_raw is not None else None,
+                    cloud_cover_pct=Decimal(str(cloud_raw)) if cloud_raw is not None else None,
                 )
             )
         except Exception:
@@ -173,7 +187,7 @@ class OpenMeteoAdapter:
                 "latitude": ",".join(str(s.lat) for s in batch),
                 "longitude": ",".join(str(s.lon) for s in batch),
                 "elevation": ",".join(str(s.elevation_m) for s in batch),
-                "hourly": "temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,shortwave_radiation",
+                "hourly": "temperature_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m,dew_point_2m,relative_humidity_2m,cloud_cover,shortwave_radiation",
                 "daily": "sunset",
                 "timeformat": "unixtime",
                 "timezone": "UTC",

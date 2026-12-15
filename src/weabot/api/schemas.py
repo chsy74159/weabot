@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from ..config import (
     CityOverride,
@@ -52,6 +52,17 @@ class CityConfigUpdateRequest(BaseModel):
     daily_cap_usdc: Decimal | None = Field(default=None, ge=Decimal("0"))
     peak_hour: int | None = Field(default=None, ge=0, le=23)
     trough_hour: int | None = Field(default=None, ge=0, le=23)
+    foehn_sector_start_deg: int | None = Field(default=None, ge=0, le=360)
+    foehn_sector_end_deg: int | None = Field(default=None, ge=0, le=360)
+    is_coastal_override: bool | None = None
+
+    @model_validator(mode="after")
+    def _validate_foehn_sector_pair(self) -> CityConfigUpdateRequest:
+        if (self.foehn_sector_start_deg is None) != (self.foehn_sector_end_deg is None):
+            raise ValueError(
+                "foehn_sector_start_deg and foehn_sector_end_deg must both be provided or both omitted"
+            )
+        return self
 
 
 class AiTestRequest(BaseModel):

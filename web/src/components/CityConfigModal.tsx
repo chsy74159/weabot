@@ -12,6 +12,9 @@ interface CityConfigModalProps {
       daily_cap_usdc: string | null;
       peak_hour: number | null;
       trough_hour: number | null;
+      foehn_sector_start_deg?: number | null;
+      foehn_sector_end_deg?: number | null;
+      is_coastal_override?: boolean | null;
     },
   ) => Promise<boolean>;
   onClose: () => void;
@@ -27,6 +30,10 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
   const [dailyCap, setDailyCap] = useState('');
   const [peakHour, setPeakHour] = useState('');
   const [troughHour, setTroughHour] = useState('');
+  const [foehnStart, setFoehnStart] = useState('');
+  const [foehnEnd, setFoehnEnd] = useState('');
+  const [foehnError, setFoehnError] = useState<string | null>(null);
+  const [coastalMode, setCoastalMode] = useState<'default' | 'coastal' | 'inland'>('default');
 
   useEffect(() => {
     if (!station) return;
@@ -34,17 +41,51 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
     setDailyCap(station.daily_cap_override_usdc != null ? station.daily_cap_override_usdc : '');
     setPeakHour(station.peak_hour_override != null ? String(station.peak_hour_override) : '');
     setTroughHour(station.trough_hour_override != null ? String(station.trough_hour_override) : '');
+    setFoehnStart(
+      station.foehn_sector_start_deg != null ? String(station.foehn_sector_start_deg) : '',
+    );
+    setFoehnEnd(
+      station.foehn_sector_end_deg != null ? String(station.foehn_sector_end_deg) : '',
+    );
+    setFoehnError(null);
+    setCoastalMode(
+      station.is_coastal_override === true
+        ? 'coastal'
+        : station.is_coastal_override === false
+        ? 'inland'
+        : 'default',
+    );
   }, [station]);
 
   if (!station) return null;
 
+  const canForceCoastal = Boolean(station.has_onshore_sectors || station.is_coastal_default);
+
+  const defaultFoehnLabel =
+    station.default_foehn_sectors && station.default_foehn_sectors.length > 0
+      ? station.default_foehn_sectors.map(([s, e]) => `${s}°–${e}°`).join(', ')
+      : '未预设';
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const startTrimmed = foehnStart.trim();
+    const endTrimmed = foehnEnd.trim();
+    const hasFoehnStart = startTrimmed !== '';
+    const hasFoehnEnd = endTrimmed !== '';
+    if (hasFoehnStart !== hasFoehnEnd) {
+      setFoehnError('焚风起始角与结束角需同时填写或同时留空');
+      return;
+    }
+    setFoehnError(null);
     const ok = await onSave(station.city, {
       enabled,
       daily_cap_usdc: dailyCap.trim() ? dailyCap.trim() : null,
       peak_hour: peakHour.trim() !== '' ? Number(peakHour) : null,
       trough_hour: troughHour.trim() !== '' ? Number(troughHour) : null,
+      foehn_sector_start_deg: hasFoehnStart ? Number(startTrimmed) : null,
+      foehn_sector_end_deg: hasFoehnEnd ? Number(endTrimmed) : null,
+      is_coastal_override:
+        coastalMode === 'coastal' ? true : coastalMode === 'inland' ? false : null,
     });
     if (ok) {
       onClose();
@@ -132,6 +173,76 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
                 placeholder={`默认 ${station.trough_hour ?? 8}（留空走全局默认）`}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-slate-100"
               />
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-amber-500/25 bg-slate-950/60 p-3 space-y-2.5">
+            <div className="text-[11px] font-medium text-amber-300">
+              反转策略气象地形画像 (可选 · 内置焚风: {defaultFoehnLabel})
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="block text-slate-400 mb-1">焚风起始角 (0-360°)</label>
+                <input
+                  type="number"
+                  min="0"
+                  max="360"
+                  value={foehnStart}
+                  onChange={(e) => {
+                    setFoehnStart(e.target.value);
+                    setFoehnError(null);
+                  }}
+                  placeholder="留空走内置"
+                  className={`w-full rounded-lg border ${
+                    foehnError ? 'border-rose-500/70' : 'border-slate-700'
+                  } bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100`}
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">焚风结束角 (0-360°)</label>
+                <input
+                  type="number"
+                  min="0"
+                  max="360"
+                  value={foehnEnd}
+                  onChange={(e) => {
+                    setFoehnEnd(e.target.value);
+                    setFoehnError(null);
+                  }}
+                  placeholder="留空走内置"
+                  className={`w-full rounded-lg border ${
+                    foehnError ? 'border-rose-500/70' : 'border-slate-700'
+                  } bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100`}
+                />
+              </div>
+            </div>
+            {foehnError && (
+              <p className="text-[11px] text-rose-400" role="alert">
+                {foehnError}
+              </p>
+            )}
+            <div>
+              <label className="block text-slate-400 mb-1">
+                沿海海风属性 (内置默认: {station.is_coastal_default ? '沿海' : '内陆'})
+              </label>
+              <select
+                value={coastalMode}
+                onChange={(e) =>
+                  setCoastalMode(e.target.value as 'default' | 'coastal' | 'inland')
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-100"
+              >
+                <option value="default">跟随内置默认</option>
+                <option value="coastal" disabled={!canForceCoastal}>
+                  {canForceCoastal ? '强制设为沿海站' : '强制设为沿海站 (当前站无向岸风扇区预设)'}
+                </option>
+                <option value="inland">强制设为内陆站</option>
+              </select>
+              {!canForceCoastal && coastalMode === 'coastal' && (
+                <p className="mt-1 text-[11px] text-amber-300/90">
+                  当前站无向岸风扇区预设，历史“强制沿海”配置不会触发海风因子；建议改回“跟随内置默认”或“强制设为内陆站”。
+                </p>
+              )}
             </div>
           </div>
 

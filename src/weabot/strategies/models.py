@@ -13,6 +13,7 @@ StrategyType = Literal[
     "tail_limit_maker",
     "low_temp_no",
     "flash_dislocation",
+    "high_temp_reversal",
 ]
 TakerOrderType = Literal["IOC", "FOK"]
 OrderSizeMode = Literal["usdc", "shares"]
@@ -23,6 +24,7 @@ RepricePolicy = Literal[
     "keep_until_expiry",
 ]
 FlashTargetSide = Literal["BUY_NO", "BUY_YES", "BOTH"]
+ReversalTargetMode = Literal["buy_consensus_no", "buy_next_yes"]
 
 _LEGACY_REPRICE_MAP: dict[str, str] = {
     "CANCEL_ONLY": "cancel_and_cooldown",
@@ -115,6 +117,36 @@ class StrategyConfig(BaseModel):
     safety_peak_time_check: bool = True
     safety_temp_gap: Decimal = Field(default=Decimal("1.0"), ge=Decimal("0"), le=Decimal("10"))
 
+    # High-Temp Reversal Hunter (Type A upward breakout)
+    observe_only: bool = False
+    reversal_target_mode: ReversalTargetMode = "buy_consensus_no"
+    reversal_min_score: int = Field(default=45, ge=10, le=100)
+    reversal_consensus_min_bid: Decimal = Field(
+        default=Decimal("0.80"), ge=Decimal("0.50"), lt=Decimal("1")
+    )
+    reversal_consensus_max_bid: Decimal = Field(
+        default=Decimal("0.96"), gt=Decimal("0.50"), lt=Decimal("1")
+    )
+    reversal_min_entry_price: Decimal = Field(
+        default=Decimal("0.02"), gt=Decimal("0"), lt=Decimal("0.50")
+    )
+    reversal_max_entry_price: Decimal = Field(
+        default=Decimal("0.22"), gt=Decimal("0"), le=Decimal("0.50")
+    )
+    reversal_hard_max_gap_c: Decimal = Field(
+        default=Decimal("2.2"), gt=Decimal("0"), le=Decimal("6")
+    )
+    reversal_peak_buffer_hours: Decimal = Field(
+        default=Decimal("0.5"), ge=Decimal("-2"), le=Decimal("4")
+    )
+    reversal_auto_exit_enabled: bool = True
+    reversal_take_profit_multiple: Decimal = Field(
+        default=Decimal("2.5"), ge=Decimal("1.2"), le=Decimal("20")
+    )
+    reversal_time_stop_hours: Decimal = Field(
+        default=Decimal("1.0"), ge=Decimal("0.25"), le=Decimal("6")
+    )
+
     @field_validator("reprice_policy", mode="before")
     @classmethod
     def _normalize_reprice_policy(cls, v: Any) -> Any:
@@ -150,6 +182,10 @@ class StrategyConfig(BaseModel):
             raise ValueError("fast_yes_min_price must be <= fast_yes_max_price")
         if self.fast_trigger_price >= self.fast_max_price_release:
             raise ValueError("fast_trigger_price must be < fast_max_price_release")
+        if self.reversal_consensus_min_bid > self.reversal_consensus_max_bid:
+            raise ValueError("reversal_consensus_min_bid must be <= reversal_consensus_max_bid")
+        if self.reversal_min_entry_price > self.reversal_max_entry_price:
+            raise ValueError("reversal_min_entry_price must be <= reversal_max_entry_price")
         self.post_only = self.strict_maker
         self.min_bid2_support = self.min_bid2_price
         return self
@@ -219,6 +255,35 @@ class StrategyUpdate(BaseModel):
     safety_weather_check: bool | None = None
     safety_peak_time_check: bool | None = None
     safety_temp_gap: Decimal | None = Field(default=None, ge=Decimal("0"), le=Decimal("10"))
+
+    observe_only: bool | None = None
+    reversal_target_mode: ReversalTargetMode | None = None
+    reversal_min_score: int | None = Field(default=None, ge=10, le=100)
+    reversal_consensus_min_bid: Decimal | None = Field(
+        default=None, ge=Decimal("0.50"), lt=Decimal("1")
+    )
+    reversal_consensus_max_bid: Decimal | None = Field(
+        default=None, gt=Decimal("0.50"), lt=Decimal("1")
+    )
+    reversal_min_entry_price: Decimal | None = Field(
+        default=None, gt=Decimal("0"), lt=Decimal("0.50")
+    )
+    reversal_max_entry_price: Decimal | None = Field(
+        default=None, gt=Decimal("0"), le=Decimal("0.50")
+    )
+    reversal_hard_max_gap_c: Decimal | None = Field(
+        default=None, gt=Decimal("0"), le=Decimal("6")
+    )
+    reversal_peak_buffer_hours: Decimal | None = Field(
+        default=None, ge=Decimal("-2"), le=Decimal("4")
+    )
+    reversal_auto_exit_enabled: bool | None = None
+    reversal_take_profit_multiple: Decimal | None = Field(
+        default=None, ge=Decimal("1.2"), le=Decimal("20")
+    )
+    reversal_time_stop_hours: Decimal | None = Field(
+        default=None, ge=Decimal("0.25"), le=Decimal("6")
+    )
 
     @field_validator("reprice_policy", mode="before")
     @classmethod

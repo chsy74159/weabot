@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Sequence
 from urllib.parse import parse_qs, urlparse
 
 from .units import TempUnit
@@ -45,6 +45,32 @@ class StationSpec:
     schedule_type: ScheduleType
     hard_min_peak_minute: int = 960  # 16:00 local time default
     hard_min_trough_minute: int = 480  # 08:00 local time default
+    foehn_wind_sectors: tuple[tuple[int, int], ...] = ()
+    is_coastal: bool = False
+    onshore_wind_sectors: tuple[tuple[int, int], ...] = ()
+    typical_seabreeze_hour: int | None = None
+
+
+def is_wind_in_sectors(
+    wind_dir_deg: int | None,
+    sectors: Sequence[tuple[int, int]],
+) -> bool:
+    """Return True if wind_dir_deg (0-359) lies inside any [start, end] sector (supports 360° wrap)."""
+    if wind_dir_deg is None or not sectors:
+        return False
+    w = wind_dir_deg % 360
+    for start_raw, end_raw in sectors:
+        if abs(end_raw - start_raw) >= 360:
+            return True
+        start = start_raw % 360
+        end = end_raw % 360
+        if start <= end:
+            if start <= w <= end:
+                return True
+        else:
+            if w >= start or w <= end:
+                return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -73,6 +99,10 @@ def _s(
     schedule_type: ScheduleType | None = None,
     hard_min_peak_minute: int = 960,
     hard_min_trough_minute: int = 480,
+    foehn_wind_sectors: tuple[tuple[int, int], ...] = (),
+    is_coastal: bool = False,
+    onshore_wind_sectors: tuple[tuple[int, int], ...] = (),
+    typical_seabreeze_hour: int | None = None,
 ) -> StationSpec:
     if resolution_url is None:
         resolution_url = (
@@ -102,6 +132,10 @@ def _s(
         schedule_type=schedule_type,
         hard_min_peak_minute=hard_min_peak_minute,
         hard_min_trough_minute=hard_min_trough_minute,
+        foehn_wind_sectors=foehn_wind_sectors,
+        is_coastal=is_coastal,
+        onshore_wind_sectors=onshore_wind_sectors,
+        typical_seabreeze_hour=typical_seabreeze_hour,
     )
 
 
@@ -114,6 +148,9 @@ _STATIONS: tuple[StationSpec, ...] = (
         source_type="HKO",
         resolution_url="https://www.weather.gov.hk/en/cis/climat.htm",
         hard_min_peak_minute=930,
+        is_coastal=True,
+        onshore_wind_sectors=((90, 200),),
+        typical_seabreeze_hour=13,
     ),
     _s(
         "Jinan", "济南", "Jinan Yaoqiang International Airport", "ZSJN",
@@ -121,49 +158,50 @@ _STATIONS: tuple[StationSpec, ...] = (
         source_type="WUNDERGROUND",
         resolution_url="https://www.wunderground.com/history/daily/cn/jinan/ZSJN",
         hard_min_peak_minute=930,
+        foehn_wind_sectors=((180, 245),),
     ),
     # --- NOAA WRH METAR: US ASOS (°F) — calibrated to NWS official ASOS sensor coordinates ---
-    _s("New York", "纽约", "LaGuardia Airport (KLGA)", "KLGA", "America/New_York", 40.77917, -73.88000, 6, "F", hard_min_peak_minute=990),
+    _s("New York", "纽约", "LaGuardia Airport (KLGA)", "KLGA", "America/New_York", 40.77917, -73.88000, 6, "F", hard_min_peak_minute=990, is_coastal=True, onshore_wind_sectors=((130, 210),), typical_seabreeze_hour=13),
     _s("Chicago", "芝加哥", "Chicago O'Hare Intl Airport (KORD)", "KORD", "America/Chicago", 41.97972, -87.90444, 203, "F", hard_min_peak_minute=960),
-    _s("Denver", "丹佛", "Denver Intl Airport (KDEN)", "KDEN", "America/Denver", 39.84658, -104.65622, 1647, "F", hard_min_peak_minute=960),
+    _s("Denver", "丹佛", "Denver Intl Airport (KDEN)", "KDEN", "America/Denver", 39.84658, -104.65622, 1647, "F", hard_min_peak_minute=960, foehn_wind_sectors=((230, 305),)),
     _s("Dallas", "达拉斯", "Dallas Love Field (KDAL)", "KDAL", "America/Chicago", 32.85416, -96.85506, 145, "F", hard_min_peak_minute=960),
-    _s("Houston", "休斯敦", "William P. Hobby Airport (KHOU)", "KHOU", "America/Chicago", 29.63750, -95.28250, 14, "F", hard_min_peak_minute=960),
-    _s("Miami", "迈阿密", "Miami International Airport (KMIA)", "KMIA", "America/New_York", 25.79056, -80.31639, 3, "F", hard_min_peak_minute=930),
+    _s("Houston", "休斯敦", "William P. Hobby Airport (KHOU)", "KHOU", "America/Chicago", 29.63750, -95.28250, 14, "F", hard_min_peak_minute=960, is_coastal=True, onshore_wind_sectors=((130, 200),), typical_seabreeze_hour=13),
+    _s("Miami", "迈阿密", "Miami International Airport (KMIA)", "KMIA", "America/New_York", 25.79056, -80.31639, 3, "F", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((60, 150),), typical_seabreeze_hour=13),
     _s("Atlanta", "亚特兰大", "Hartsfield-Jackson Atlanta Intl (KATL)", "KATL", "America/New_York", 33.64028, -84.42694, 313, "F", hard_min_peak_minute=960),
     _s("Austin", "奥斯汀", "Austin-Bergstrom Intl (KAUS)", "KAUS", "America/Chicago", 30.18304, -97.67987, 148, "F", hard_min_peak_minute=960),
-    _s("Seattle", "西雅图", "Seattle-Tacoma Intl (KSEA)", "KSEA", "America/Los_Angeles", 47.44472, -122.31361, 130, "F", hard_min_peak_minute=960),
-    _s("Los Angeles", "洛杉矶", "Los Angeles Intl Airport (KLAX)", "KLAX", "America/Los_Angeles", 33.93806, -118.38889, 38, "F", hard_min_peak_minute=930),
-    _s("San Francisco", "旧金山", "San Francisco Intl Airport (KSFO)", "KSFO", "America/Los_Angeles", 37.61961, -122.36558, 3, "F", hard_min_peak_minute=930),
+    _s("Seattle", "西雅图", "Seattle-Tacoma Intl (KSEA)", "KSEA", "America/Los_Angeles", 47.44472, -122.31361, 130, "F", hard_min_peak_minute=960, is_coastal=True, onshore_wind_sectors=((210, 300),), typical_seabreeze_hour=13),
+    _s("Los Angeles", "洛杉矶", "Los Angeles Intl Airport (KLAX)", "KLAX", "America/Los_Angeles", 33.93806, -118.38889, 38, "F", hard_min_peak_minute=930, foehn_wind_sectors=((20, 110),), is_coastal=True, onshore_wind_sectors=((220, 290),), typical_seabreeze_hour=13),
+    _s("San Francisco", "旧金山", "San Francisco Intl Airport (KSFO)", "KSFO", "America/Los_Angeles", 37.61961, -122.36558, 3, "F", hard_min_peak_minute=930, foehn_wind_sectors=((30, 110),), is_coastal=True, onshore_wind_sectors=((250, 320),), typical_seabreeze_hour=13),
     # --- NOAA WRH METAR: Global ICAO (°C) ---
-    _s("Taipei", "台北", "Taipei Songshan Airport (RCSS)", "RCSS", "Asia/Taipei", 25.0694, 121.5525, 8, "C", hard_min_peak_minute=930),
+    _s("Taipei", "台北", "Taipei Songshan Airport (RCSS)", "RCSS", "Asia/Taipei", 25.0694, 121.5525, 8, "C", hard_min_peak_minute=930, foehn_wind_sectors=((100, 170),), is_coastal=True, onshore_wind_sectors=((280, 350),), typical_seabreeze_hour=13),
     _s("Zhengzhou", "郑州", "Zhengzhou Xinzheng Intl (ZHCC)", "ZHCC", "Asia/Shanghai", 34.5197, 113.8408, 151, "C", hard_min_peak_minute=930),
-    _s("Wellington", "惠灵顿", "Wellington Intl Airport (NZWN)", "NZWN", "Pacific/Auckland", -41.3272, 174.8053, 13, "C", hard_min_peak_minute=930),
-    _s("Amsterdam", "阿姆斯特丹", "Amsterdam Schiphol (EHAM)", "EHAM", "Europe/Amsterdam", 52.3150, 4.7900, -2, "C", hard_min_peak_minute=960),
+    _s("Wellington", "惠灵顿", "Wellington Intl Airport (NZWN)", "NZWN", "Pacific/Auckland", -41.3272, 174.8053, 13, "C", hard_min_peak_minute=930, foehn_wind_sectors=((290, 355),), is_coastal=True, onshore_wind_sectors=((150, 210),), typical_seabreeze_hour=14),
+    _s("Amsterdam", "阿姆斯特丹", "Amsterdam Schiphol (EHAM)", "EHAM", "Europe/Amsterdam", 52.3150, 4.7900, -2, "C", hard_min_peak_minute=960, is_coastal=True, onshore_wind_sectors=((240, 320),), typical_seabreeze_hour=13),
     _s("Ankara", "安卡拉", "Ankara Esenboga Intl (LTAC)", "LTAC", "Europe/Istanbul", 40.1281, 32.9951, 953, "C", hard_min_peak_minute=960),
-    _s("Beijing", "北京", "Beijing Capital Intl (ZBAA)", "ZBAA", "Asia/Shanghai", 40.0799, 116.6031, 35, "C", hard_min_peak_minute=930),
-    _s("Shanghai", "上海", "Shanghai Pudong Intl (ZSPD)", "ZSPD", "Asia/Shanghai", 31.1443, 121.8083, 4, "C", hard_min_peak_minute=930),
+    _s("Beijing", "北京", "Beijing Capital Intl (ZBAA)", "ZBAA", "Asia/Shanghai", 40.0799, 116.6031, 35, "C", hard_min_peak_minute=930, foehn_wind_sectors=((270, 335),)),
+    _s("Shanghai", "上海", "Shanghai Pudong Intl (ZSPD)", "ZSPD", "Asia/Shanghai", 31.1443, 121.8083, 4, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((70, 150),), typical_seabreeze_hour=13),
     _s("Guangzhou", "广州", "Guangzhou Baiyun Intl (ZGGG)", "ZGGG", "Asia/Shanghai", 23.3924, 113.2988, 15, "C", hard_min_peak_minute=930),
-    _s("Shenzhen", "深圳", "Shenzhen Bao'an Intl (ZGSZ)", "ZGSZ", "Asia/Shanghai", 22.6390, 113.8030, 4, "C", hard_min_peak_minute=930),
+    _s("Shenzhen", "深圳", "Shenzhen Bao'an Intl (ZGSZ)", "ZGSZ", "Asia/Shanghai", 22.6390, 113.8030, 4, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((130, 220),), typical_seabreeze_hour=13),
     _s("Chengdu", "成都", "Chengdu Shuangliu Intl (ZUUU)", "ZUUU", "Asia/Shanghai", 30.5785, 103.9471, 495, "C", hard_min_peak_minute=990),
     _s("Chongqing", "重庆", "Chongqing Jiangbei Intl (ZUCK)", "ZUCK", "Asia/Shanghai", 29.7192, 106.6417, 416, "C", hard_min_peak_minute=930),
     _s("Wuhan", "武汉", "Wuhan Tianhe Intl (ZHHH)", "ZHHH", "Asia/Shanghai", 30.7838, 114.2081, 35, "C", hard_min_peak_minute=930),
-    _s("Qingdao", "青岛", "Qingdao Jiaodong Intl (ZSQD)", "ZSQD", "Asia/Shanghai", 36.3647, 120.0972, 10, "C", hard_min_peak_minute=930),
-    _s("Tokyo", "东京", "Tokyo Haneda Airport (RJTT)", "RJTT", "Asia/Tokyo", 35.5494, 139.7798, 11, "C", hard_min_peak_minute=930),
-    _s("Seoul", "首尔", "Incheon Intl Airport (RKSI)", "RKSI", "Asia/Seoul", 37.4690, 126.4510, 7, "C", hard_min_peak_minute=930),
-    _s("Busan", "釜山", "Gimhae Intl Airport (RKPK)", "RKPK", "Asia/Seoul", 35.1795, 128.9382, 2, "C", hard_min_peak_minute=930),
-    _s("Singapore", "新加坡", "Singapore Changi Airport (WSSS)", "WSSS", "Asia/Singapore", 1.3680, 103.9820, 17, "C", hard_min_peak_minute=930),
+    _s("Qingdao", "青岛", "Qingdao Jiaodong Intl (ZSQD)", "ZSQD", "Asia/Shanghai", 36.3647, 120.0972, 10, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((120, 210),), typical_seabreeze_hour=13),
+    _s("Tokyo", "东京", "Tokyo Haneda Airport (RJTT)", "RJTT", "Asia/Tokyo", 35.5494, 139.7798, 11, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((130, 210),), typical_seabreeze_hour=13),
+    _s("Seoul", "首尔", "Incheon Intl Airport (RKSI)", "RKSI", "Asia/Seoul", 37.4690, 126.4510, 7, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((230, 310),), typical_seabreeze_hour=13),
+    _s("Busan", "釜山", "Gimhae Intl Airport (RKPK)", "RKPK", "Asia/Seoul", 35.1795, 128.9382, 2, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((140, 230),), typical_seabreeze_hour=13),
+    _s("Singapore", "新加坡", "Singapore Changi Airport (WSSS)", "WSSS", "Asia/Singapore", 1.3680, 103.9820, 17, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((110, 200),), typical_seabreeze_hour=13),
     _s("Kuala Lumpur", "吉隆坡", "Kuala Lumpur Intl (WMKK)", "WMKK", "Asia/Kuala_Lumpur", 2.7456, 101.7099, 21, "C", hard_min_peak_minute=930),
-    _s("Manila", "马尼拉", "Ninoy Aquino Intl (RPLL)", "RPLL", "Asia/Manila", 14.5070, 121.0040, 15, "C", hard_min_peak_minute=930),
+    _s("Manila", "马尼拉", "Ninoy Aquino Intl (RPLL)", "RPLL", "Asia/Manila", 14.5070, 121.0040, 15, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((220, 300),), typical_seabreeze_hour=13),
     _s("Lucknow", "勒克瑙", "Chaudhary Charan Singh Intl (VILK)", "VILK", "Asia/Kolkata", 26.7606, 80.8893, 125, "C", hard_min_peak_minute=930),
     _s("Karachi", "卡拉奇", "Jinnah Intl Airport (OPKC)", "OPKC", "Asia/Karachi", 24.9020, 67.1390, 20, "C", hard_min_peak_minute=930),
     _s("Jeddah", "吉达", "King Abdulaziz Intl (OEJN)", "OEJN", "Asia/Riyadh", 21.6850, 39.1660, 8, "C", hard_min_peak_minute=930),
-    _s("Tel Aviv", "特拉维夫", "Ben Gurion Intl (LLBG)", "LLBG", "Asia/Jerusalem", 32.0055, 34.8854, 41, "C", hard_min_peak_minute=930),
+    _s("Tel Aviv", "特拉维夫", "Ben Gurion Intl (LLBG)", "LLBG", "Asia/Jerusalem", 32.0055, 34.8854, 41, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((250, 320),), typical_seabreeze_hour=13),
     _s("Istanbul", "伊斯坦布尔", "Istanbul Airport (LTFM)", "LTFM", "Europe/Istanbul", 41.2620, 28.7400, 99, "C", hard_min_peak_minute=960),
     _s("London", "伦敦", "London City Airport (EGLC)", "EGLC", "Europe/London", 51.5048, 0.0495, 6, "C", hard_min_peak_minute=960),
     _s("Paris", "巴黎", "Paris-Le Bourget Airport (LFPB)", "LFPB", "Europe/Paris", 48.9670, 2.4280, 50, "C", hard_min_peak_minute=960),
-    _s("Munich", "慕尼黑", "Munich Airport (EDDM)", "EDDM", "Europe/Berlin", 48.3480, 11.8130, 445, "C", hard_min_peak_minute=960),
+    _s("Munich", "慕尼黑", "Munich Airport (EDDM)", "EDDM", "Europe/Berlin", 48.3480, 11.8130, 445, "C", hard_min_peak_minute=960, foehn_wind_sectors=((140, 220),)),
     _s("Madrid", "马德里", "Madrid-Barajas Airport (LEMD)", "LEMD", "Europe/Madrid", 40.4660, -3.5550, 589, "C", hard_min_peak_minute=990),
-    _s("Milan", "米兰", "Milan Malpensa Airport (LIMC)", "LIMC", "Europe/Rome", 45.6301, 8.7255, 234, "C", hard_min_peak_minute=960),
+    _s("Milan", "米兰", "Milan Malpensa Airport (LIMC)", "LIMC", "Europe/Rome", 45.6301, 8.7255, 234, "C", hard_min_peak_minute=960, foehn_wind_sectors=((315, 45),)),
     _s("Warsaw", "华沙", "Warsaw Chopin Airport (EPWA)", "EPWA", "Europe/Warsaw", 52.1657, 20.9671, 110, "C", hard_min_peak_minute=960),
     _s("Moscow", "莫斯科", "Vnukovo Intl Airport (UUWW)", "UUWW", "Europe/Moscow", 55.5920, 37.2610, 195, "C", hard_min_peak_minute=960),
     _s("Helsinki", "赫尔辛基", "Helsinki-Vantaa Airport (EFHK)", "EFHK", "Europe/Helsinki", 60.3270, 24.9570, 56, "C", hard_min_peak_minute=960),
@@ -171,8 +209,8 @@ _STATIONS: tuple[StationSpec, ...] = (
     _s("Mexico City", "墨西哥城", "Benito Juarez Intl (MMMX)", "MMMX", "America/Mexico_City", 19.4363, -99.0721, 2230, "C", hard_min_peak_minute=930),
     _s("Panama City", "巴拿马城", "Marcos A. Gelabert Intl (MPMG)", "MPMG", "America/Panama", 8.9733, -79.5556, 9, "C", hard_min_peak_minute=900),
     _s("Sao Paulo", "圣保罗", "Sao Paulo-Guarulhos Intl (SBGR)", "SBGR", "America/Sao_Paulo", -23.4356, -46.4731, 750, "C", hard_min_peak_minute=930),
-    _s("Buenos Aires", "布宜诺斯艾利斯", "Ministro Pistarini Intl (SAEZ)", "SAEZ", "America/Argentina/Buenos_Aires", -34.8222, -58.5358, 20, "C", hard_min_peak_minute=930),
-    _s("Cape Town", "开普敦", "Cape Town Intl Airport (FACT)", "FACT", "Africa/Johannesburg", -33.9648, 18.6017, 46, "C", hard_min_peak_minute=930),
+    _s("Buenos Aires", "布宜诺斯艾利斯", "Ministro Pistarini Intl (SAEZ)", "SAEZ", "America/Argentina/Buenos_Aires", -34.8222, -58.5358, 20, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((40, 130),), typical_seabreeze_hour=14),
+    _s("Cape Town", "开普敦", "Cape Town Intl Airport (FACT)", "FACT", "Africa/Johannesburg", -33.9648, 18.6017, 46, "C", hard_min_peak_minute=930, is_coastal=True, onshore_wind_sectors=((150, 240),), typical_seabreeze_hour=13),
 )
 
 STATION_REGISTRY: dict[str, StationSpec] = {s.city: s for s in _STATIONS}

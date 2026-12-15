@@ -30,11 +30,51 @@ _INCREMENTAL_HOURS = "3"
 _FULL_HOURS = "24"
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.8, 1.8)
+_KT_TO_KMH = Decimal("1.852")
+_MPS_TO_KMH = Decimal("3.6")
 _PRECISION_RANK: dict[str, int] = {
     "QUANTIZED_F": 0,
     "EXACT_T_GROUP_F": 1,
     "EXACT_C": 2,
 }
+
+
+def _opt_decimal(val: Any) -> Decimal | None:
+    if val is None or val == "":
+        return None
+    try:
+        d = Decimal(str(val))
+        return d if d.is_finite() else None
+    except Exception:
+        return None
+
+
+def _opt_wind_dir(val: Any) -> int | None:
+    if val is None or val == "" or str(val).strip().upper() == "VRB":
+        return None
+    try:
+        deg = int(round(float(val)))
+        return deg % 360 if 0 <= deg <= 360 else None
+    except Exception:
+        return None
+
+
+def _nws_speed_to_kmh(obj: Any) -> Decimal | None:
+    if not isinstance(obj, dict):
+        return None
+    val = _opt_decimal(obj.get("value"))
+    if val is None or val < Decimal("0"):
+        return None
+    unit_code = str(obj.get("unitCode") or "").lower()
+    if "m_s-1" in unit_code or "m/s" in unit_code:
+        return val * _MPS_TO_KMH
+    if "kt" in unit_code or "knot" in unit_code:
+        return val * _KT_TO_KMH
+    return val
+
+
+def _weather_richness(r: ObservationReading) -> int:
+    return int(r.dewpoint_c is not None) + int(r.wind_speed_kmh is not None) + int(r.wind_dir_deg is not None)
 
 
 def _format_exc(exc: BaseException) -> str:
@@ -117,6 +157,12 @@ def parse_awc_metar_items(
                 continue
             raw_metar = str(ob.get("rawOb") or "")
             nws_c = nws_exact_c_by_ts.get(obs_ts) if nws_exact_c_by_ts else None
+            fb_dewp = _opt_decimal(ob.get("dewp"))
+            fb_wdir = _opt_wind_dir(ob.get("wdir"))
+            fb_wspd_kt = _opt_decimal(ob.get("wspd"))
+            fb_wgst_kt = _opt_decimal(ob.get("wgst"))
+            if fb_wspd_kt == Decimal("0") and fb_wdir == 0:
+                fb_wdir = None
             readings.append(
                 build_observation_reading(
                     obs_ts=obs_ts,
@@ -124,6 +170,18 @@ def parse_awc_metar_items(
                     settlement_unit=station.unit,
                     raw_metar=raw_metar,
                     nws_exact_temp_c=nws_c,
+                    fallback_dewpoint_c=fb_dewp,
+                    fallback_wind_dir_deg=fb_wdir,
+                    fallback_wind_speed_kmh=(
+                        fb_wspd_kt * _KT_TO_KMH
+                        if fb_wspd_kt is not None and fb_wspd_kt >= Decimal("0")
+                        else None
+                    ),
+                    fallback_wind_gust_kmh=(
+                        fb_wgst_kt * _KT_TO_KMH
+                        if fb_wgst_kt is not None and fb_wgst_kt >= Decimal("0")
+                        else None
+                    ),
                 )
             )
         except Exception as e:
@@ -144,18 +202,22 @@ def _merge_readings_48h(
     merged_by_ts: dict[int, ObservationReading] = {}
     for r in prev_readings:
         existing = merged_by_ts.get(r.obs_ts)
-        if existing is None or _PRECISION_RANK.get(r.precision_grade, 0) >= _PRECISION_RANK.get(
-            existing.precision_grade, 0
-        ):
+        if existing is None:
             merged_by_ts[r.obs_ts] = r
+        else:
+            r_rank = _PRECISION_RANK.get(r.precision_grade, 0)
+            e_rank = _PRECISION_RANK.get(existing.precision_grade, 0)
+            if r_rank > e_rank or (r_rank == e_rank and _weather_richness(r) >= _weather_richness(existing)):
+                merged_by_ts[r.obs_ts] = r
     for r in new_readings:
         existing = merged_by_ts.get(r.obs_ts)
         if existing is None:
             merged_by_ts[r.obs_ts] = r
-        elif _PRECISION_RANK.get(r.precision_grade, 0) >= _PRECISION_RANK.get(
-            existing.precision_grade, 0
-        ):
-            merged_by_ts[r.obs_ts] = r
+        else:
+            r_rank = _PRECISION_RANK.get(r.precision_grade, 0)
+            e_rank = _PRECISION_RANK.get(existing.precision_grade, 0)
+            if r_rank > e_rank or (r_rank == e_rank and _weather_richness(r) >= _weather_richness(existing)):
+                merged_by_ts[r.obs_ts] = r
 
     cutoff_ts = now_ts - _RETENTION_SECONDS
     retained = [r for r in merged_by_ts.values() if r.obs_ts >= cutoff_ts]
@@ -350,12 +412,27 @@ class NoaaMetarAdapter:
                 has_non_integer_c = exact_c != exact_c.to_integral_value()
                 has_t_group = remarks.exact_temp_c is not None
                 nws_exact_c = exact_c if (has_t_group or has_non_integer_c) else None
+            dew_obj = props.get("dewpoint") or {}
+            dew_unit = str(dew_obj.get("unitCode") or "").strip()
+            fb_dew_c: Decimal | None = None
+            if (not dew_unit) or dew_unit == "degC" or dew_unit.endswith(":degC"):
+                fb_dew_c = _opt_decimal(dew_obj.get("value"))
+            wdir_obj = props.get("windDirection") or {}
+            fb_wdir = _opt_wind_dir(wdir_obj.get("value"))
+            fb_wspd = _nws_speed_to_kmh(props.get("windSpeed"))
+            fb_wgst = _nws_speed_to_kmh(props.get("windGust"))
+            if fb_wspd == Decimal("0") and fb_wdir == 0:
+                fb_wdir = None
             return build_observation_reading(
                 obs_ts=obs_ts,
                 reported_temp_c=exact_c,
                 settlement_unit=station.unit,
                 raw_metar=raw_metar,
                 nws_exact_temp_c=nws_exact_c,
+                fallback_dewpoint_c=fb_dew_c,
+                fallback_wind_dir_deg=fb_wdir,
+                fallback_wind_speed_kmh=fb_wspd,
+                fallback_wind_gust_kmh=fb_wgst,
             )
         except Exception:
             return None

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Iterable, Literal
+from typing import Callable, Iterable, Literal
 
 _ONE = Decimal("1")
 _ZERO = Decimal("0")
@@ -14,6 +15,13 @@ _ZERO = Decimal("0")
 class PriceLevel:
     price: Decimal
     size: Decimal
+
+
+@dataclass(frozen=True)
+class BookPriceSample:
+    ts: float
+    best_bid: Decimal | None
+    best_ask: Decimal | None
 
 
 @dataclass(frozen=True)
@@ -38,8 +46,13 @@ class BinaryTopOfBook:
 class L2OrderBook:
     """In-memory L2 orderbook for a single CLOB token_id."""
 
-    def __init__(self, token_id: str):
+    def __init__(
+        self,
+        token_id: str,
+        on_update: Callable[[str, float], None] | None = None,
+    ):
         self.token_id = token_id
+        self._on_update = on_update
         self.bids: dict[Decimal, Decimal] = {}
         self.asks: dict[Decimal, Decimal] = {}
         self.updated_ts: float = 0.0
@@ -55,6 +68,8 @@ class L2OrderBook:
         self.asks = {p: s for p, s in asks if _ZERO < p < _ONE and s > _ZERO}
         self.updated_ts = float(ts)
         self.has_snapshot = True
+        if self._on_update is not None and self.updated_ts > 0.0:
+            self._on_update(self.token_id, self.updated_ts)
 
     def invalidate(self) -> None:
         """Clear cached levels and mark snapshot missing so re-subscription forces REST hydration."""
@@ -78,6 +93,8 @@ class L2OrderBook:
             else:
                 target[price] = size
         self.updated_ts = float(ts)
+        if self._on_update is not None and self.updated_ts > 0.0:
+            self._on_update(self.token_id, self.updated_ts)
 
     def sorted_bids(self) -> list[PriceLevel]:
         return [PriceLevel(p, s) for p, s in sorted(self.bids.items(), key=lambda kv: kv[0], reverse=True)]
@@ -234,10 +251,13 @@ def simulate_sell_vwap(
 class OrderBookHub:
     """Central in-memory registry of L2 orderbooks keyed by token_id."""
 
+    _HISTORY_RETENTION_SECONDS = 1800.0
+
     def __init__(self) -> None:
         self._books: dict[str, L2OrderBook] = {}
         self._pairs: dict[str, str] = {}
         self._tick_sizes: dict[str, Decimal] = {}
+        self._price_history: dict[str, deque[BookPriceSample]] = {}
 
     def set_tick_size(self, token_id: str, tick_size: Decimal | str | float) -> None:
         if not token_id:
@@ -259,10 +279,57 @@ class OrderBookHub:
             self.get_or_create(yes_token_id)
             self.get_or_create(no_token_id)
 
+    def _record_price_sample(self, token_id: str, ts: float) -> None:
+        top = self.top_of_book(token_id)
+        if top is None or (top.best_bid is None and top.best_ask is None):
+            return
+        dq = self._price_history.get(token_id)
+        if dq is None:
+            dq = deque()
+            self._price_history[token_id] = dq
+        if dq and ts < dq[-1].ts:
+            return
+        sample = BookPriceSample(ts=ts, best_bid=top.best_bid, best_ask=top.best_ask)
+        if dq:
+            dt = ts - dq[-1].ts
+            if dt < 15.0 and dq[-1].best_bid == sample.best_bid and dq[-1].best_ask == sample.best_ask:
+                return
+            if dt < 2.0:
+                dq[-1] = sample
+            else:
+                dq.append(sample)
+        else:
+            dq.append(sample)
+        cutoff = ts - self._HISTORY_RETENTION_SECONDS
+        while dq and dq[0].ts < cutoff:
+            dq.popleft()
+
+    def _on_book_updated(self, token_id: str, ts: float) -> None:
+        self._record_price_sample(token_id, ts)
+        counter_id = self._pairs.get(token_id)
+        if counter_id and counter_id in self._books:
+            self._record_price_sample(counter_id, ts)
+
+    def get_price_history(
+        self,
+        token_id: str,
+        *,
+        since_ts: float,
+        until_ts: float | None = None,
+    ) -> list[BookPriceSample]:
+        dq = self._price_history.get(token_id)
+        if not dq:
+            return []
+        return [
+            s
+            for s in dq
+            if s.ts >= since_ts and (until_ts is None or s.ts <= until_ts)
+        ]
+
     def get_or_create(self, token_id: str) -> L2OrderBook:
         book = self._books.get(token_id)
         if book is None:
-            book = L2OrderBook(token_id)
+            book = L2OrderBook(token_id, on_update=self._on_book_updated)
             self._books[token_id] = book
         return book
 
@@ -302,14 +369,18 @@ class OrderBookHub:
         book = self._books.get(token_id)
         if book is not None:
             book.invalidate()
+        self._price_history.pop(token_id, None)
 
     def prune_tokens(self, active_tokens: set[str]) -> None:
         for tok in [t for t in self._books if t not in active_tokens]:
             self._books.pop(tok, None)
             self._pairs.pop(tok, None)
             self._tick_sizes.pop(tok, None)
+            self._price_history.pop(tok, None)
         for tok in [t for t in self._tick_sizes if t not in active_tokens]:
             self._tick_sizes.pop(tok, None)
+        for tok in [t for t in self._price_history if t not in active_tokens]:
+            self._price_history.pop(tok, None)
         for tok, c_tok in list(self._pairs.items()):
             if tok not in active_tokens or c_tok not in active_tokens:
                 self._pairs.pop(tok, None)

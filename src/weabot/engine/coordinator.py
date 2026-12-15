@@ -52,6 +52,10 @@ from ..persistence.ledger import AsyncLedger, LedgerCorruptionError
 from ..persistence.strategy_store import StrategyStore
 from ..strategies.duty_timer import DebounceSustainTimer, RollingDutyCycleTimer
 from ..strategies.fast_reaction import FastReactionEngine
+from ..strategies.high_temp_reversal import (
+    evaluate_high_temp_reversal,
+    evaluate_reversal_exits,
+)
 from ..strategies.low_temp_eliminator import evaluate_low_temp_eliminator
 from ..strategies.models import StrategyConfig
 from ..strategies.position_guardian import (
@@ -669,6 +673,11 @@ class TradingCoordinator:
             s for s in enabled_strats if s.strategy_type in ("tail_market_taker", "tail_limit_maker")
         ]
         elim_strats = [s for s in enabled_strats if s.strategy_type == "low_temp_no"]
+        rev_strats = [
+            s
+            for s in enabled_strats
+            if s.strategy_type == "high_temp_reversal" and s.market_category != "lowest"
+        ]
 
         timing_markets = {
             c.market_id
@@ -706,10 +715,18 @@ class TradingCoordinator:
                 if cat_elim
                 else Decimal("0.15")
             )
+            cat_rev = rev_strats if ev.category == "highest" else []
+            rev_floor = (
+                min(max(Decimal("0.40"), s.reversal_consensus_min_bid - Decimal("0.10")) for s in cat_rev)
+                if cat_rev
+                else Decimal("0.70")
+            )
+            open_ladder = sorted(
+                [m for m in ev.markets if not m.closed and not m.resolved and m.accepting_orders],
+                key=lambda m: m.bound.sort_key,
+            )
 
-            for m in ev.markets:
-                if m.closed or m.resolved or not m.accepting_orders:
-                    continue
+            for idx, m in enumerate(open_ladder):
                 top = self.book_hub.top_of_book(m.yes_token_id)
                 yes_ref = (
                     top.best_ask
@@ -723,6 +740,7 @@ class TradingCoordinator:
                 )
 
                 qualifies = False
+                add_next_ladder = False
                 if m.market_id in timing_markets:
                     qualifies = True
                 elif cat_tail and (yes_ref >= tail_floor or yes_bid >= Decimal("0.70")):
@@ -730,10 +748,17 @@ class TradingCoordinator:
                 elif elim_market is not None and m.market_id == elim_market.market_id:
                     if Decimal("0") < yes_ref <= elim_ceil:
                         qualifies = True
+                if cat_rev and (yes_ref >= rev_floor or yes_bid >= rev_floor):
+                    qualifies = True
+                    add_next_ladder = True
 
                 if qualifies:
                     _add(m.yes_token_id)
                     _add(m.no_token_id)
+                if add_next_ladder and idx + 1 < len(open_ladder):
+                    nxt = open_ladder[idx + 1]
+                    _add(nxt.yes_token_id)
+                    _add(nxt.no_token_id)
 
         return ordered
 
@@ -1521,6 +1546,10 @@ class TradingCoordinator:
         candidates: list[CandidateEvaluation] = []
         intents: list[tuple[OrderIntent, WeatherEventSpec, StationDailyTruth | None, str | None]] = []
 
+        reversal_strat_ids = {
+            s.id for s in strategies if s.strategy_type == "high_temp_reversal"
+        }
+
         # 1. Optional Position Guardian Stop-Loss (default OFF; reflow is handled by ReflowEngine below)
         if settings.guardian_enabled:
             if open_positions:
@@ -1537,13 +1566,53 @@ class TradingCoordinator:
                 book_hub=self.book_hub,
                 settings=guardian_settings,
                 now_ts=self.clock.now_ts(),
+                excluded_strategy_ids=reversal_strat_ids,
             )
             for gi in guardian_intents:
                 ev = events_by_id_snap.get(gi.event_id)
                 if ev is not None:
                     intents.append((gi, ev, truths_by_event.get(ev.event_id), None))
 
-        # 2. Main Polling Strategies (tail_market_taker, tail_limit_maker, low_temp_no)
+        # 1b. Dedicated High-Temp Reversal take-profit & post-peak time-stop exits
+        rev_exit_positions = [
+            p
+            for p in open_positions
+            if p.strategy_id in reversal_strat_ids
+            and strategies_by_id[p.strategy_id].reversal_auto_exit_enabled
+        ]
+        if rev_exit_positions:
+            if not settings.guardian_enabled:
+                await self._refresh_stale_guardian_books(
+                    positions=rev_exit_positions,
+                    events_by_id=events_by_id_snap,
+                    now_ts=now_ts,
+                )
+            rev_exit_intents = evaluate_reversal_exits(
+                positions=rev_exit_positions,
+                strategies_by_id=strategies_by_id,
+                events_by_id=events_by_id_snap,
+                truths_by_event=truths_by_event,
+                summaries_by_event=summaries_by_event,
+                book_hub=self.book_hub,
+                settings=settings,
+                now_ts=self.clock.now_ts(),
+            )
+            for ri in rev_exit_intents:
+                ev = events_by_id_snap.get(ri.event_id)
+                if ev is not None:
+                    intents.append((ri, ev, truths_by_event.get(ev.event_id), None))
+
+        active_event_ids_by_strat: dict[str, set[str]] = {}
+        for pos in open_positions:
+            if pos.strategy_id in reversal_strat_ids and pos.event_id:
+                active_event_ids_by_strat.setdefault(pos.strategy_id, set()).add(pos.event_id)
+        for o in active_orders_for_ws:
+            sid = str(o.get("strategy_id") or "")
+            ev_id = str(o.get("event_id") or "")
+            if sid in reversal_strat_ids and ev_id and o.get("side") == "BUY":
+                active_event_ids_by_strat.setdefault(sid, set()).add(ev_id)
+
+        # 2. Main Polling Strategies (tail_market_taker, tail_limit_maker, low_temp_no, high_temp_reversal)
         for ev in events_snap:
             if not ev.is_tradable or ev.verification.station is None:
                 continue
@@ -1602,6 +1671,33 @@ class TradingCoordinator:
                     for c in evals:
                         if c.intent is not None:
                             intents.append((c.intent, ev, truth, c.timer.key))
+                elif strat.strategy_type == "high_temp_reversal":
+                    evals = evaluate_high_temp_reversal(
+                        strategy=strat,
+                        event=ev,
+                        truth=truth,
+                        forecast=fc,
+                        book_hub=self.book_hub,
+                        timer=timer,
+                        now_ts=now_ts,
+                        settings=settings,
+                        weather_summary=summary,
+                        ai_decision=ai_dec,
+                        hard_min_peak_minute_override=peak_ovr,
+                        active_event_ids=active_event_ids_by_strat.get(strat.id, set()),
+                    )
+                    candidates.extend(evals)
+                    for c in evals:
+                        if c.intent is not None:
+                            intents.append((c.intent, ev, truth, c.timer.key))
+                        elif strat.observe_only and c.timer.status == "TRIGGERED":
+                            self._log_throttled_warning(
+                                ("rev_observe", strat.id, c.token_id),
+                                now_ts,
+                                f"[反转观察信号] {c.city} {c.bucket_label} ({c.outcome}): {'; '.join(c.peak_reasons)}",
+                                city=c.city,
+                                interval_sec=300.0,
+                            )
 
         self._candidates = candidates
         timer.prune_stale(now_ts)

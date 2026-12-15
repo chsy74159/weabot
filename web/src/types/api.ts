@@ -2,7 +2,10 @@ export type StrategyType =
   | 'tail_market_taker'
   | 'tail_limit_maker'
   | 'low_temp_no'
-  | 'flash_dislocation';
+  | 'flash_dislocation'
+  | 'high_temp_reversal';
+
+export type ReversalTargetMode = 'buy_consensus_no' | 'buy_next_yes';
 
 export type PeakCheckMode = 'time_or_weather' | 'time_and_weather' | 'weather_only' | 'time_only';
 export type WeatherRiskAction = 'prohibit' | 'limit_amount';
@@ -70,6 +73,18 @@ export interface StrategyConfig {
   safety_weather_check: boolean;
   safety_peak_time_check: boolean;
   safety_temp_gap: string;
+  observe_only?: boolean;
+  reversal_target_mode?: ReversalTargetMode;
+  reversal_min_score?: number;
+  reversal_consensus_min_bid?: string;
+  reversal_consensus_max_bid?: string;
+  reversal_min_entry_price?: string;
+  reversal_max_entry_price?: string;
+  reversal_hard_max_gap_c?: string;
+  reversal_peak_buffer_hours?: string;
+  reversal_auto_exit_enabled?: boolean;
+  reversal_take_profit_multiple?: string;
+  reversal_time_stop_hours?: string;
 }
 
 export interface TimerView {
@@ -388,6 +403,13 @@ export interface StationView {
   trough_hour?: number;
   peak_hour_override?: number | null;
   trough_hour_override?: number | null;
+  is_coastal?: boolean;
+  is_coastal_default?: boolean;
+  is_coastal_override?: boolean | null;
+  has_onshore_sectors?: boolean;
+  default_foehn_sectors?: number[][];
+  foehn_sector_start_deg?: number | null;
+  foehn_sector_end_deg?: number | null;
   enabled: boolean;
   daily_cap_usdc: string;
   daily_cap_override_usdc?: string | null;
@@ -443,6 +465,10 @@ export interface StationView {
     precip_mm?: string;
     weather_code: number;
     shortwave_radiation: string;
+    wind_direction_deg?: number | null;
+    dewpoint_c?: string | null;
+    relative_humidity_pct?: string | null;
+    cloud_cover_pct?: string | null;
   }>;
 }
 
@@ -453,6 +479,9 @@ export interface CityOverrideConfig {
   hard_min_trough_minute: number | null;
   peak_hour?: number | null;
   trough_hour?: number | null;
+  foehn_sector_start_deg?: number | null;
+  foehn_sector_end_deg?: number | null;
+  is_coastal_override?: boolean | null;
 }
 
 export interface RuntimeSettingsData {

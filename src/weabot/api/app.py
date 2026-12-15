@@ -462,6 +462,9 @@ def create_app(
                 trough_hour=body.trough_hour,
                 hard_min_peak_minute=peak_min,
                 hard_min_trough_minute=trough_min,
+                foehn_sector_start_deg=body.foehn_sector_start_deg,
+                foehn_sector_end_deg=body.foehn_sector_end_deg,
+                is_coastal_override=body.is_coastal_override,
             )
 
         updated = runtime_store.mutate_city_overrides(_mut)

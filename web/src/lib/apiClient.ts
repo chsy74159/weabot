@@ -133,7 +133,15 @@ export const api = {
     }),
   updateCityConfig: (
     city: string,
-    body: { enabled: boolean; daily_cap_usdc: string | null; peak_hour: number | null; trough_hour: number | null },
+    body: {
+      enabled: boolean;
+      daily_cap_usdc: string | null;
+      peak_hour: number | null;
+      trough_hour: number | null;
+      foehn_sector_start_deg?: number | null;
+      foehn_sector_end_deg?: number | null;
+      is_coastal_override?: boolean | null;
+    },
   ) =>
     request<{ ok: boolean }>(`/api/cities/${encodeURIComponent(city)}`, {
       method: 'PUT',
