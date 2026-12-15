@@ -17,6 +17,7 @@ from ..domain.orderbook import OrderBookHub, simulate_buy_vwap
 from ..domain.orders import OrderIntent, quantize_price_to_tick
 from ..domain.weather_risk import (
     CityWeatherSummary,
+    bucket_continuous_bounds,
     margin_c_to_unit,
     temp_c_to_unit,
 )
@@ -1203,16 +1204,26 @@ class FastReactionEngine:
         if summary is None:
             return False, "缺少城市气象汇总数据"
 
-        actual_max_u = (
-            temp_c_to_unit(summary.observed_max_c, summary.unit)
-            if summary.observed_max_c is not None
-            else None
-        )
+        max_candidates_u: list[Decimal] = []
+        if summary.observed_max_c is not None:
+            max_candidates_u.append(temp_c_to_unit(summary.observed_max_c, summary.unit))
+        if truth is not None and truth.is_fresh and truth.obs_count > 0:
+            if truth.max_lower_bound is not None:
+                max_candidates_u.append(Decimal(truth.max_lower_bound))
+            if truth.latest_reading is not None:
+                max_candidates_u.append(
+                    temp_c_to_unit(truth.latest_reading.temp_c, summary.unit)
+                )
+            if truth.previous_reading is not None:
+                max_candidates_u.append(
+                    temp_c_to_unit(truth.previous_reading.temp_c, summary.unit)
+                )
+        actual_max_u = max(max_candidates_u) if max_candidates_u else None
 
-        # Native-unit 0.5 rounding upper-bound check + optional buffer / forecast / rising slope guard
+        # Native-unit ROUND_HALF_UP continuous bounds check + optional buffer / forecast / rising slope guard
+        lo_boundary, upper_boundary = bucket_continuous_bounds(market.bound)
         buf_u = margin_c_to_unit(strat.rebound_upper_temp_buffer_c, summary.unit)
-        if market.bound.hi_int is not None:
-            upper_boundary = Decimal(market.bound.hi_int) + Decimal("0.5")
+        if upper_boundary is not None:
             if actual_max_u is not None:
                 if actual_max_u >= upper_boundary:
                     return (
@@ -1276,21 +1287,17 @@ class FastReactionEngine:
             if local_dt.hour >= peak_h:
                 post_peak_in_bucket_ok = False
                 if strat.rebound_allow_post_peak_in_bucket and actual_max_u is not None:
-                    lo_ok = market.bound.lo_int is None or actual_max_u >= (
-                        Decimal(market.bound.lo_int) - Decimal("0.5")
-                    )
-                    hi_ok = market.bound.hi_int is None or actual_max_u < (
-                        Decimal(market.bound.hi_int) + Decimal("0.5")
-                    )
+                    lo_ok = lo_boundary is None or actual_max_u >= lo_boundary
+                    hi_ok = upper_boundary is None or actual_max_u < upper_boundary
                     truth_in_bucket = True
                     if truth is not None and truth.is_fresh and truth.max_lower_bound is not None:
                         truth_in_bucket = market.bound.contains(truth.max_lower_bound)
                     elif strat.rebound_require_fresh_metar:
                         truth_in_bucket = False
                     future_ok = True
-                    if market.bound.hi_int is not None and summary.future_max_c is not None:
+                    if upper_boundary is not None and summary.future_max_c is not None:
                         future_max_u = temp_c_to_unit(summary.future_max_c, summary.unit)
-                        if future_max_u >= (Decimal(market.bound.hi_int) + Decimal("0.5") - buf_u):
+                        if future_max_u >= (upper_boundary - buf_u):
                             future_ok = False
                     post_peak_in_bucket_ok = lo_ok and hi_ok and truth_in_bucket and future_ok
                 if not post_peak_in_bucket_ok:
@@ -1375,6 +1382,21 @@ class FastReactionEngine:
                 emitted.append(intent)
         return emitted
 
+    def _revert_rebound_to_watch(self, key: str, obs: dict[str, Any], now_ts: float) -> bool:
+        """Keep rebound context alive in SEEKING_BOTTOM when still within watch_timeout_seconds."""
+        if (
+            obs["rebound_min_rise"] > _ZERO
+            and not obs.get("cancelled")
+            and (now_ts - float(obs["start_ts"])) <= float(obs["watch_timeout_seconds"])
+            and key not in self._pending_rebounds
+        ):
+            obs["stage"] = "SEEKING_BOTTOM"
+            obs["hold_start_ts"] = None
+            obs["confirm_at_ts"] = None
+            self._pending_rebounds[key] = obs
+            return True
+        return False
+
     def _evaluate_pending_rebound(self, key: str, *, now_ts: float) -> OrderIntent | None:
         obs = self._pending_rebounds.pop(key, None)
         if obs is None:
@@ -1403,18 +1425,35 @@ class FastReactionEngine:
             return None
         top = self._book_hub.top_of_book(token_id)
         if top is None or top.best_ask is None:
+            self._revert_rebound_to_watch(key, obs, now_ts)
             return None
         cur_price = top.best_ask
         if cur_price < obs["yes_min_price"] or cur_price <= Decimal("0.05"):
             logger.info(f"[迅捷下单 BUY_YES] {target.city} {market.bound.label} 确认到期卖一价击穿，熔断取消")
             return None
         if min_rise > _ZERO and cur_price < (trough_ask + min_rise):
+            if cur_price < trough_ask:
+                obs["trough_ask"] = cur_price
+                obs["drop"] = max(
+                    obs["drop"],
+                    (high_anchor - cur_price).quantize(Decimal("0.0001")),
+                )
+            reverted = self._revert_rebound_to_watch(key, obs, now_ts)
             logger.info(
-                f"[迅捷下单 BUY_YES] {target.city} {market.bound.label} 到期卖一价 {cur_price:.3f} 回落至反弹线 {trough_ask + min_rise:.3f} 下方，取消"
+                f"[迅捷下单 BUY_YES] {target.city} {market.bound.label} 到期卖一价 {cur_price:.3f} 回落至反弹线 {trough_ask + min_rise:.3f} 下方，"
+                f"{'退回寻底观察' if reverted else '取消'}"
+            )
+            return None
+        if cur_price > obs["yes_max_price"]:
+            reverted = self._revert_rebound_to_watch(key, obs, now_ts)
+            logger.info(
+                f"[迅捷下单 BUY_YES] {target.city} {market.bound.label} 到期卖一价 {cur_price:.3f} 暂高于上限 {obs['yes_max_price']}，"
+                f"{'退回观察等待回落' if reverted else '取消'}"
             )
             return None
         ok_l2, l2_reason = self._check_l2_microstructure(strat=strat, market=market)
         if not ok_l2:
+            self._revert_rebound_to_watch(key, obs, now_ts)
             logger.info(f"[迅捷下单 BUY_YES] {target.city} {market.bound.label} 盘口拦截: {l2_reason}")
             return None
         ok_safe, safe_reason = self._check_buy_yes_safeguards(
@@ -1435,6 +1474,10 @@ class FastReactionEngine:
             or self._has_token_inflight(token_id)
         ):
             return None
+
+        eff_tick = self._book_hub.get_tick_size(market.yes_token_id) or market.tick_size
+        est_limit_p = min(strat.fast_yes_max_price, quantize_price_to_tick(cur_price, eff_tick))
+        _, est_shares = compute_order_sizing(strat, est_limit_p)
         intent = self._build_buy_yes_intent(
             strat=strat,
             event=event,
@@ -1447,6 +1490,8 @@ class FastReactionEngine:
         )
         if intent is not None:
             self._inflight_keys.add(key)
+        elif est_shares >= market.min_order_size:
+            self._revert_rebound_to_watch(key, obs, now_ts)
         return intent
 
     def get_status_snapshot(self, ws_status: str = "DISCONNECTED") -> dict[str, Any]:

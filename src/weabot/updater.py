@@ -943,39 +943,51 @@ class SystemUpdater:
             logger_name="Updater",
         )
 
+        graceful_signaled = False
         if self._on_before_restart is not None:
             try:
-                self._on_before_restart()
+                graceful_signaled = bool(self._on_before_restart())
             except Exception as exc:
                 logger.warning(f"[Updater] 重启前回调执行异常: {exc}")
+
+        def _force_exit() -> None:
+            close_file_handlers()
+            os._exit(0)
 
         if mode in {"exit", "docker", "systemd"}:
             logger.info(f"[Updater] 当前处于 {mode} 托管模式，退出进程等待守护程序拉起...")
             if sys.platform != "win32":
-                def _force_exit() -> None:
-                    close_file_handlers()
-                    os._exit(0)
-
                 fallback = threading.Timer(15.0, _force_exit)
                 fallback.daemon = True
                 fallback.start()
                 try:
                     os.kill(os.getpid(), signal.SIGTERM)
                 except Exception:
-                    close_file_handlers()
-                    os._exit(0)
+                    _force_exit()
+            elif graceful_signaled:
+                fallback = threading.Timer(10.0, _force_exit)
+                fallback.daemon = True
+                fallback.start()
             else:
-                close_file_handlers()
-                os._exit(0)
+                _force_exit()
             return
 
-        # Standalone mode: spawn a detached mini-launcher that waits briefly, then launches python -m weabot.cli
+        # Standalone mode: spawn a detached mini-launcher that waits for current PID to exit, then launches python -m weabot.cli
         self._log_dir.mkdir(parents=True, exist_ok=True)
         log_file = self._log_dir / "bot_run.log"
         src_dir = self.root_dir / "src"
+        parent_pid = os.getpid()
         launcher_code = (
             "import os, subprocess, sys, time\n"
-            "time.sleep(1.5)\n"
+            f"parent_pid = {parent_pid}\n"
+            "deadline = time.time() + 8.0\n"
+            "while time.time() < deadline:\n"
+            "    try:\n"
+            "        os.kill(parent_pid, 0)\n"
+            "    except OSError:\n"
+            "        break\n"
+            "    time.sleep(0.25)\n"
+            "time.sleep(0.4)\n"
             f"root_dir = {repr(str(self.root_dir))}\n"
             f"src_dir = {repr(str(src_dir))}\n"
             f"log_path = {repr(str(log_file))}\n"
@@ -1013,6 +1025,21 @@ class SystemUpdater:
                 )
         except Exception as exc:
             logger.error(f"[Updater] 启动独立重启守护进程失败: {exc}")
+
+        if sys.platform != "win32":
+            fallback = threading.Timer(15.0, _force_exit)
+            fallback.daemon = True
+            fallback.start()
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            except Exception:
+                _force_exit()
+        elif graceful_signaled:
+            fallback = threading.Timer(10.0, _force_exit)
+            fallback.daemon = True
+            fallback.start()
+            return
 
         close_file_handlers()
         time.sleep(0.2)

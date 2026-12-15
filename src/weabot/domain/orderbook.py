@@ -56,6 +56,13 @@ class L2OrderBook:
         self.updated_ts = float(ts)
         self.has_snapshot = True
 
+    def invalidate(self) -> None:
+        """Clear cached levels and mark snapshot missing so re-subscription forces REST hydration."""
+        self.bids.clear()
+        self.asks.clear()
+        self.updated_ts = 0.0
+        self.has_snapshot = False
+
     def apply_price_changes(
         self,
         changes: Iterable[tuple[Literal["BUY", "SELL"], Decimal, Decimal]],
@@ -290,3 +297,19 @@ class OrderBookHub:
         c_book = self._books.get(c_id) if c_id else None
         bids, _ = synthesize_binary_book(book, c_book)
         return bids
+
+    def invalidate_snapshot(self, token_id: str) -> None:
+        book = self._books.get(token_id)
+        if book is not None:
+            book.invalidate()
+
+    def prune_tokens(self, active_tokens: set[str]) -> None:
+        for tok in [t for t in self._books if t not in active_tokens]:
+            self._books.pop(tok, None)
+            self._pairs.pop(tok, None)
+            self._tick_sizes.pop(tok, None)
+        for tok in [t for t in self._tick_sizes if t not in active_tokens]:
+            self._tick_sizes.pop(tok, None)
+        for tok, c_tok in list(self._pairs.items()):
+            if tok not in active_tokens or c_tok not in active_tokens:
+                self._pairs.pop(tok, None)

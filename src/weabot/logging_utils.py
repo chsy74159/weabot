@@ -18,17 +18,77 @@ from .config import redact_url_credentials
 
 _TICKET_RE = re.compile(r"(ticket=)([^&\s\"'\]\)]+)")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)([^\s\"',;]+)")
+_X_API_TOKEN_RE = re.compile(r"(?i)(X-API-Token\s*[:=]\s*['\"]?)([^\s\"',;\r\n]+)")
+_API_KEY_PREFIX_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
+_LABELED_BARE_HEX64_RE = re.compile(
+    r"(?i)((?:private[_-]?key|priv[_-]?key|secret[_-]?key|signing[_-]?key)\s*[:=]\s*['\"]?)(?:0x)?[0-9a-fA-F]{64}(?![0-9a-fA-F])"
+)
 _HEX64_RE = re.compile(r"(?<![0-9a-fA-F])0x[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+_PUBLIC_HEX64_PREFIX_RE = re.compile(
+    r"(?i)(?:order_hash|orderhash|clob_order_id|clob_id|order_id|orderid|condition_id|conditionid|market_id|tx_hash|transaction_hash|order|订单|哈希)"
+    r"['\"]?\s*(?:[=:：]\s*|\s+)['\"]?$"
+)
 _EXC_FORMATTER = logging.Formatter()
+
+_KNOWN_SECRETS_LOCK = threading.Lock()
+_KNOWN_SECRETS: tuple[str, ...] = ()
+_MIN_REGISTERED_SECRET_LEN = 6
+
+
+def register_redact_secrets(*secrets: str | None) -> None:
+    """Register loaded runtime secret values (with/without 0x) for exact literal scrubbing."""
+    global _KNOWN_SECRETS
+    candidates: set[str] = set()
+    for raw in secrets:
+        if not raw:
+            continue
+        val = str(raw).strip()
+        if len(val) < _MIN_REGISTERED_SECRET_LEN:
+            continue
+        candidates.add(val)
+        if len(val) == 66 and val.lower().startswith("0x"):
+            bare = val[2:]
+            if all(c in "0123456789abcdefABCDEF" for c in bare):
+                candidates.add(bare)
+        elif len(val) == 64 and all(c in "0123456789abcdefABCDEF" for c in val):
+            candidates.add(f"0x{val}")
+    if not candidates:
+        return
+    with _KNOWN_SECRETS_LOCK:
+        merged = set(_KNOWN_SECRETS) | candidates
+        _KNOWN_SECRETS = tuple(sorted(merged, key=len, reverse=True))
+
+
+def clear_registered_redact_secrets() -> None:
+    """Reset registered secret literals (primarily for isolated test suites)."""
+    global _KNOWN_SECRETS
+    with _KNOWN_SECRETS_LOCK:
+        _KNOWN_SECRETS = ()
+
+
+def _replace_unlabeled_hex64(match: re.Match[str]) -> str:
+    prefix_window = match.string[max(0, match.start() - 40) : match.start()]
+    if _PUBLIC_HEX64_PREFIX_RE.search(prefix_window):
+        return match.group(0)
+    return "0x***"
 
 
 def redact_secrets(text: str) -> str:
-    """Scrub WS tickets, Bearer tokens, 64-hex private keys, and URL userinfo credentials."""
+    """Scrub registered credentials, WS tickets, auth headers, API keys, private keys, and URL userinfo."""
     if not text:
         return text
-    cleaned = _TICKET_RE.sub(r"\1***", text)
+    cleaned = text
+    secrets_snap = _KNOWN_SECRETS
+    for secret in secrets_snap:
+        if secret in cleaned:
+            replacement = "0x***" if secret.lower().startswith("0x") and len(secret) == 66 else "***"
+            cleaned = cleaned.replace(secret, replacement)
+    cleaned = _TICKET_RE.sub(r"\1***", cleaned)
     cleaned = _BEARER_RE.sub(r"\1***", cleaned)
-    cleaned = _HEX64_RE.sub("0x***", cleaned)
+    cleaned = _X_API_TOKEN_RE.sub(r"\1***", cleaned)
+    cleaned = _API_KEY_PREFIX_RE.sub("sk-***", cleaned)
+    cleaned = _LABELED_BARE_HEX64_RE.sub(r"\1***", cleaned)
+    cleaned = _HEX64_RE.sub(_replace_unlabeled_hex64, cleaned)
     return redact_url_credentials(cleaned)
 
 

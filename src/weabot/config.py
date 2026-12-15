@@ -178,6 +178,17 @@ class EnvSettings(BaseSettings):
     ai_model: str = Field(default="deepseek-chat", alias="AI_MODEL")
     ai_timeout_seconds: float = Field(default=5.0, alias="AI_TIMEOUT_SECONDS")
 
+    def model_post_init(self, __context: Any) -> None:
+        from .logging_utils import register_redact_secrets
+
+        register_redact_secrets(
+            self.polymarket_private_key.get_secret_value(),
+            self.clob_api_secret.get_secret_value(),
+            self.clob_api_passphrase.get_secret_value(),
+            self.api_auth_token.get_secret_value(),
+            self.ai_api_key.get_secret_value(),
+        )
+
     @field_validator("polymarket_signature_type")
     @classmethod
     def _validate_sig_type(cls, v: int) -> int:
@@ -442,6 +453,10 @@ class RuntimeConfigStore:
                 try:
                     raw = json.loads(self._path.read_text(encoding="utf-8"))
                     self._settings = RuntimeSettings.model_validate(raw)
+                    if self._settings.ai_api_key:
+                        from .logging_utils import register_redact_secrets
+
+                        register_redact_secrets(self._settings.ai_api_key)
                     return
                 except Exception as exc:
                     _logger.warning(
@@ -476,6 +491,10 @@ class RuntimeConfigStore:
         os.replace(tmp, target)
 
     def _persist_locked(self) -> None:
+        if self._settings.ai_api_key:
+            from .logging_utils import register_redact_secrets
+
+            register_redact_secrets(self._settings.ai_api_key)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
             self._settings.model_dump(mode="json"), indent=2, ensure_ascii=False

@@ -543,6 +543,10 @@ class PolymarketClobAdapter:
     def get_book_tick_size(self, token_id: str) -> Decimal | None:
         return self._book_tick_sizes.get(token_id)
 
+    def prune_tokens(self, active_tokens: set[str]) -> None:
+        for tok in [t for t in self._book_tick_sizes if t not in active_tokens]:
+            self._book_tick_sizes.pop(tok, None)
+
     async def ensure_api_creds(self) -> ClobApiCreds:
         if self._signer.creds is not None:
             return self._signer.creds
@@ -562,6 +566,9 @@ class PolymarketClobAdapter:
                 api_secret=str(data["secret"]),
                 api_passphrase=str(data["passphrase"]),
             )
+            from ..logging_utils import register_redact_secrets
+
+            register_redact_secrets(creds.api_secret, creds.api_passphrase)
             self._signer.set_creds(creds)
             return creds
 
@@ -667,7 +674,11 @@ class PolymarketClobAdapter:
             try:
                 taking = Decimal(str(data.get("takingAmount") or "0"))
                 making = Decimal(str(data.get("makingAmount") or "0"))
-                if mapped == "FILLED" and taking > 0 and making > 0:
+                if (
+                    mapped in ("FILLED", "LIVE_OPEN", "PARTIALLY_FILLED")
+                    and taking > 0
+                    and making > 0
+                ):
                     side = send_payload["order"]["side"]
                     if side == "BUY":
                         filled_sh = taking

@@ -619,11 +619,11 @@ def test_p1_18b_taker_uses_ask_depth_caps_slippage_sizes_at_submit_and_rejects_s
 def test_p1_18c_low_temp_eliminator_guards_depth_default_price_peak_and_stale() -> None:
     st, ev = _make_shanghai_event()
     tz = ZoneInfo(st.tz_name)
-    # 13:00 is BEFORE max_temp_hour (15:00), yet inside 11..22 high_temp_period
+    # 13:00 is BEFORE max_temp_hour (15:00), yet inside 11..22 high_temp_period with temp already above 33.5+0.5=34.0C
     t_1300 = datetime(2026, 8, 10, 13, 0, tzinfo=tz).timestamp()
     fc = [
-        HourlyForecastPoint(ts=int(datetime(2026, 8, 10, 13, 0, tzinfo=tz).timestamp()), temp_c=Decimal("33.0")),
-        HourlyForecastPoint(ts=int(datetime(2026, 8, 10, 15, 0, tzinfo=tz).timestamp()), temp_c=Decimal("35.0")),
+        HourlyForecastPoint(ts=int(datetime(2026, 8, 10, 13, 0, tzinfo=tz).timestamp()), temp_c=Decimal("34.2")),
+        HourlyForecastPoint(ts=int(datetime(2026, 8, 10, 15, 0, tzinfo=tz).timestamp()), temp_c=Decimal("36.0")),
     ]
     truth_empty = build_station_daily_truth(st, [], target_date=date(2026, 8, 10), now_ts=t_1300)
     summary_1300 = build_city_weather_summary(station=st, forecast=fc, target_date=date(2026, 8, 10), now_ts=t_1300)

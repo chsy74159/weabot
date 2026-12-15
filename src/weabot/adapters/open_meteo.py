@@ -88,12 +88,15 @@ class OpenMeteoAdapter:
 
     def __init__(self, http_factory: HttpClientFactory, cache_ttl_seconds: float = 900.0):
         self._http = http_factory
-        self._cache_ttl = cache_ttl_seconds
+        self._cache_ttl = float(cache_ttl_seconds)
         self._cache: dict[str, tuple[float, list[HourlyForecastPoint]]] = {}
         self._sunsets: dict[str, dict[date, int]] = {}
         self._failed_ts: dict[str, float] = {}
         # Per-city daily observed tracker: city -> (local_date, min_c, max_c)
         self._observed_tracker: dict[str, tuple[date, Decimal, Decimal]] = {}
+
+    def set_cache_ttl(self, cache_ttl_seconds: float) -> None:
+        self._cache_ttl = max(1.0, float(cache_ttl_seconds))
 
     def get_cached(self, city: str) -> list[HourlyForecastPoint]:
         item = self._cache.get(city)

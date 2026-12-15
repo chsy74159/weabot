@@ -260,6 +260,82 @@ async def test_hydrate_missing_orderbooks_retries_on_failure_and_clears_on_succe
 
 
 @pytest.mark.asyncio
+async def test_hydrate_proactively_refreshes_aging_books_and_cooldowns_failures(
+    tmp_path: Path,
+) -> None:
+    coord, _ld, _ss = _make_coord(tmp_path, 1000.0)
+    clock = coord.clock
+    assert isinstance(clock, VirtualClock)
+
+    coord.book_hub.register_pair("y_quiet", "n_quiet")
+    coord.book_hub.register_pair("y_fresh", "n_fresh")
+
+    # Apply initial snapshots at t=1000
+    for tok in ("y_quiet", "n_quiet", "y_fresh", "n_fresh"):
+        coord.book_hub.get_or_create(tok).apply_snapshot(
+            [(Decimal("0.98"), Decimal("20"))],
+            [(Decimal("0.99"), Decimal("20"))],
+            1000.0,
+        )
+
+    fetched: list[str] = []
+    fail_tokens: set[str] = set()
+
+    async def _fake_get_orderbook(
+        tok: str,
+    ) -> tuple[list[tuple[Decimal, Decimal]], list[tuple[Decimal, Decimal]]] | None:
+        fetched.append(tok)
+        if tok in fail_tokens:
+            return None
+        return [(Decimal("0.98"), Decimal("20"))], [(Decimal("0.99"), Decimal("20"))]
+
+    coord.clob.get_orderbook = _fake_get_orderbook  # type: ignore[method-assign]
+
+    # At t=1050 (age=50s < 95s): nothing should be refreshed
+    clock.advance(50.0)
+    await coord._hydrate_missing_orderbooks(["y_quiet", "n_quiet", "y_fresh", "n_fresh"])
+    assert fetched == []
+
+    # Keep y_fresh/n_fresh active via WS tick at t=1090, while y_quiet/n_quiet remain silent
+    coord.book_hub.get_or_create("y_fresh").apply_price_changes(
+        [("BUY", Decimal("0.98"), Decimal("25"))], 1090.0
+    )
+    coord.book_hub.get_or_create("n_fresh").apply_price_changes(
+        [("SELL", Decimal("0.02"), Decimal("25"))], 1090.0
+    )
+
+    # At t=1100 (quiet age=100s >= 95s, fresh age=10s < 95s): only quiet pair is proactively refreshed
+    clock.advance(50.0)
+    await coord._hydrate_missing_orderbooks(["y_quiet", "n_quiet", "y_fresh", "n_fresh"])
+    assert set(fetched) == {"y_quiet", "n_quiet"}
+    top_quiet = coord.book_hub.top_of_book("y_quiet")
+    assert top_quiet is not None
+    assert top_quiet.updated_ts == 1100.0
+
+    # Advance another 100s (t=1200) and simulate failure on n_quiet -> cooldown prevents rapid retry
+    fetched.clear()
+    fail_tokens.add("n_quiet")
+    clock.advance(100.0)
+    await coord._hydrate_missing_orderbooks(["y_quiet", "n_quiet"])
+    assert set(fetched) == {"y_quiet", "n_quiet"}
+    # Proactive aging refresh failure must NOT flip _needs_snapshot_sync to True
+    assert coord._needs_snapshot_sync is False
+
+    # 10s later (< 25s cooldown): n_quiet must NOT be re-queried
+    fetched.clear()
+    clock.advance(10.0)
+    await coord._hydrate_missing_orderbooks(["y_quiet", "n_quiet"])
+    assert fetched == []
+
+    # 20s later (total 30s >= 25s cooldown): n_quiet retries and recovers
+    fail_tokens.clear()
+    clock.advance(20.0)
+    await coord._hydrate_missing_orderbooks(["y_quiet", "n_quiet"])
+    assert fetched == ["n_quiet"]
+    assert coord.book_hub.get_or_create("n_quiet").updated_ts == 1230.0
+
+
+@pytest.mark.asyncio
 async def test_resolve_dynamic_station_marks_observe_only_when_zoneinfo_fails(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

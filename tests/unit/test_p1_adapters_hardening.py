@@ -933,3 +933,80 @@ def test_gamma_parse_target_date_uses_timezone_utc() -> None:
     assert parse_target_date({}, []) == today_utc
     gamma_src = Path(gamma_mod.__file__).read_text(encoding="utf-8")
     assert "utcnow" not in gamma_src
+
+
+@pytest.mark.asyncio
+async def test_ws_exception_resets_backoff_only_after_stable_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hub = OrderBookHub()
+    clock = VirtualClock(1_700_000_000.0)
+    ws_adapter = PolymarketWsAdapter(hub, clock, app_ping_interval=10.0)
+
+    sleep_calls: list[float] = []
+    real_sleep = asyncio.sleep
+    mono_now = [100.0]
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "time", lambda: mono_now[0])
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+        await real_sleep(0)
+
+    # Sequence of connection attempts:
+    # 1. Connects, fails after 2s (<30s) -> sleep 1.0, next backoff 2.0
+    # 2. Connects, fails after 5s (<30s) -> sleep 2.0, next backoff 4.0
+    # 3. Connects, runs 45s (>=30s), then 1013 error -> resets backoff to 1.0! sleep 1.0, next backoff 2.0
+    # 4. Fails during opening handshake after 40s (never connected!) -> does NOT reset; sleep 2.0, next 4.0
+    # 5. Connects, fails after 1s -> sleep 4.0 and stop
+    scenarios = [
+        ("connected_err", 2.0),
+        ("connected_err", 5.0),
+        ("connected_err", 45.0),
+        ("handshake_err", 40.0),
+        ("connected_err", 1.0),
+    ]
+    attempt = 0
+
+    class _ErrWs:
+        def __init__(self, hold_sec: float) -> None:
+            self._hold = hold_sec
+
+        async def send(self, raw: str) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        def __aiter__(self) -> _ErrWs:
+            return self
+
+        async def __anext__(self) -> str:
+            mono_now[0] += self._hold
+            raise RuntimeError("1013 server delivery lag")
+
+    class _FakeCtx:
+        async def __aenter__(self) -> _ErrWs:
+            nonlocal attempt
+            mode, hold = scenarios[attempt]
+            attempt += 1
+            if attempt >= len(scenarios):
+                ws_adapter._running = False
+            if mode == "handshake_err":
+                mono_now[0] += hold
+                raise TimeoutError("timed out during opening handshake")
+            return _ErrWs(hold)
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+    monkeypatch.setattr(ws_mod.websockets, "connect", lambda *a, **kw: _FakeCtx())
+    monkeypatch.setattr(ws_mod.asyncio, "sleep", _fake_sleep)
+
+    await ws_adapter.start()
+    assert ws_adapter._task is not None
+    await asyncio.wait_for(ws_adapter._task, timeout=2.0)
+
+    backoff_sleeps = [d for d in sleep_calls if d != 10.0]
+    assert backoff_sleeps == [1.0, 2.0, 1.0, 2.0, 4.0]

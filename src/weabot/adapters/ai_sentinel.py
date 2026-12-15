@@ -305,7 +305,7 @@ class AiAnomalySentinel:
         client = self._http.get("ai")
         async with self._sem:
             try:
-                safe_base = assert_safe_ai_url(str(cfg["base_url"])).rstrip("/")
+                safe_base = (await asyncio.to_thread(assert_safe_ai_url, str(cfg["base_url"]))).rstrip("/")
                 resp = await client.post(
                     f"{safe_base}/chat/completions",
                     headers={"Authorization": f"Bearer {api_key}"},
@@ -370,7 +370,7 @@ class AiAnomalySentinel:
         raw_base_url = (base_url or "").strip()
         candidate_url = (raw_base_url or str(cfg["base_url"])).rstrip("/")
         try:
-            eff_url = assert_safe_ai_url(candidate_url).rstrip("/")
+            eff_url = (await asyncio.to_thread(assert_safe_ai_url, candidate_url)).rstrip("/")
         except ValueError as exc:
             return {"ok": False, "error": str(exc), "latency_ms": 0}
 

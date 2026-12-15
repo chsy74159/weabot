@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Sequence
@@ -21,6 +22,7 @@ from ..domain.weather_risk import (
     build_city_weather_summary,
     check_peak_condition,
     check_trough_condition,
+    evaluate_high_no_tier_dead,
     evaluate_low_no_tier_dead,
     evaluate_weather_risk_gate,
     pick_elimination_tier,
@@ -68,6 +70,11 @@ def evaluate_low_temp_eliminator(
     elim_market = pick_elimination_tier(event.markets, event.category)
     if elim_market is None:
         return []
+    live_tick = book_hub.get_tick_size(elim_market.no_token_id) or book_hub.get_tick_size(
+        elim_market.yes_token_id
+    )
+    if live_tick is not None and live_tick > Decimal("0") and live_tick != elim_market.tick_size:
+        elim_market = replace(elim_market, tick_size=live_tick)
 
     tz = ZoneInfo(station.tz_name)
     local_dt = datetime.fromtimestamp(now_ts, tz=tz)
@@ -132,19 +139,33 @@ def evaluate_low_temp_eliminator(
     elif no_locked:
         cond_peak, peak_msg = True, "METAR 实测已淘汰该排除档，NO 确认锁定"
     elif event.category == "highest":
-        is_high_period = (
-            11 <= summary.local_hour <= 22
-            or summary.local_hour >= max(0, peak_hour_cfg - 3)
-            or local_dt.date() > event.target_date
-        )
-        cond_peak, peak_msg = check_peak_condition(
-            summary=summary,
-            local_date=local_dt.date(),
-            mode=eff_settings.peak_check_mode,
-            peak_hour=peak_hour_cfg,
-            is_lowest_temp_tier=True,
-            is_high_temp_period=is_high_period,
-        )
+        if truth.is_fresh and truth.obs_count > 0:
+            cond_peak, peak_msg = False, f"METAR 实测最高温尚未淘汰该高温排除档 ({s_state})"
+        else:
+            tier_dead = evaluate_high_no_tier_dead(target_market=elim_market, summary=summary)
+            if tier_dead is False:
+                cond_peak, peak_msg = False, "高温排除档实测最高温尚未突破上界"
+            elif tier_dead is True:
+                is_high_period = (
+                    11 <= summary.local_hour <= 22
+                    or summary.local_hour >= max(0, peak_hour_cfg - 3)
+                    or local_dt.date() > event.target_date
+                )
+                cond_peak, peak_msg = check_peak_condition(
+                    summary=summary,
+                    local_date=local_dt.date(),
+                    mode=eff_settings.peak_check_mode,
+                    peak_hour=peak_hour_cfg,
+                    is_lowest_temp_tier=True,
+                    is_high_temp_period=is_high_period,
+                )
+            else:
+                cond_peak, peak_msg = check_peak_condition(
+                    summary=summary,
+                    local_date=local_dt.date(),
+                    mode=eff_settings.peak_check_mode,
+                    peak_hour=peak_hour_cfg,
+                )
     else:
         if truth.is_fresh and truth.obs_count > 0:
             cond_peak, peak_msg = False, f"METAR 实测最低温尚未淘汰该低温排除档 ({s_state})"

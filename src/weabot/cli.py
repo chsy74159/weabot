@@ -217,6 +217,24 @@ def _terminate_pid_gracefully(pid: int, port: int) -> None:
         pass
 
 
+_WEABOT_ENTRY_BASENAMES = frozenset({"weabot", "weabot.exe", "weabot-script.py"})
+
+
+def _is_verified_weabot_cmdline(cmdline: str) -> bool:
+    """Return True if `cmdline` belongs to `python -m weabot.cli` or the `weabot` console entrypoint."""
+    lower = (cmdline or "").strip().lower()
+    if not lower:
+        return False
+    if "weabot.cli" in lower:
+        return True
+    normalized = lower.replace('"', " ").replace("'", " ")
+    for token in normalized.split():
+        base = token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        if base in _WEABOT_ENTRY_BASENAMES:
+            return True
+    return False
+
+
 def ensure_port_available(port: int) -> None:
     """Stop a verified stale local Weabot instance on `port`, or fail fast if unrelated."""
     if not _is_port_in_use(port):
@@ -230,7 +248,7 @@ def ensure_port_available(port: int) -> None:
         )
 
     for pid, cmdline in listeners:
-        if "weabot.cli" not in cmdline.lower():
+        if not _is_verified_weabot_cmdline(cmdline):
             raise SystemExit(
                 f"[Weabot] Port {port} is in use by an unrelated process (pid={pid}): {cmdline or '<unknown>'}"
             )
@@ -251,7 +269,7 @@ def main() -> None:
     validate_startup_security(env)
     ensure_port_available(env.port)
     app = create_app(env=env, start_coordinator=True)
-    uvicorn.run(
+    config = uvicorn.Config(
         app,
         host=env.host,
         port=env.port,
@@ -259,6 +277,9 @@ def main() -> None:
         access_log=True,
         timeout_graceful_shutdown=5,
     )
+    server = uvicorn.Server(config)
+    app.state.uvicorn_server = server
+    server.run()
 
 
 if __name__ == "__main__":

@@ -391,6 +391,7 @@ export const MarketsPage: React.FC<MarketsPageProps> = ({
                             </td>
                             <td className="px-3 py-2 text-center space-x-1">
                               {renderCondIcon(m.conditions?.peak, '达峰/达谷')}
+                              {renderCondIcon(m.conditions?.temp_ok, '防超温/邻档突破')}
                               {renderCondIcon(m.conditions?.price, '价格区间')}
                               {renderCondIcon(m.conditions?.spread, '点差')}
                               {renderCondIcon(m.conditions?.liquidity, '深度')}

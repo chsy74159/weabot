@@ -8,7 +8,7 @@ from decimal import Decimal
 from ..adapters.ai_sentinel import SentinelAssessment
 from ..config import RuntimeSettings
 from ..domain.models import WeatherEventSpec
-from ..domain.oracle import StationDailyTruth
+from ..domain.oracle import StationDailyTruth, evaluate_bucket_settlement_state
 from ..domain.orders import OrderIntent, quantize_shares
 
 
@@ -76,6 +76,38 @@ class PreTradeRiskGate:
             is_fast_buy_no = (
                 intent.strategy_type == "flash_dislocation" and intent.outcome == "NO"
             )
+
+            # Hard mathematical elimination guard: never buy an outcome already invalidated by official station observations
+            if (
+                not is_manual
+                and not is_fast_buy_no
+                and truth is not None
+                and truth.obs_count > 0
+            ):
+                target_mkt = next(
+                    (m for m in event.markets if m.market_id == intent.market_id),
+                    None,
+                )
+                if target_mkt is not None:
+                    s_state = evaluate_bucket_settlement_state(
+                        target_mkt.bound, truth, event.category
+                    )
+                    if intent.outcome == "YES" and s_state == "ELIMINATED":
+                        return RiskDecision(
+                            False,
+                            "METAR 实测已数学淘汰该档位 (ELIMINATED)，严禁买入 YES",
+                            None,
+                            city_cap,
+                            target_cap,
+                        )
+                    if intent.outcome == "NO" and s_state == "LOCKED_WIN":
+                        return RiskDecision(
+                            False,
+                            "METAR 实测已数学锁胜该档位 (LOCKED_WIN)，严禁买入 NO",
+                            None,
+                            city_cap,
+                            target_cap,
+                        )
 
             # Optional Weabot 2.0 strict METAR freshness gate (default OFF to match original Weatherbot)
             if (

@@ -676,19 +676,28 @@ def evaluate_high_temp_yes_breach(
     all_markets: Sequence[MarketOutcomeSpec],
     best_bid_by_yes_token: dict[str, Decimal | None],
     summary: CityWeatherSummary,
+    has_fresh_metar: bool = False,
 ) -> tuple[bool, str]:
-    """Return (breached, reason) for High-Temp YES buy protection (original Weatherbot)."""
+    """Return (breached, reason) for High-Temp YES buy protection (original Weatherbot).
+
+    When `has_fresh_metar` is True, skip Open-Meteo `observed_max_c`/`current_temp_c`
+    comparison (trust authoritative METAR settlement state to avoid NWP false positives)
+    and only execute the rival higher-bucket `best_bid >= 0.80` check.
+    """
     bound = target_market.bound
     _, hi = bucket_continuous_bounds(bound)
-    # 1. Observed/current temperature reached native rounding upper bound (hi_int + 0.5 in station unit)
-    temp_candidates = [x for x in (summary.observed_max_c, summary.current_temp_c) if x is not None]
-    if hi is not None and temp_candidates:
-        cur_u = temp_c_to_unit(max(temp_candidates), summary.unit)
-        if cur_u >= hi:
-            return (
-                True,
-                f"实况温度 {cur_u:.1f}°{summary.unit} 已突破档位上界 {bound.hi_int}°{summary.unit}",
-            )
+    # 1. Fallback when no fresh METAR: Open-Meteo observed/current temperature reached native rounding upper bound
+    if not has_fresh_metar:
+        temp_candidates = [
+            x for x in (summary.observed_max_c, summary.current_temp_c) if x is not None
+        ]
+        if hi is not None and temp_candidates:
+            cur_u = temp_c_to_unit(max(temp_candidates), summary.unit)
+            if cur_u >= hi:
+                return (
+                    True,
+                    f"实况温度 {cur_u:.1f}°{summary.unit} 已突破档位上界 {bound.hi_int}°{summary.unit}",
+                )
 
     # 2. Any strictly higher temperature bucket in the same event has best_bid >= 0.80
     for other in all_markets:
@@ -775,6 +784,24 @@ def pick_elimination_tier(
     if category == "lowest" and cand.bound.lo_int is None:
         return None
     return cand
+
+
+def evaluate_high_no_tier_dead(
+    *,
+    target_market: MarketOutcomeSpec,
+    summary: CityWeatherSummary,
+) -> bool | None:
+    """Return True if high-temp lowest elimination bucket is physically dead (NO safe), False if alive, None if unknown."""
+    if summary.is_stale or summary.is_fallback:
+        return None
+    _, hi = bucket_continuous_bounds(target_market.bound)
+    if hi is None:
+        return False
+    if summary.observed_max_c is None:
+        return None
+    obs_max_u = temp_c_to_unit(summary.observed_max_c, summary.unit)
+    margin_u = margin_c_to_unit(NO_TIER_DEAD_MARGIN_C, summary.unit)
+    return obs_max_u >= hi + margin_u
 
 
 def evaluate_low_no_tier_dead(

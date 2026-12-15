@@ -203,6 +203,8 @@ class PolymarketWsAdapter:
                     if not added and not removed:
                         return
                     if removed:
+                        for tok in removed:
+                            self._hub.invalidate_snapshot(tok)
                         for chunk in _chunked(sorted(removed), SUB_CHUNK_SIZE):
                             await ws.send(
                                 json.dumps(
@@ -284,6 +286,7 @@ class PolymarketWsAdapter:
         while self._running:
             ping_task: asyncio.Task[None] | None = None
             conn_start_mono = asyncio.get_running_loop().time()
+            connected_at_mono: float | None = None
             start_msg_count = self._message_count
             try:
                 self._status = "CONNECTING"
@@ -296,6 +299,7 @@ class PolymarketWsAdapter:
                     ping_timeout=15.0,
                     max_size=4 * 1024 * 1024,
                 ) as ws:
+                    connected_at_mono = asyncio.get_running_loop().time()
                     async with self._lock:
                         self._ws = ws
                         self._channel_initialized = False
@@ -321,6 +325,11 @@ class PolymarketWsAdapter:
                 break
             except Exception as e:
                 self._status = "ERROR"
+                if (
+                    connected_at_mono is not None
+                    and (asyncio.get_running_loop().time() - connected_at_mono) >= 30.0
+                ):
+                    backoff = 1.0
                 err_msg = str(e) or repr(e)
                 logger.warning(f"[CLOB WS] Disconnected ({err_msg}); reconnecting in {backoff:.1f}s")
                 await asyncio.sleep(backoff)

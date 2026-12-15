@@ -283,6 +283,52 @@ class OrderManagementSystem:
             return await trades_fn()
         return None
 
+    async def _resolve_execution_price(
+        self,
+        *,
+        ord_row: dict[str, Any],
+        remote: dict[str, Any],
+        clob_id: str | None,
+        target_cum_shares: Decimal,
+        is_maker: bool,
+        fallback: Decimal,
+        remote_trades: list[dict[str, Any]] | None = None,
+        trades_fetched: bool = False,
+    ) -> tuple[Decimal, list[dict[str, Any]] | None, bool]:
+        """Resolve marginal execution VWAP for newly matched shares, querying /data/trades for non-postOnly orders."""
+        for explicit_key in ("avg_fill_price", "avgPrice", "match_price"):
+            raw_exp = remote.get(explicit_key)
+            if raw_exp is not None and str(raw_exp).strip() != "":
+                try:
+                    exp_px = Decimal(str(raw_exp))
+                    if exp_px > _ZERO:
+                        return exp_px, remote_trades, trades_fetched
+                except Exception:
+                    pass
+
+        prev_filled = Decimal(str(ord_row.get("shares_filled") or "0"))
+        if not is_maker and target_cum_shares > prev_filled and self._gateway.is_ready:
+            if not trades_fetched and remote_trades is None:
+                remote_trades = await self._get_trades()
+                trades_fetched = True
+            if remote_trades:
+                tr_shares, tr_vwap = self._match_orphan_trades(
+                    ord_row, remote_trades, clob_id=clob_id
+                )
+                if tr_shares > _ZERO and tr_vwap > _ZERO:
+                    if prev_filled > _ZERO and tr_shares > prev_filled:
+                        prev_avg = _fallback_order_price(ord_row)
+                        delta_notional = (tr_shares * tr_vwap) - (prev_filled * prev_avg)
+                        if delta_notional > _ZERO:
+                            return (
+                                delta_notional / (tr_shares - prev_filled),
+                                remote_trades,
+                                trades_fetched,
+                            )
+                    return tr_vwap, remote_trades, trades_fetched
+
+        return _resolve_remote_price(remote, fallback), remote_trades, trades_fetched
+
     async def submit_intent(
         self,
         *,
@@ -403,8 +449,22 @@ class OrderManagementSystem:
                     lookup_state, remote = await self._lookup_order(lookup_id)
                     if lookup_state == "FOUND" and remote is not None:
                         matched_sz = Decimal(str(remote.get("size_matched") or "0"))
-                        remote_px = _resolve_remote_price(remote, _ZERO)
                         verified_sz = matched_sz if matched_sz > _ZERO else res.filled_shares
+                        ord_snap = await self._ledger.get_order(order_id) or {
+                            "order_id": order_id,
+                            "order_hash": order_hash,
+                            "clob_order_id": res.clob_order_id,
+                            "limit_price": str(eff_intent.limit_price),
+                            "shares_filled": "0",
+                        }
+                        remote_px, _, _ = await self._resolve_execution_price(
+                            ord_row=ord_snap,
+                            remote=remote,
+                            clob_id=res.clob_order_id or lookup_id,
+                            target_cum_shares=verified_sz,
+                            is_maker=is_limit and eff_intent.post_only,
+                            fallback=_ZERO,
+                        )
                         verified_px = remote_px if remote_px > _ZERO else res.avg_fill_price
                         r_status = str(remote.get("status") or "").strip().lower()
                         if verified_sz > _ZERO and verified_px > _ZERO:
@@ -453,6 +513,51 @@ class OrderManagementSystem:
                     order_id,
                     "RECONCILING",
                     "matched响应缺少精确成交量/均价，已转入对账核验",
+                )
+
+            if (
+                res.mapped_state in ("LIVE_OPEN", "PARTIALLY_FILLED")
+                and res.filled_shares > _ZERO
+                and res.avg_fill_price > _ZERO
+            ):
+                is_full = res.filled_shares >= eff_intent.shares and eff_intent.shares > _ZERO
+                await self._apply_fill_and_notify(
+                    order_id=order_id,
+                    side=eff_intent.side,
+                    cumulative_filled_shares=res.filled_shares,
+                    fill_price=res.avg_fill_price,
+                    fee_schedule=fee_schedule or FeeSchedule(),
+                    is_maker=is_limit and eff_intent.post_only,
+                    is_final=is_full,
+                    clob_order_id=res.clob_order_id,
+                    now_ts=self._clock.now_ts(),
+                )
+                eff_state = "FILLED" if is_full else "PARTIALLY_FILLED"
+                if not is_full and self._check_abort_submit(eff_intent):
+                    cancelled = await self.cancel_order(
+                        order_id=order_id,
+                        reason="在途下单完成后触发紧急熔断撤单",
+                        fee_schedule=fee_schedule,
+                    )
+                    post_row = await self._ledger.get_order(order_id)
+                    post_state = (
+                        post_row["state"]
+                        if post_row is not None
+                        else ("CANCELLED" if cancelled else eff_state)
+                    )
+                    return ExecutionOutcome(
+                        post_state == "FILLED",
+                        order_id,
+                        post_state,
+                        "在途下单完成后触发紧急熔断撤单",
+                    )
+                return ExecutionOutcome(
+                    True,
+                    order_id,
+                    eff_state,
+                    f"已成交 {res.filled_shares}@{res.avg_fill_price:.4f}"
+                    if is_full
+                    else f"部分成交 {res.filled_shares}@{res.avg_fill_price:.4f}",
                 )
 
             await self._ledger.mark_order_submitted(
@@ -511,9 +616,11 @@ class OrderManagementSystem:
         )
         remote_open_list: list[dict[str, Any]] | None = None
         remote_trades: list[dict[str, Any]] | None = None
+        trades_fetched = False
         if has_orphans and self._gateway.is_ready:
             remote_open_list = await self._gateway.get_open_orders()
             remote_trades = await self._get_trades()
+            trades_fetched = True
 
         claimed_clob_ids: set[str] = {
             str(o["clob_order_id"]).lower()
@@ -600,13 +707,15 @@ class OrderManagementSystem:
                                     remote_by_hash.get("id") or remote_by_hash.get("orderID") or order_hash
                                 )
                                 claimed_clob_ids.add(found_id.lower())
-                                await self._reconcile_remote_order(
+                                remote_trades, trades_fetched = await self._reconcile_remote_order(
                                     ord_row=ord_row,
                                     remote=remote_by_hash,
                                     clob_id=found_id,
                                     fs=fs,
                                     is_maker=is_maker,
                                     now_ts=self._clock.now_ts(),
+                                    remote_trades=remote_trades,
+                                    trades_fetched=trades_fetched,
                                 )
                                 continue
 
@@ -690,13 +799,15 @@ class OrderManagementSystem:
                     remote = await self._gateway.get_order(clob_id)
                     if not remote:
                         continue
-                    await self._reconcile_remote_order(
+                    remote_trades, trades_fetched = await self._reconcile_remote_order(
                         ord_row=ord_row,
                         remote=remote,
                         clob_id=clob_id,
                         fs=fs,
                         is_maker=is_maker,
                         now_ts=self._clock.now_ts(),
+                        remote_trades=remote_trades,
+                        trades_fetched=trades_fetched,
                     )
             except Exception as exc:
                 oid = ord_row.get("order_id", "<unknown>")
@@ -714,21 +825,33 @@ class OrderManagementSystem:
         fs: FeeSchedule,
         is_maker: bool,
         now_ts: float | None = None,
-    ) -> None:
+        remote_trades: list[dict[str, Any]] | None = None,
+        trades_fetched: bool = False,
+    ) -> tuple[list[dict[str, Any]] | None, bool]:
         order_id = ord_row["order_id"]
         state = ord_row["state"]
         r_status = str(remote.get("status") or "").strip().lower()
         matched_sz = Decimal(str(remote.get("size_matched") or "0"))
         prev_filled = Decimal(str(ord_row.get("shares_filled") or "0"))
-        px = _resolve_remote_price(remote, _fallback_order_price(ord_row))
         eff_ts = self._clock.now_ts() if now_ts is None else now_ts
 
         if r_status in _REMOTE_FILLED_STATUSES:
             final_sz = matched_sz if matched_sz > _ZERO else Decimal(str(ord_row["shares_requested"]))
+            target_cum = max(final_sz, prev_filled)
+            px, remote_trades, trades_fetched = await self._resolve_execution_price(
+                ord_row=ord_row,
+                remote=remote,
+                clob_id=clob_id,
+                target_cum_shares=target_cum,
+                is_maker=is_maker,
+                fallback=_fallback_order_price(ord_row),
+                remote_trades=remote_trades,
+                trades_fetched=trades_fetched,
+            )
             await self._apply_fill_and_notify(
                 order_id=order_id,
                 side=ord_row["side"],
-                cumulative_filled_shares=max(final_sz, prev_filled),
+                cumulative_filled_shares=target_cum,
                 fill_price=px,
                 fee_schedule=fs,
                 is_maker=is_maker,
@@ -741,6 +864,16 @@ class OrderManagementSystem:
             # Preserve partial fills instead of discarding filled position!
             cum_filled = max(matched_sz, prev_filled)
             if cum_filled > _ZERO:
+                px, remote_trades, trades_fetched = await self._resolve_execution_price(
+                    ord_row=ord_row,
+                    remote=remote,
+                    clob_id=clob_id,
+                    target_cum_shares=cum_filled,
+                    is_maker=is_maker,
+                    fallback=_fallback_order_price(ord_row),
+                    remote_trades=remote_trades,
+                    trades_fetched=trades_fetched,
+                )
                 await self._apply_fill_and_notify(
                     order_id=order_id,
                     side=ord_row["side"],
@@ -763,6 +896,16 @@ class OrderManagementSystem:
                     self._terminal_order_locks.add(order_id)
         elif r_status == "live":
             if matched_sz > prev_filled:
+                px, remote_trades, trades_fetched = await self._resolve_execution_price(
+                    ord_row=ord_row,
+                    remote=remote,
+                    clob_id=clob_id,
+                    target_cum_shares=matched_sz,
+                    is_maker=is_maker,
+                    fallback=_fallback_order_price(ord_row),
+                    remote_trades=remote_trades,
+                    trades_fetched=trades_fetched,
+                )
                 await self._apply_fill_and_notify(
                     order_id=order_id,
                     side=ord_row["side"],
@@ -782,6 +925,7 @@ class OrderManagementSystem:
                     clob_order_id=clob_id,
                     now_ts=eff_ts,
                 )
+        return remote_trades, trades_fetched
 
     @staticmethod
     def _match_orphan_order(
@@ -846,16 +990,22 @@ class OrderManagementSystem:
     def _match_orphan_trades(
         ord_row: dict[str, Any],
         remote_trades: list[dict[str, Any]],
+        *,
+        clob_id: str | None = None,
     ) -> tuple[Decimal, Decimal]:
-        oh = str(ord_row.get("order_hash") or "").lower()
-        if not oh:
+        match_ids = {
+            str(raw_id).strip().lower()
+            for raw_id in (ord_row.get("order_hash"), ord_row.get("clob_order_id"), clob_id)
+            if raw_id and str(raw_id).strip()
+        }
+        if not match_ids:
             return _ZERO, _ZERO
         fallback_px = Decimal(str(ord_row.get("limit_price") or "0"))
         total_sh = _ZERO
         total_notional = _ZERO
         for tr in remote_trades:
-            taker_id = str(tr.get("taker_order_id") or "").lower()
-            if taker_id == oh:
+            taker_id = str(tr.get("taker_order_id") or "").strip().lower()
+            if taker_id in match_ids:
                 try:
                     sz = Decimal(str(tr.get("size") or "0"))
                     px = Decimal(str(tr.get("price") or fallback_px))
@@ -871,8 +1021,8 @@ class OrderManagementSystem:
             for mo in tr.get("maker_orders") or []:
                 if not isinstance(mo, dict):
                     continue
-                mo_id = str(mo.get("order_id") or "").lower()
-                if mo_id == oh:
+                mo_id = str(mo.get("order_id") or "").strip().lower()
+                if mo_id in match_ids:
                     try:
                         sz = Decimal(str(mo.get("matched_amount") or mo.get("size") or "0"))
                         px = Decimal(str(mo.get("price") or tr.get("price") or fallback_px))
@@ -929,19 +1079,31 @@ class OrderManagementSystem:
             return False
 
         if clob_id:
+            cancel_trades: list[dict[str, Any]] | None = None
+            cancel_trades_fetched = False
             pre_state, pre_remote = await self._lookup_order(clob_id)
             pre_matched = _ZERO
             pre_px = _fallback_order_price(ord_row)
             if pre_state == "FOUND" and pre_remote is not None:
                 pre_matched = Decimal(str(pre_remote.get("size_matched") or "0"))
-                pre_px = _resolve_remote_price(pre_remote, pre_px)
                 r_status = str(pre_remote.get("status") or "").strip().lower()
                 if r_status in _REMOTE_FILLED_STATUSES:
                     final_sz = pre_matched if pre_matched > _ZERO else Decimal(str(ord_row["shares_requested"]))
+                    target_cum = max(final_sz, prev_filled)
+                    pre_px, cancel_trades, cancel_trades_fetched = await self._resolve_execution_price(
+                        ord_row=ord_row,
+                        remote=pre_remote,
+                        clob_id=clob_id,
+                        target_cum_shares=target_cum,
+                        is_maker=is_maker,
+                        fallback=pre_px,
+                        remote_trades=cancel_trades,
+                        trades_fetched=cancel_trades_fetched,
+                    )
                     await self._apply_fill_and_notify(
                         order_id=order_id,
                         side=ord_row["side"],
-                        cumulative_filled_shares=max(final_sz, prev_filled),
+                        cumulative_filled_shares=target_cum,
                         fill_price=pre_px,
                         fee_schedule=fs,
                         is_maker=is_maker,
@@ -950,6 +1112,19 @@ class OrderManagementSystem:
                     )
                     self._terminal_order_locks.add(order_id)
                     return True
+                if pre_matched > prev_filled:
+                    pre_px, cancel_trades, cancel_trades_fetched = await self._resolve_execution_price(
+                        ord_row=ord_row,
+                        remote=pre_remote,
+                        clob_id=clob_id,
+                        target_cum_shares=pre_matched,
+                        is_maker=is_maker,
+                        fallback=pre_px,
+                        remote_trades=cancel_trades,
+                        trades_fetched=cancel_trades_fetched,
+                    )
+                else:
+                    pre_px = _resolve_remote_price(pre_remote, pre_px)
 
             cancel_ok = await self._gateway.cancel_orders([clob_id])
             if not cancel_ok:
@@ -982,10 +1157,19 @@ class OrderManagementSystem:
             px = _fallback_order_price(ord_row)
             if post_remote is not None:
                 matched_sz = Decimal(str(post_remote.get("size_matched") or "0"))
-                px = _resolve_remote_price(post_remote, px)
                 post_status = str(post_remote.get("status") or "").strip().lower()
                 if not _is_remote_terminal_status(post_status):
                     if matched_sz > prev_filled:
+                        px, cancel_trades, cancel_trades_fetched = await self._resolve_execution_price(
+                            ord_row=ord_row,
+                            remote=post_remote,
+                            clob_id=clob_id,
+                            target_cum_shares=matched_sz,
+                            is_maker=is_maker,
+                            fallback=px,
+                            remote_trades=cancel_trades,
+                            trades_fetched=cancel_trades_fetched,
+                        )
                         await self._apply_fill_and_notify(
                             order_id=order_id,
                             side=ord_row["side"],
@@ -1008,6 +1192,19 @@ class OrderManagementSystem:
                     return False
                 if post_status in _REMOTE_FILLED_STATUSES and matched_sz <= _ZERO:
                     matched_sz = Decimal(str(ord_row["shares_requested"]))
+                if matched_sz > prev_filled:
+                    px, cancel_trades, cancel_trades_fetched = await self._resolve_execution_price(
+                        ord_row=ord_row,
+                        remote=post_remote,
+                        clob_id=clob_id,
+                        target_cum_shares=matched_sz,
+                        is_maker=is_maker,
+                        fallback=px,
+                        remote_trades=cancel_trades,
+                        trades_fetched=cancel_trades_fetched,
+                    )
+                else:
+                    px = _resolve_remote_price(post_remote, px)
             elif pre_matched > _ZERO:
                 matched_sz = pre_matched
                 px = pre_px

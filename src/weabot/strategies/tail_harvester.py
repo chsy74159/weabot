@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal, Sequence
@@ -236,9 +236,15 @@ def evaluate_tail_harvester(
     )
 
     results: list[CandidateEvaluation] = []
-    for m in event.markets:
-        if m.closed or not m.accepting_orders or m.resolved:
+    for raw_m in event.markets:
+        if raw_m.closed or not raw_m.accepting_orders or raw_m.resolved:
             continue
+        live_tick = book_hub.get_tick_size(raw_m.yes_token_id)
+        m = (
+            replace(raw_m, tick_size=live_tick)
+            if (live_tick is not None and live_tick > Decimal("0") and live_tick != raw_m.tick_size)
+            else raw_m
+        )
 
         top = book_hub.top_of_book(m.yes_token_id)
         if top is None or top.best_ask is None or top.best_bid is None or top.spread is None:
@@ -302,14 +308,22 @@ def evaluate_tail_harvester(
                 cond_peak = False
                 reasons.append(f"METAR 实测防突破拦截 ({s_state})")
 
-        # 2. Temperature breakthrough guard (original Weatherbot)
-        if s_state != "LOCKED_WIN":
+        # 2. Temperature breakthrough guard (original Weatherbot + authoritative METAR elimination veto)
+        has_fresh_metar = (
+            truth.is_fresh
+            and truth.obs_count > 0
+            and s_state != "QUANTIZATION_AMBIGUOUS"
+        )
+        if s_state == "ELIMINATED":
+            breached, breach_msg = True, "METAR 实测已数学淘汰该档位 (ELIMINATED)"
+        elif s_state != "LOCKED_WIN":
             if event.category == "highest":
                 breached, breach_msg = evaluate_high_temp_yes_breach(
                     target_market=m,
                     all_markets=event.markets,
                     best_bid_by_yes_token=best_bid_by_yes,
                     summary=summary,
+                    has_fresh_metar=has_fresh_metar,
                 )
             else:
                 breached, breach_msg = evaluate_low_temp_yes_breach(

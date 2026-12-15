@@ -119,6 +119,8 @@ def create_app(
     active_ws_sockets: set[WebSocket] = set()
     event_loop_ref: list[asyncio.AbstractEventLoop | None] = [None]
 
+    shutdown_done = [False]
+
     async def _close_active_websockets(reason: str = "server_shutdown") -> None:
         sockets = list(active_ws_sockets)
         for ws in sockets:
@@ -128,17 +130,34 @@ def create_app(
                 pass
             active_ws_sockets.discard(ws)
 
-    def _on_before_restart() -> None:
+    async def _graceful_shutdown_resources(ws_reason: str = "server_shutdown") -> None:
+        await _close_active_websockets(reason=ws_reason)
+        if shutdown_done[0]:
+            return
+        shutdown_done[0] = True
+        if start_coordinator:
+            await coordinator.shutdown()
+        else:
+            await coordinator.http_factory.close_all()
+            await live_ledger.close()
+            await strategy_store.close()
+
+    def _on_before_restart() -> bool:
         coordinator.stop_bot(persist=False)
         loop = event_loop_ref[0]
+        srv = getattr(app.state, "uvicorn_server", None)
         if loop is not None and loop.is_running():
             try:
                 fut = asyncio.run_coroutine_threadsafe(
-                    _close_active_websockets(reason="server_restart"), loop
+                    _graceful_shutdown_resources(ws_reason="server_restart"), loop
                 )
-                fut.result(timeout=1.5)
+                fut.result(timeout=6.0)
             except Exception:
                 pass
+        if srv is not None:
+            srv.should_exit = True
+            return True
+        return False
 
     eff_updater = updater or SystemUpdater(
         env=eff_env,
@@ -150,6 +169,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         event_loop_ref[0] = asyncio.get_running_loop()
+        shutdown_done[0] = False
         if start_coordinator:
             await coordinator.startup()
         else:
@@ -163,13 +183,7 @@ def create_app(
         try:
             yield
         finally:
-            await _close_active_websockets()
-            if start_coordinator:
-                await coordinator.shutdown()
-            else:
-                await coordinator.http_factory.close_all()
-                await live_ledger.close()
-                await strategy_store.close()
+            await _graceful_shutdown_resources(ws_reason="server_shutdown")
             close_file_handlers()
 
     app = FastAPI(
@@ -675,6 +689,7 @@ def create_app(
                 patch["ai_api_key"] = ""
 
         updated = runtime_store.update(patch)
+        coordinator.open_meteo.set_cache_ttl(updated.forecast_sync_seconds)
         if proxy_changed:
             await coordinator.http_factory.reset()
             await coordinator.clob_ws.reconnect()

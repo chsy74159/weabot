@@ -852,12 +852,20 @@ class DashboardViewBuilder:
                     ),
                     "peak_hour": p_hr,
                     "trough_hour": t_hr,
+                    "peak_hour_override": ovr.peak_hour if ovr else None,
+                    "trough_hour_override": ovr.trough_hour if ovr else None,
                     "enabled": ovr.enabled if ovr else True,
                     "daily_cap_usdc": (
                         str(ovr.daily_cap_usdc)
                         if (ovr and ovr.daily_cap_usdc is not None)
                         else str(settings.default_city_daily_cap_usdc)
                     ),
+                    "daily_cap_override_usdc": (
+                        str(ovr.daily_cap_usdc)
+                        if (ovr and ovr.daily_cap_usdc is not None)
+                        else None
+                    ),
+                    "default_daily_cap_usdc": str(settings.default_city_daily_cap_usdc),
                     "next_poll_in_seconds": max(0, int(entry.expires_ts - now_ts)) if entry else 0,
                     "last_error": entry.last_error if entry else "",
                     "weather_summary": {

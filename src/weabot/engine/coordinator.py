@@ -72,6 +72,8 @@ from .risk_gate import PreTradeRiskGate
 logger = logging.getLogger("TradingCoordinator")
 _ZERO = Decimal("0")
 _GUARDIAN_BOOK_REFRESH_LEAD_SECONDS = 10.0
+_BOOK_PROACTIVE_REFRESH_AGE_SECONDS = 95.0
+_STALE_REFRESH_RETRY_COOLDOWN_SECONDS = 25.0
 
 
 class TradingCoordinator:
@@ -146,6 +148,7 @@ class TradingCoordinator:
         self._needs_snapshot_sync: bool = False
         self._snapshot_sync_gen: int = 0
         self._priority_tokens: list[str] = []
+        self._stale_refresh_last_attempt_ts: dict[str, float] = {}
         self._tasks: list[asyncio.Task[None]] = []
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._started = False
@@ -806,14 +809,29 @@ class TradingCoordinator:
             tok = str(o.get("token_id") or "")
             if tok:
                 active_tokens.add(tok)
+                c_tok = str(o.get("counter_token_id") or "") or (
+                    self.book_hub.counter_token(tok) or ""
+                )
+                if c_tok:
+                    active_tokens.add(c_tok)
         self._fee_map = fee_map
 
-        for prune_target in (self.signer, getattr(self, "flash_evaluator", None)):
+        for prune_target in (
+            self.signer,
+            self.book_hub,
+            self.clob,
+            getattr(self, "flash_evaluator", None),
+        ):
             if prune_target is None:
                 continue
             prune_fn = getattr(prune_target, "prune_tokens", None)
             if callable(prune_fn):
                 prune_fn(active_tokens)
+        self._stale_refresh_last_attempt_ts = {
+            tok: ts
+            for tok, ts in self._stale_refresh_last_attempt_ts.items()
+            if tok in active_tokens
+        }
 
         # Compute tiered on-demand WS subscriptions (avoid monolithic 3000+ token flood)
         settings = self.runtime_store.settings
@@ -835,11 +853,27 @@ class TradingCoordinator:
         gen = self._snapshot_sync_gen
         force_all = self._needs_snapshot_sync
         now_ts = self.clock.now_ts()
-        targets = [
-            tok
-            for tok in token_ids
-            if force_all or not self.book_hub.get_or_create(tok).has_snapshot
-        ]
+
+        sync_targets: set[str] = set()
+        targets: list[str] = []
+        seen: set[str] = set()
+        for tok in token_ids:
+            if not tok or tok in seen:
+                continue
+            seen.add(tok)
+            book = self.book_hub.get_or_create(tok)
+            if force_all or not book.has_snapshot:
+                sync_targets.add(tok)
+                targets.append(tok)
+            elif (
+                book.updated_ts > 0
+                and (now_ts - book.updated_ts) >= _BOOK_PROACTIVE_REFRESH_AGE_SECONDS
+            ):
+                last_attempt = self._stale_refresh_last_attempt_ts.get(tok, 0.0)
+                if (now_ts - last_attempt) >= _STALE_REFRESH_RETRY_COOLDOWN_SECONDS:
+                    self._stale_refresh_last_attempt_ts[tok] = now_ts
+                    targets.append(tok)
+
         if not targets:
             if self._snapshot_sync_gen == gen:
                 self._needs_snapshot_sync = False
@@ -852,7 +886,10 @@ class TradingCoordinator:
                 snap = await self.clob.get_orderbook(tok)
                 if snap is None:
                     return False
-                self.book_hub.get_or_create(tok).apply_snapshot(snap[0], snap[1], now_ts)
+                self.book_hub.get_or_create(tok).apply_snapshot(
+                    snap[0], snap[1], self.clock.now_ts()
+                )
+                self._stale_refresh_last_attempt_ts.pop(tok, None)
                 get_tick_fn = getattr(self.clob, "get_book_tick_size", None)
                 if callable(get_tick_fn):
                     tick = get_tick_fn(tok)
@@ -861,22 +898,38 @@ class TradingCoordinator:
                 return True
 
         results = await asyncio.gather(*(_pull(t) for t in targets), return_exceptions=True)
-        failed = 0
+        sync_failed = 0
+        stale_failed = 0
         for tok, res in zip(targets, results, strict=True):
             if isinstance(res, asyncio.CancelledError):
                 raise res
+            is_sync = tok in sync_targets
             if isinstance(res, BaseException):
-                failed += 1
-                logger.warning(f"[BookHydrate] Orderbook fetch failed for {tok}: {res}")
+                if is_sync:
+                    sync_failed += 1
+                    logger.warning(f"[BookHydrate] Orderbook fetch failed for {tok}: {res}")
+                else:
+                    stale_failed += 1
+                    logger.debug(f"[BookHydrate] Stale orderbook refresh failed for {tok}: {res}")
             elif res is False:
-                failed += 1
-                logger.warning(f"[BookHydrate] Orderbook unavailable for {tok}; will retry")
+                if is_sync:
+                    sync_failed += 1
+                    logger.warning(f"[BookHydrate] Orderbook unavailable for {tok}; will retry")
+                else:
+                    stale_failed += 1
+                    logger.debug(
+                        f"[BookHydrate] Stale orderbook refresh unavailable for {tok}; cooling down"
+                    )
 
-        if failed == 0 and self._snapshot_sync_gen == gen:
+        if sync_failed == 0 and self._snapshot_sync_gen == gen:
             self._needs_snapshot_sync = False
-        elif failed > 0:
+        elif sync_failed > 0:
             logger.warning(
-                f"[BookHydrate] {failed}/{len(targets)} orderbook fetch(es) failed; keeping snapshot sync pending"
+                f"[BookHydrate] {sync_failed}/{len(sync_targets)} orderbook fetch(es) failed; keeping snapshot sync pending"
+            )
+        if stale_failed > 0:
+            logger.warning(
+                f"[BookHydrate] {stale_failed}/{len(targets) - len(sync_targets)} aging orderbook refresh(es) failed; will retry after cooldown"
             )
 
     async def _force_refresh_single_book(self, token_id: str) -> None:
@@ -1152,7 +1205,13 @@ class TradingCoordinator:
                         if (city_ov is not None and city_ov.trough_hour is not None)
                         else (trough_ovr // 60 if trough_ovr is not None else settings.trough_default_hour)
                     )
-                    metar_ok = True
+                    has_fresh_metar = (
+                        truth is not None
+                        and truth.is_fresh
+                        and truth.obs_count > 0
+                        and s_state != "QUANTIZATION_AMBIGUOUS"
+                    )
+                    metar_ok = s_state != "ELIMINATED"
                     if settings.metar_hard_gate_enabled:
                         metar_ok = truth is not None and evaluate_peak_pass(
                             station=st,
@@ -1191,7 +1250,9 @@ class TradingCoordinator:
                         weather_ok = weather_gate.can_trade
                         if weather_gate.should_limit and weather_gate.max_amount_usdc is not None:
                             weather_cap = weather_gate.max_amount_usdc
-                        if s_state != "LOCKED_WIN":
+                        if s_state == "ELIMINATED":
+                            temp_ok = False
+                        elif s_state != "LOCKED_WIN":
                             best_bid_by_yes: dict[str, Decimal | None] = {
                                 mk.yes_token_id: (
                                     tb.best_bid
@@ -1206,6 +1267,7 @@ class TradingCoordinator:
                                     all_markets=ev.markets,
                                     best_bid_by_yes_token=best_bid_by_yes,
                                     summary=summary,
+                                    has_fresh_metar=has_fresh_metar,
                                 )
                             else:
                                 breached, _ = evaluate_low_temp_yes_breach(
@@ -1343,9 +1405,9 @@ class TradingCoordinator:
                 now_ts = self.clock.now_ts()
                 raw_collateral = bal_res.get("usdc_collateral")
                 rpc_cash = raw_collateral if raw_collateral is not None else bal_res["usdc_total"]
-                # Drop debits older than 35s (already settled or superseded by chain truth)
+                # Drop debits older than 120s (protects against Polygon Relayer settlement lag >35s while FIFO drop clears confirmed fills immediately)
                 self._recent_filled_buy_debits = [
-                    (ts, amt) for ts, amt in self._recent_filled_buy_debits if (now_ts - ts) <= 35.0
+                    (ts, amt) for ts, amt in self._recent_filled_buy_debits if (now_ts - ts) <= 120.0
                 ]
                 # If RPC cash dropped since previous query, reconcile confirmed debits FIFO
                 # ONLY match debits recorded at or before rpc_start_ts so in-flight debits are preserved.

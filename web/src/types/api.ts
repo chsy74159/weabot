@@ -386,9 +386,12 @@ export interface StationView {
   hard_min_peak_minute: number;
   peak_hour?: number;
   trough_hour?: number;
+  peak_hour_override?: number | null;
+  trough_hour_override?: number | null;
   enabled: boolean;
   daily_cap_usdc: string;
   daily_cap_override_usdc?: string | null;
+  default_daily_cap_usdc?: string;
   next_poll_in_seconds: number;
   last_error: string;
   weather_summary?: {

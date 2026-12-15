@@ -32,8 +32,8 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
     if (!station) return;
     setEnabled(station.enabled);
     setDailyCap(station.daily_cap_override_usdc != null ? station.daily_cap_override_usdc : '');
-    setPeakHour(station.peak_hour != null ? String(station.peak_hour) : '');
-    setTroughHour(station.trough_hour != null ? String(station.trough_hour) : '');
+    setPeakHour(station.peak_hour_override != null ? String(station.peak_hour_override) : '');
+    setTroughHour(station.trough_hour_override != null ? String(station.trough_hour_override) : '');
   }, [station]);
 
   if (!station) return null;
@@ -90,7 +90,7 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
               min="0"
               value={dailyCap}
               onChange={(e) => setDailyCap(e.target.value)}
-              placeholder={`默认 $${station.daily_cap_usdc || '50'}（留空走全局默认）`}
+              placeholder={`默认 $${station.default_daily_cap_usdc || station.daily_cap_usdc || '50'}（留空走全局默认）`}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-slate-100"
             />
             <div className="flex gap-1.5 mt-1.5">
@@ -116,7 +116,7 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
                 max="23"
                 value={peakHour}
                 onChange={(e) => setPeakHour(e.target.value)}
-                placeholder="默认 16"
+                placeholder={`默认 ${station.peak_hour ?? 16}（留空走全局默认）`}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-slate-100"
               />
             </div>
@@ -129,7 +129,7 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
                 max="23"
                 value={troughHour}
                 onChange={(e) => setTroughHour(e.target.value)}
-                placeholder="默认 8"
+                placeholder={`默认 ${station.trough_hour ?? 8}（留空走全局默认）`}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-slate-100"
               />
             </div>
