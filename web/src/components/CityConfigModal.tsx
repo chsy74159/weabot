@@ -157,7 +157,7 @@ export const CityConfigModal: React.FC<CityConfigModalProps> = ({
                 max="23"
                 value={peakHour}
                 onChange={(e) => setPeakHour(e.target.value)}
-                placeholder={`默认 ${station.peak_hour ?? 16}（留空走全局默认）`}
+                placeholder={`默认 ${station.peak_hour ?? 16}（留空走站点默认）`}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-slate-100"
               />
             </div>

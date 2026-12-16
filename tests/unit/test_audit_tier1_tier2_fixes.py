@@ -574,6 +574,7 @@ def test_f03_dynamic_0001_tick_size_in_tail_harvester_and_low_temp_eliminator() 
         max_price=Decimal("0.10"),
         no_max_price=Decimal("0.996"),
         sustain_seconds=0,
+        require_fresh_metar=False,  # exercise the legacy NWP fallback path
     )
     no_evals = evaluate_low_temp_eliminator(
         strategy=no_strat,
@@ -852,6 +853,8 @@ async def test_f06_f08_f11_f14_f16_and_f07_cli_matching(
         lon_view = next(s for s in stations if s["city"] == "London")
         assert sh_view["daily_cap_usdc"] == "200"
         assert sh_view["daily_cap_override_usdc"] == "200"
+        assert sh_view["peak_hour"] == 15
+        assert lon_view["peak_hour"] == 16
         assert sh_view["peak_hour_override"] is None
         assert sh_view["trough_hour_override"] is None
         assert lon_view["daily_cap_override_usdc"] is None

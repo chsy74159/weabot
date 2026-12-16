@@ -87,6 +87,9 @@ class StrategyConfig(BaseModel):
 
     # Elimination-tier Buy NO (works on BOTH highest & lowest markets!)
     no_max_price: Decimal = Field(default=Decimal("0.99"), gt=Decimal("0"), lt=Decimal("1"))
+    # Fail-closed: refuse to enter on Open-Meteo NWP evidence when station METAR is missing/stale.
+    # Only an irreversible METAR elimination may authorize a NO entry (default ON).
+    require_fresh_metar: bool = True
 
     # Fast Reaction / Flash Dislocation specific
     fast_trigger_price: Decimal = Field(default=Decimal("0.80"), gt=Decimal("0"), lt=Decimal("1"))
@@ -186,6 +189,18 @@ class StrategyConfig(BaseModel):
             raise ValueError("reversal_consensus_min_bid must be <= reversal_consensus_max_bid")
         if self.reversal_min_entry_price > self.reversal_max_entry_price:
             raise ValueError("reversal_min_entry_price must be <= reversal_max_entry_price")
+        # Elimination-tier Buy NO filters on the YES ask and hard-requires ask < 0.50 (low_temp_eliminator).
+        # Any band outside (0, 0.50] makes cond_price permanently unsatisfiable -> strategy silently never fires.
+        if self.strategy_type == "low_temp_no":
+            if self.min_price >= Decimal("0.50") or self.max_price > Decimal("0.50"):
+                raise ValueError(
+                    "low_temp_no 用 YES 卖一价过滤且硬性要求 < 0.50；"
+                    "min_price/max_price 必须落在 (0, 0.50]（典型 0.001 / 0.10），否则策略永不触发"
+                )
+            if self.no_max_price < Decimal("0.50"):
+                raise ValueError(
+                    "low_temp_no 要求 NO 买价 >= 0.50 且 <= no_max_price；no_max_price 必须 >= 0.50"
+                )
         self.post_only = self.strict_maker
         self.min_bid2_support = self.min_bid2_price
         return self
@@ -232,6 +247,7 @@ class StrategyUpdate(BaseModel):
     min_bid2_depth_usdc: Decimal | None = Field(default=None, ge=Decimal("0"))
     reprice_policy: RepricePolicy | None = None
     no_max_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
+    require_fresh_metar: bool | None = None
     fast_trigger_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     fast_max_price_release: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("1"))
     fast_timeout_release_seconds: int | None = Field(default=None, ge=5, le=86400)

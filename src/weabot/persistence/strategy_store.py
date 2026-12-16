@@ -4,12 +4,70 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
 
 from ..strategies.models import StrategyConfig
+
+logger = logging.getLogger("StrategyStore")
+
+# Elimination-tier Buy NO filters on the YES ask and hard-requires ask < 0.50.
+_LOW_TEMP_NO_YES_ASK_CEILING = Decimal("0.50")
+_LOW_TEMP_NO_MIN_PRICE = "0.001"
+_LOW_TEMP_NO_MAX_PRICE = "0.10"
+_LOW_TEMP_NO_MAX_NO_PRICE = "0.99"
+
+
+def _decimal_or_none(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def repair_legacy_strategy_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Repair persisted low_temp_no payloads whose price band can never trigger.
+
+    Runs on raw JSON before StrategyConfig validation so a legacy row can never crash startup.
+    Only touches `low_temp_no` rows whose band is provably unsatisfiable; everything else is untouched.
+    """
+    if payload.get("strategy_type") != "low_temp_no":
+        return payload, []
+
+    notes: list[str] = []
+    min_p = _decimal_or_none(payload.get("min_price"))
+    max_p = _decimal_or_none(payload.get("max_price"))
+    no_max = _decimal_or_none(payload.get("no_max_price"))
+    ceiling = _LOW_TEMP_NO_YES_ASK_CEILING
+
+    if (
+        min_p is None
+        or max_p is None
+        or min_p > max_p
+        or min_p >= ceiling
+        or max_p > ceiling
+    ):
+        old = f"[{payload.get('min_price')}, {payload.get('max_price')}]"
+        payload["min_price"] = _LOW_TEMP_NO_MIN_PRICE
+        payload["max_price"] = _LOW_TEMP_NO_MAX_PRICE
+        notes.append(
+            f"YES 卖一区间 {old} 与硬性要求 <{ceiling} 冲突，策略永不触发 -> 修正为 "
+            f"[{_LOW_TEMP_NO_MIN_PRICE}, {_LOW_TEMP_NO_MAX_PRICE}]"
+        )
+
+    if no_max is None or no_max < ceiling:
+        old_no = payload.get("no_max_price")
+        payload["no_max_price"] = _LOW_TEMP_NO_MAX_NO_PRICE
+        notes.append(f"no_max_price={old_no} < {ceiling}，策略永不触发 -> 修正为 {_LOW_TEMP_NO_MAX_NO_PRICE}")
+
+    return payload, notes
 
 
 def default_strategies() -> list[StrategyConfig]:
@@ -66,13 +124,13 @@ def default_strategies() -> list[StrategyConfig]:
             market_category="highest",
             order_size_mode="usdc",
             order_amount_usdc="5",
-            min_price="0.001",
-            max_price="0.10",
+            min_price=_LOW_TEMP_NO_MIN_PRICE,
+            max_price=_LOW_TEMP_NO_MAX_PRICE,
             min_spread="0.0",
             max_spread="0.02",
             min_ask_depth_usdc="5",
             min_bid_depth_usdc="5",
-            no_max_price="0.99",
+            no_max_price=_LOW_TEMP_NO_MAX_NO_PRICE,
             min_net_ev_per_usdc="0",
             sustain_seconds=60,
             taker_order_type="IOC",
@@ -85,13 +143,13 @@ def default_strategies() -> list[StrategyConfig]:
             market_category="lowest",
             order_size_mode="usdc",
             order_amount_usdc="5",
-            min_price="0.001",
-            max_price="0.10",
+            min_price=_LOW_TEMP_NO_MIN_PRICE,
+            max_price=_LOW_TEMP_NO_MAX_PRICE,
             min_spread="0.0",
             max_spread="0.02",
             min_ask_depth_usdc="5",
             min_bid_depth_usdc="5",
-            no_max_price="0.99",
+            no_max_price=_LOW_TEMP_NO_MAX_NO_PRICE,
             min_net_ev_per_usdc="0",
             sustain_seconds=60,
             taker_order_type="IOC",
@@ -199,10 +257,55 @@ class StrategyStore:
                     pass
             raise
 
+        await self._migrate_legacy_payloads()
         existing = await self.list_all()
         if not existing:
             for s in default_strategies():
                 await self.upsert(s)
+        else:
+            await self._backfill_missing_defaults()
+
+    async def _migrate_legacy_payloads(self) -> None:
+        """Repair persisted rows that would otherwise fail validation or never trigger."""
+        conn = self._require_conn()
+        async with conn.execute("SELECT id, payload FROM strategies") as cur:
+            rows = await cur.fetchall()
+
+        for strategy_id, raw in rows:
+            try:
+                payload = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            repaired, notes = repair_legacy_strategy_payload(dict(payload))
+            if not notes:
+                continue
+            await conn.execute(
+                "UPDATE strategies SET payload = ?, updated_ts = unixepoch('now') WHERE id = ?",
+                (json.dumps(repaired, ensure_ascii=False), strategy_id),
+            )
+            logger.warning("[策略迁移] %s: %s", strategy_id, "; ".join(notes))
+        await conn.commit()
+
+    async def _backfill_missing_defaults(self) -> None:
+        """Add shipped defaults that are absent, without re-adding or re-enabling anything.
+
+        Only disabled defaults are back-filled, so an operator-deleted or deliberately
+        disabled entry never turns trading back on by itself.
+        """
+        conn = self._require_conn()
+        async with conn.execute("SELECT id FROM strategies") as cur:
+            existing_ids = {row[0] for row in await cur.fetchall()}
+
+        inserted: list[str] = []
+        for s in default_strategies():
+            if s.id in existing_ids or s.enabled:
+                continue
+            await self._upsert_unlocked(conn, s)
+            inserted.append(s.id)
+        if inserted:
+            logger.info("[策略迁移] 补齐缺失的默认策略（均为未启用）: %s", ", ".join(inserted))
 
     async def close(self) -> None:
         async with self._lock:

@@ -4,7 +4,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from weabot.config import RuntimeSettings
+from weabot.config import CityOverride, RuntimeSettings
 from weabot.domain.fees import FeeSchedule
 from weabot.domain.models import MarketOutcomeSpec
 from weabot.domain.oracle import HourlyForecastPoint
@@ -20,6 +20,7 @@ from weabot.domain.weather_risk import (
     pick_elimination_tier,
     resolve_effective_peak_time,
     resolve_effective_trough_time,
+    resolve_station_peak_hour,
 )
 
 
@@ -176,3 +177,204 @@ def test_low_temp_cold_front_and_elimination_tiers() -> None:
     assert check_trough_condition(summary=sm, local_date=day, mode="time_or_weather", trough_hour=8)[0] is False
     # Whereas time_only ignores forecast trough hour and passes at 10:30 >= 08:00
     assert check_trough_condition(summary=sm, local_date=day, mode="time_only", trough_hour=8)[0] is True
+
+
+def test_low_temp_yes_breach_prefers_fresh_metar_over_nwp() -> None:
+    """Fresh METAR must override Open-Meteo false positives (mirrors high-temp Tier1/2 fix)."""
+    st = resolve_station("London")
+    assert st is not None
+    day = date(2026, 7, 10)
+    tz = ZoneInfo(st.tz_name)
+    # NWP falsely claims a 9.0C overnight low (below the 10C bucket), future stays warm
+    pts = _hourly_points(
+        st.tz_name,
+        day,
+        [(6, "9.0", 0, "0", 0), (10, "14.0", 0, "0", 0), (23, "14.0", 0, "0", 0)],
+    )
+    t_1030 = datetime(2026, 7, 10, 10, 30, tzinfo=tz).timestamp()
+    sm = build_city_weather_summary(station=st, forecast=pts, target_date=day, now_ts=t_1030)
+
+    part = validate_event_partition(
+        [
+            MarketBucketInput("m1", "9°C or below", "9°C or below", "y9", "n9"),
+            MarketBucketInput("m2", "10°C", "10°C", "y10", "n10"),
+            MarketBucketInput("m3", "11°C or higher", "11°C or higher", "y11", "n11"),
+        ],
+        default_unit="C",
+    )
+    markets = [
+        MarketOutcomeSpec(
+            market_id=b.market_id,
+            condition_id=f"c_{b.market_id}",
+            question=b.question,
+            group_item_title=b.group_item_title,
+            slug=b.market_id,
+            yes_token_id=b.yes_token_id,
+            no_token_id=b.no_token_id,
+            bound=b.bound,
+            tick_size=Decimal("0.01"),
+            min_order_size=Decimal("5"),
+            fee_schedule=FeeSchedule(),
+        )
+        for b in part.buckets
+    ]
+    bids = {"y9": Decimal("0.01"), "y10": Decimal("0.98"), "y11": Decimal("0.01")}
+
+    # 1. No fresh METAR -> NWP false positive still blocks (original behaviour preserved)
+    b_nwp, reason_nwp = evaluate_low_temp_yes_breach(
+        target_market=markets[1],
+        all_markets=markets,
+        best_bid_by_yes_token=bids,
+        summary=sm,
+        cold_front_guard=True,
+    )
+    assert b_nwp is True
+    assert "已跌破档位下界" in reason_nwp
+
+    # 2. Fresh METAR says the daily min sits inside the bucket -> NWP claim is ignored
+    b_metar, _ = evaluate_low_temp_yes_breach(
+        target_market=markets[1],
+        all_markets=markets,
+        best_bid_by_yes_token=bids,
+        summary=sm,
+        cold_front_guard=True,
+        has_fresh_metar=True,
+        metar_min_lower_bound=10,
+        metar_min_upper_bound=10,
+    )
+    assert b_metar is False
+
+    # 3. Fresh METAR proves the min already fell below the bucket -> authoritative block
+    b_dead, reason_dead = evaluate_low_temp_yes_breach(
+        target_market=markets[1],
+        all_markets=markets,
+        best_bid_by_yes_token=bids,
+        summary=sm,
+        cold_front_guard=True,
+        has_fresh_metar=True,
+        metar_min_lower_bound=9,
+        metar_min_upper_bound=9,
+    )
+    assert b_dead is True
+    assert "METAR" in reason_dead
+
+    # 4. Fresh METAR says the min has not yet come down into the bucket -> timing block
+    b_notyet, reason_notyet = evaluate_low_temp_yes_breach(
+        target_market=markets[1],
+        all_markets=markets,
+        best_bid_by_yes_token=bids,
+        summary=sm,
+        cold_front_guard=True,
+        has_fresh_metar=True,
+        metar_min_lower_bound=11,
+        metar_min_upper_bound=11,
+    )
+    assert b_notyet is True
+    assert "尚未触及档位上界" in reason_notyet
+
+    # 5. Cold-front guard must keep running even when METAR is authoritative
+    pts_cold = _hourly_points(
+        st.tz_name,
+        day,
+        [(6, "9.0", 0, "0", 0), (10, "14.0", 0, "0", 0), (23, "9.8", 0, "0", 0)],
+    )
+    sm_cold = build_city_weather_summary(
+        station=st, forecast=pts_cold, target_date=day, now_ts=t_1030
+    )
+    b_cold, reason_cold = evaluate_low_temp_yes_breach(
+        target_market=markets[1],
+        all_markets=markets,
+        best_bid_by_yes_token=bids,
+        summary=sm_cold,
+        cold_front_guard=True,
+        has_fresh_metar=True,
+        metar_min_lower_bound=10,
+        metar_min_upper_bound=10,
+    )
+    assert b_cold is True
+    assert "冷锋" in reason_cold
+
+
+def test_resolve_station_peak_hour_uses_hard_min_peak_minute_by_default() -> None:
+    shanghai = resolve_station("Shanghai")  # hard_min_peak_minute=930 -> 15
+    london = resolve_station("London")  # hard_min_peak_minute=960 -> 16
+    new_york = resolve_station("New York")  # hard_min_peak_minute=990 -> 16
+    assert shanghai is not None and london is not None and new_york is not None
+
+    cfg = RuntimeSettings(peak_default_hour=17)
+    # 1. Registered stations use their built-in hard_min_peak_minute // 60 by default
+    assert resolve_station_peak_hour(station=shanghai, settings=cfg) == 15
+    assert resolve_station_peak_hour(station=london, settings=cfg) == 16
+    assert resolve_station_peak_hour(station=new_york, settings=cfg) == 16
+    # 2. Unregistered station (None) falls back to settings.peak_default_hour
+    assert resolve_station_peak_hour(station=None, settings=cfg) == 17
+    # 3. Explicit hard_min_peak_minute_override beats station default
+    assert (
+        resolve_station_peak_hour(
+            station=shanghai, settings=cfg, hard_min_peak_minute_override=14 * 60 + 30
+        )
+        == 14
+    )
+    # 4. Per-city override beats everything else
+    cfg_ovr = RuntimeSettings(
+        peak_default_hour=17,
+        city_overrides={"Shanghai": CityOverride(peak_hour=18)},
+    )
+    assert (
+        resolve_station_peak_hour(
+            station=shanghai, settings=cfg_ovr, hard_min_peak_minute_override=14 * 60
+        )
+        == 18
+    )
+
+
+def test_weather_risk_gate_uses_station_hard_min_peak_minute_for_scenario_ab() -> None:
+    """Shanghai (15:00 default) vs London (16:00 default) with 60m buffer and rain at 14:00."""
+    shanghai = resolve_station("Shanghai")
+    london = resolve_station("London")
+    assert shanghai is not None and london is not None
+    day = date(2026, 7, 10)
+    cfg = RuntimeSettings(
+        weather_risk_enabled=True,
+        weather_timing_risk_enabled=True,
+        weather_timing_buffer_minutes=60,
+        weather_timing_delay_minutes=60,
+        peak_default_hour=16,
+    )
+
+    # Shanghai: default peak=15:00, buffer_threshold=14:00 -> rain at 14:00 is Scenario B.
+    # At 15:15 local, Shanghai has passed 15:00 -> SCENARIO_B_PASS!
+    sh_tz = ZoneInfo(shanghai.tz_name)
+    sh_pts = _hourly_points(
+        shanghai.tz_name,
+        day,
+        [(12, "30.0", 0, "0", 0), (14, "32.0", 80, "1.5", 61), (16, "29.0", 0, "0", 0)],
+    )
+    sm_sh = build_city_weather_summary(
+        station=shanghai,
+        forecast=sh_pts,
+        target_date=day,
+        now_ts=datetime(2026, 7, 10, 15, 15, tzinfo=sh_tz).timestamp(),
+    )
+    res_sh = evaluate_weather_risk_gate(summary=sm_sh, category="highest", settings=cfg)
+    assert res_sh.can_trade is True
+    assert res_sh.should_limit is False
+    assert res_sh.scenario == "SCENARIO_B_PASS"
+
+    # London: default peak=16:00, buffer_threshold=15:00 -> rain at 14:00 is Scenario A (14 < 15).
+    # At 15:15 local, London is still waiting for 17:00 -> SCENARIO_A_WAIT!
+    lon_tz = ZoneInfo(london.tz_name)
+    lon_pts = _hourly_points(
+        london.tz_name,
+        day,
+        [(12, "24.0", 0, "0", 0), (14, "26.0", 80, "1.5", 61), (16, "23.0", 0, "0", 0)],
+    )
+    sm_lon = build_city_weather_summary(
+        station=london,
+        forecast=lon_pts,
+        target_date=day,
+        now_ts=datetime(2026, 7, 10, 15, 15, tzinfo=lon_tz).timestamp(),
+    )
+    res_lon = evaluate_weather_risk_gate(summary=sm_lon, category="highest", settings=cfg)
+    assert res_lon.can_trade is False
+    assert res_lon.scenario == "SCENARIO_A_WAIT"

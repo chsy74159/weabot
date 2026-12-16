@@ -25,6 +25,7 @@ from ..domain.weather_risk import (
     CityWeatherSummary,
     bucket_continuous_bounds,
     build_city_weather_summary,
+    resolve_station_peak_hour,
     temp_c_to_unit,
 )
 from .duty_timer import DebounceSustainTimer, RollingDutyCycleTimer
@@ -571,14 +572,10 @@ def evaluate_high_temp_reversal(
         trough_tolerance_deg=eff_settings.trough_tolerance_deg,
         prob_threshold=eff_settings.weather_risk_prob_threshold,
     )
-    peak_hour_cfg = (
-        city_ov.peak_hour
-        if (city_ov is not None and city_ov.peak_hour is not None)
-        else (
-            hard_min_peak_minute_override // 60
-            if hard_min_peak_minute_override is not None
-            else eff_settings.peak_default_hour
-        )
+    peak_hour_cfg = resolve_station_peak_hour(
+        station=station,
+        settings=eff_settings,
+        hard_min_peak_minute_override=hard_min_peak_minute_override,
     )
 
     is_buy_no = strategy.reversal_target_mode == "buy_consensus_no"
@@ -1026,10 +1023,9 @@ def evaluate_reversal_exits(
             local_dt = datetime.fromtimestamp(now_ts, tz=tz)
             summary = summaries_by_event.get(pos.event_id)
             city_ov = settings.city_overrides.get(station.city)
-            peak_hour_cfg = (
-                city_ov.peak_hour
-                if (city_ov is not None and city_ov.peak_hour is not None)
-                else settings.peak_default_hour
+            peak_hour_cfg = resolve_station_peak_hour(
+                station=station,
+                settings=settings,
             )
             if summary is not None and truth is not None:
                 eff_peak, _, _ = _resolve_effective_peak_hour(

@@ -22,10 +22,9 @@ from ..domain.weather_risk import (
     build_city_weather_summary,
     check_peak_condition,
     check_trough_condition,
-    evaluate_high_no_tier_dead,
-    evaluate_low_no_tier_dead,
     evaluate_weather_risk_gate,
     pick_elimination_tier,
+    resolve_station_peak_hour,
 )
 from .duty_timer import DebounceSustainTimer, RollingDutyCycleTimer
 from .models import StrategyConfig
@@ -53,6 +52,12 @@ def evaluate_low_temp_eliminator(
 
     - Highest markets: lowest open temperature bucket (open_ladder[0])
     - Lowest markets: highest open temperature bucket (open_ladder[-1])
+
+    Entry is driven by the peak/trough timing window plus the YES-ask / NO-price band.
+    A mathematically ELIMINATED bucket is NOT required: once it is proven dead the market has
+    already repriced NO to ~0.999 and no edge remains under no_max_price. Buying into a still-live
+    bucket is an accepted tail risk (1-10% gain vs 100% loss), so the price band and the optional
+    EV gate are the real risk controls. LOCKED_WIN stays a hard veto (guaranteed loss).
     """
     if strategy.strategy_type != "low_temp_no":
         return []
@@ -93,14 +98,10 @@ def evaluate_low_temp_eliminator(
         ),
     )
 
-    peak_hour_cfg = (
-        city_ov.peak_hour
-        if (city_ov is not None and city_ov.peak_hour is not None)
-        else (
-            hard_min_peak_minute_override // 60
-            if hard_min_peak_minute_override is not None
-            else eff_settings.peak_default_hour
-        )
+    peak_hour_cfg = resolve_station_peak_hour(
+        station=station,
+        settings=eff_settings,
+        hard_min_peak_minute_override=hard_min_peak_minute_override,
     )
     trough_hour_cfg = (
         city_ov.trough_hour
@@ -131,70 +132,45 @@ def evaluate_low_temp_eliminator(
         or (event.category == "lowest" and elim_market.bound.lo_int is None)
     )
     cond_not_locked_win = not un_eliminable
-    no_locked = s_state == "ELIMINATED" and truth.is_fresh and not un_eliminable
 
-    # 1. Time / elimination condition
+    # 1. Timing condition (original Weatherbot lowest_temp_no).
+    # ELIMINATED is deliberately NOT an entry precondition: by the time a bucket is
+    # mathematically eliminated the market has already repriced NO to ~0.999, leaving no edge
+    # under no_max_price. Entry is therefore driven by the peak/trough timing window plus the
+    # price band, and a still-live bucket is an accepted tail risk.
     if un_eliminable:
         cond_peak, peak_msg = False, "排除档已数学锁胜 (LOCKED_WIN) 或无淘汰边界，严禁买入 NO"
-    elif no_locked:
-        cond_peak, peak_msg = True, "METAR 实测已淘汰该排除档，NO 确认锁定"
+    elif strategy.require_fresh_metar and (truth.obs_count == 0 or not truth.is_fresh):
+        cond_peak, peak_msg = (
+            False,
+            "排除档买 NO 要求新鲜 METAR 实测 (require_fresh_metar)，当前站点实测缺失或过期",
+        )
     elif event.category == "highest":
-        if truth.is_fresh and truth.obs_count > 0:
-            cond_peak, peak_msg = False, f"METAR 实测最高温尚未淘汰该高温排除档 ({s_state})"
-        else:
-            tier_dead = evaluate_high_no_tier_dead(target_market=elim_market, summary=summary)
-            if tier_dead is False:
-                cond_peak, peak_msg = False, "高温排除档实测最高温尚未突破上界"
-            elif tier_dead is True:
-                is_high_period = (
-                    11 <= summary.local_hour <= 22
-                    or summary.local_hour >= max(0, peak_hour_cfg - 3)
-                    or local_dt.date() > event.target_date
-                )
-                cond_peak, peak_msg = check_peak_condition(
-                    summary=summary,
-                    local_date=local_dt.date(),
-                    mode=eff_settings.peak_check_mode,
-                    peak_hour=peak_hour_cfg,
-                    is_lowest_temp_tier=True,
-                    is_high_temp_period=is_high_period,
-                )
-            else:
-                cond_peak, peak_msg = check_peak_condition(
-                    summary=summary,
-                    local_date=local_dt.date(),
-                    mode=eff_settings.peak_check_mode,
-                    peak_hour=peak_hour_cfg,
-                )
+        cond_peak, peak_msg = check_peak_condition(
+            summary=summary,
+            local_date=local_dt.date(),
+            mode=eff_settings.peak_check_mode,
+            peak_hour=peak_hour_cfg,
+        )
     else:
-        if truth.is_fresh and truth.obs_count > 0:
-            cond_peak, peak_msg = False, f"METAR 实测最低温尚未淘汰该低温排除档 ({s_state})"
-        else:
-            tier_dead = evaluate_low_no_tier_dead(target_market=elim_market, summary=summary)
-            if tier_dead is True:
-                cond_peak, peak_msg = True, "低温排除档实测最低温已击穿下界，NO 确认安全"
-            elif tier_dead is False:
-                cond_peak, peak_msg = False, "低温排除档实测最低温尚未击穿下界"
-            else:
-                cond_peak, peak_msg = check_trough_condition(
-                    summary=summary,
-                    local_date=local_dt.date(),
-                    mode=eff_settings.trough_check_mode,
-                    trough_hour=trough_hour_cfg,
-                )
+        cond_peak, peak_msg = check_trough_condition(
+            summary=summary,
+            local_date=local_dt.date(),
+            mode=eff_settings.trough_check_mode,
+            trough_hour=trough_hour_cfg,
+        )
 
     if not cond_peak:
         reasons.append(peak_msg)
 
-    # Optional METAR hard gate (for BUY_NO: require verified fresh METAR elimination, never BUY_YES peak_pass)
-    if eff_settings.metar_hard_gate_enabled and not no_locked:
+    # Optional METAR hard gate: now only enforces data freshness (the elimination requirement
+    # was removed together with the ELIMINATED entry precondition).
+    if eff_settings.metar_hard_gate_enabled and (truth.obs_count == 0 or not truth.is_fresh):
         cond_peak = False
-        if truth.obs_count == 0 or not truth.is_fresh:
-            reasons.append("METAR 实测硬门控已开启，但站点实测缺失或过期")
-        elif s_state == "QUANTIZATION_AMBIGUOUS":
-            reasons.append("METAR 实测处于量化模糊区间 (QUANTIZATION_AMBIGUOUS)，硬门控拦截 BUY_NO")
-        else:
-            reasons.append(f"METAR 实测硬门控要求排除档已被实测淘汰 (当前={s_state})，拦截 BUY_NO")
+        reasons.append("METAR 实测硬门控已开启，但站点实测缺失或过期")
+    elif eff_settings.metar_hard_gate_enabled and s_state == "QUANTIZATION_AMBIGUOUS":
+        cond_peak = False
+        reasons.append("METAR 实测处于量化模糊区间 (QUANTIZATION_AMBIGUOUS)，硬门控拦截 BUY_NO")
 
     # 2. Weather risk gate (respects weather_risk_restrict_no / low_weather_risk_restrict_no)
     weather_gate = evaluate_weather_risk_gate(
@@ -289,16 +265,11 @@ def evaluate_low_temp_eliminator(
         and cond_min_shares
     )
 
-    eff_sustain = (
-        0
-        if (eff_settings.metar_hard_gate_enabled and no_locked)
-        else strategy.sustain_seconds
-    )
     t_snap = timer.record(
         f"{strategy.id}:{elim_market.no_token_id}",
         now_ts=now_ts,
         passed=cond_passed,
-        sustain_seconds=eff_sustain,
+        sustain_seconds=strategy.sustain_seconds,
         required_ratio=strategy.duty_cycle_ratio,
     )
 

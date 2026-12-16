@@ -212,6 +212,8 @@ async def test_api_orders_and_positions_include_strategy_name(tmp_path: Path) ->
             id="strat_api_1",
             name="首尔低温排除策略",
             strategy_type="low_temp_no",
+            min_price=Decimal("0.001"),
+            max_price=Decimal("0.10"),
         )
         await coord.strategy_store.upsert(strat)
         res = await coord.ledger.reserve_and_create_intent(

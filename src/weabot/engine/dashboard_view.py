@@ -23,6 +23,7 @@ from ..domain.weather_risk import (
     check_peak_condition,
     check_trough_condition,
     evaluate_weather_risk_gate,
+    resolve_station_peak_hour,
 )
 from ..logging_utils import get_log_ring_buffer
 from ..strategies.models import StrategyConfig
@@ -433,7 +434,7 @@ class DashboardViewBuilder:
                     summary=sm,
                     category=ev.category,
                     settings=settings,
-                    peak_hour_override=ovr.peak_hour if ovr else None,
+                    peak_hour_override=resolve_station_peak_hour(station=st, settings=settings),
                     trough_hour_override=ovr.trough_hour if ovr else None,
                     ai_decision=ai_dec,
                 )
@@ -545,11 +546,7 @@ class DashboardViewBuilder:
             weather_gate_dict: dict[str, Any] | None = None
             if st is not None and summary is not None:
                 local_dt = datetime.fromtimestamp(now_ts, tz=ZoneInfo(st.tz_name))
-                p_hr = (
-                    city_ovr.peak_hour
-                    if (city_ovr and city_ovr.peak_hour is not None)
-                    else settings.peak_default_hour
-                )
+                p_hr = resolve_station_peak_hour(station=st, settings=settings)
                 t_hr = (
                     city_ovr.trough_hour
                     if (city_ovr and city_ovr.trough_hour is not None)
@@ -818,7 +815,7 @@ class DashboardViewBuilder:
                 if c.clock.now_utc().fromtimestamp(p.ts, tz=tz).date() == local_dt.date()
             ]
             ai = c._get_ai_assessment(st.city, target_date=local_dt.date(), now_ts=now_ts)
-            p_hr = ovr.peak_hour if (ovr and ovr.peak_hour is not None) else settings.peak_default_hour
+            p_hr = resolve_station_peak_hour(station=st, settings=settings)
             t_hr = ovr.trough_hour if (ovr and ovr.trough_hour is not None) else settings.trough_default_hour
             peak_ok, peak_msg = check_peak_condition(
                 summary=summary,

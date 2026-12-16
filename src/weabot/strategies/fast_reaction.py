@@ -19,6 +19,7 @@ from ..domain.weather_risk import (
     CityWeatherSummary,
     bucket_continuous_bounds,
     margin_c_to_unit,
+    resolve_station_peak_hour,
     temp_c_to_unit,
 )
 from .models import StrategyConfig
@@ -1278,11 +1279,9 @@ class FastReactionEngine:
             station = event.verification.station
             assert station is not None
             local_dt = datetime.fromtimestamp(now_ts, tz=ZoneInfo(station.tz_name))
-            city_ov = self._settings.city_overrides.get(station.city)
-            peak_h = (
-                city_ov.peak_hour
-                if (city_ov is not None and city_ov.peak_hour is not None)
-                else self._settings.peak_default_hour
+            peak_h = resolve_station_peak_hour(
+                station=station,
+                settings=self._settings,
             )
             if local_dt.hour >= peak_h:
                 post_peak_in_bucket_ok = False

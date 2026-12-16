@@ -46,6 +46,7 @@ from ..domain.weather_risk import (
     evaluate_low_temp_yes_breach,
     evaluate_weather_risk_gate,
     pick_elimination_tier,
+    resolve_station_peak_hour,
 )
 from ..logging_utils import get_log_ring_buffer
 from ..persistence.ledger import AsyncLedger, LedgerCorruptionError
@@ -1220,10 +1221,10 @@ class TradingCoordinator:
                     )
                     peak_ovr = city_ov.hard_min_peak_minute if city_ov else None
                     trough_ovr = city_ov.hard_min_trough_minute if city_ov else None
-                    peak_hour_cfg = (
-                        city_ov.peak_hour
-                        if (city_ov is not None and city_ov.peak_hour is not None)
-                        else (peak_ovr // 60 if peak_ovr is not None else settings.peak_default_hour)
+                    peak_hour_cfg = resolve_station_peak_hour(
+                        station=st,
+                        settings=settings,
+                        hard_min_peak_minute_override=peak_ovr,
                     )
                     trough_hour_cfg = (
                         city_ov.trough_hour
@@ -1302,6 +1303,13 @@ class TradingCoordinator:
                                     summary=summary,
                                     cold_front_guard=settings.low_temp_cold_front_guard,
                                     cold_front_margin_c=settings.low_temp_cold_front_margin_deg,
+                                    has_fresh_metar=has_fresh_metar,
+                                    metar_min_lower_bound=(
+                                        truth.min_lower_bound if truth is not None else None
+                                    ),
+                                    metar_min_upper_bound=(
+                                        truth.min_upper_bound if truth is not None else None
+                                    ),
                                 )
                             temp_ok = not breached
 

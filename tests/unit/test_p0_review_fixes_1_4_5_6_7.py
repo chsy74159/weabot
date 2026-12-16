@@ -237,8 +237,42 @@ def test_fix1_low_temp_eliminator_hard_gate_never_uses_buy_yes_peak_pass_and_res
         settings=settings_hard,
     )
     assert len(evals_blocked) == 1
-    assert evals_blocked[0].intent is None
-    assert evals_blocked[0].conditions["peak"] is False
+    # ELIMINATED is no longer an entry precondition: with fresh METAR and the peak already
+    # passed, a still-live elimination tier may be bought (accepted tail risk).
+    assert evals_blocked[0].conditions["peak"] is True
+    assert evals_blocked[0].intent is not None
+    assert evals_blocked[0].intent.outcome == "NO"
+
+    # The hard gate now only enforces data freshness: a stale METAR report blocks the entry
+    strat_no_fresh_req = StrategyConfig(
+        name="ElimHighNoFreshReq",
+        strategy_type="low_temp_no",
+        market_category="highest",
+        min_price=Decimal("0.001"),
+        max_price=Decimal("0.10"),
+        no_max_price=Decimal("0.99"),
+        sustain_seconds=0,
+        require_fresh_metar=False,
+    )
+    t_1900 = t_1700 + 7200.0
+    truth_stale = build_station_daily_truth(st, [r_peak, r_cool], target_date=day, now_ts=t_1900)
+    hub.get_or_create("y19").apply_snapshot(
+        [(Decimal("0.02"), Decimal("100"))],
+        [(Decimal("0.03"), Decimal("100"))],
+        ts=t_1900,
+    )
+    evals_stale = evaluate_low_temp_eliminator(
+        strategy=strat_no_fresh_req,
+        event=ev,
+        truth=truth_stale,
+        forecast=fc,
+        book_hub=hub,
+        timer=DebounceSustainTimer(),
+        now_ts=t_1900,
+        settings=settings_hard,
+    )
+    assert evals_stale[0].intent is None
+    assert any("硬门控" in r for r in evals_stale[0].peak_reasons)
 
     # Now METAR observes 20C -> 19C or below is ELIMINATED -> BUY_NO MUST pass!
     r_elim = build_observation_reading(

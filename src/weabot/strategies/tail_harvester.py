@@ -27,6 +27,7 @@ from ..domain.weather_risk import (
     evaluate_high_temp_yes_breach,
     evaluate_low_temp_yes_breach,
     evaluate_weather_risk_gate,
+    resolve_station_peak_hour,
 )
 from .duty_timer import DebounceSustainTimer, RollingDutyCycleTimer, TimerSnapshot
 from .models import StrategyConfig
@@ -198,14 +199,10 @@ def evaluate_tail_harvester(
         ),
     )
 
-    peak_hour_cfg = (
-        city_ov.peak_hour
-        if (city_ov is not None and city_ov.peak_hour is not None)
-        else (
-            hard_min_peak_minute_override // 60
-            if hard_min_peak_minute_override is not None
-            else eff_settings.peak_default_hour
-        )
+    peak_hour_cfg = resolve_station_peak_hour(
+        station=station,
+        settings=eff_settings,
+        hard_min_peak_minute_override=hard_min_peak_minute_override,
     )
     trough_hour_cfg = (
         city_ov.trough_hour
@@ -333,6 +330,9 @@ def evaluate_tail_harvester(
                     summary=summary,
                     cold_front_guard=eff_settings.low_temp_cold_front_guard,
                     cold_front_margin_c=eff_settings.low_temp_cold_front_margin_deg,
+                    has_fresh_metar=has_fresh_metar,
+                    metar_min_lower_bound=truth.min_lower_bound,
+                    metar_min_upper_bound=truth.min_upper_bound,
                 )
         else:
             breached, breach_msg = False, ""

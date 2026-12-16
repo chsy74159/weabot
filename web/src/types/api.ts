@@ -52,6 +52,7 @@ export interface StrategyConfig {
   min_bid2_depth_usdc: string;
   reprice_policy: RepricePolicy;
   no_max_price: string;
+  require_fresh_metar?: boolean;
   fast_trigger_price: string;
   fast_max_price_release: string;
   fast_timeout_release_seconds: number;

@@ -7,8 +7,9 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic import ValidationError
 
-from weabot.config import RuntimeSettings
+from weabot.config import CityOverride, RuntimeSettings
 from weabot.domain.fees import FeeSchedule
 from weabot.domain.models import MarketOutcomeSpec, WeatherEventSpec
 from weabot.domain.oracle import (
@@ -639,7 +640,8 @@ def test_p1_18c_low_temp_eliminator_guards_depth_default_price_peak_and_stale() 
     )
     assert ok_tier is True
 
-    # 2. Default [0.97, 0.99] config MUST NOT buy losing NO @ 0.02 when YES=0.98!
+    # 2. The old accidental-default trap ([0.97, 0.99] on a low_temp_no) is now rejected at construction,
+    #    so it can never reach the evaluator and silently buy a losing NO @ 0.02 when YES=0.98.
     hub = OrderBookHub()
     hub.register_pair("y33", "n33")
     hub.get_or_create("y33").apply_snapshot(
@@ -647,17 +649,22 @@ def test_p1_18c_low_temp_eliminator_guards_depth_default_price_peak_and_stale() 
         [(Decimal("0.99"), Decimal("10"))],
         ts=t_1300,
     )
-    default_cfg_strat = StrategyConfig(
-        name="AccidentalDefault",
-        strategy_type="low_temp_no",
-        market_category="highest",
-        sustain_seconds=0,
-    )
-    res_bad_default = evaluate_low_temp_eliminator(
-        strategy=default_cfg_strat, event=ev, truth=truth_empty, forecast=fc,
-        book_hub=hub, timer=DebounceSustainTimer(), now_ts=t_1300, weather_summary=summary_1300,
-    )
-    assert res_bad_default[0].intent is None
+    with pytest.raises(ValidationError):
+        StrategyConfig(
+            name="AccidentalDefault",
+            strategy_type="low_temp_no",
+            market_category="highest",
+            sustain_seconds=0,
+        )
+    with pytest.raises(ValidationError):
+        StrategyConfig(
+            name="AccidentalNoMax",
+            strategy_type="low_temp_no",
+            market_category="highest",
+            min_price=Decimal("0.001"),
+            max_price=Decimal("0.10"),
+            no_max_price=Decimal("0.40"),
+        )
 
     # 3. Legitimate low_temp_no with shallow USDC depth ($1.98 < $5 despite 2 shares or 10 shares @ 0.99 YES)
     # Specifically: YES bid=0.01 (1 share -> NO depth=$0.99), even if yes_top.best_bid_size=10 at YES=0.98 ($0.20)
@@ -676,14 +683,24 @@ def test_p1_18c_low_temp_eliminator_guards_depth_default_price_peak_and_stale() 
         min_ask_depth_usdc=Decimal("5"),
         order_amount_usdc=Decimal("5"),
         sustain_seconds=0,
+        require_fresh_metar=False,  # keep the depth/stale assertions meaningful
     )
+    # Timing window now decides entry (no ELIMINATED precondition); time_only @13:00 keeps the
+    # depth/stale assertions below meaningful without waiting for Shanghai's 15:00 station peak hour.
+    timing_ok = RuntimeSettings(
+        peak_check_mode="time_only",
+        city_overrides={"Shanghai": CityOverride(peak_hour=13)},
+    )
+
     res_shallow = evaluate_low_temp_eliminator(
         strategy=legit_strat, event=ev, truth=truth_empty, forecast=fc,
         book_hub=hub, timer=DebounceSustainTimer(), now_ts=t_1300, weather_summary=summary_1300,
+        settings=timing_ok,
     )
     assert res_shallow[0].intent is None
+    assert res_shallow[0].conditions["liquidity"] is False
 
-    # 4. With sufficient NO depth and 13:00 high_temp_period -> triggers BUY NO!
+    # 4. With sufficient NO depth -> triggers BUY NO!
     hub.get_or_create("y33").apply_snapshot(
         [(Decimal("0.02"), Decimal("100"))],
         [(Decimal("0.03"), Decimal("100"))],
@@ -692,6 +709,7 @@ def test_p1_18c_low_temp_eliminator_guards_depth_default_price_peak_and_stale() 
     res_ok = evaluate_low_temp_eliminator(
         strategy=legit_strat, event=ev, truth=truth_empty, forecast=fc,
         book_hub=hub, timer=DebounceSustainTimer(), now_ts=t_1300, weather_summary=summary_1300,
+        settings=timing_ok,
     )
     assert res_ok[0].intent is not None
     assert res_ok[0].intent.outcome == "NO"
@@ -700,10 +718,12 @@ def test_p1_18c_low_temp_eliminator_guards_depth_default_price_peak_and_stale() 
     res_stale = evaluate_low_temp_eliminator(
         strategy=legit_strat, event=ev, truth=truth_empty, forecast=fc,
         book_hub=hub, timer=DebounceSustainTimer(), now_ts=t_1300 + 121.0, weather_summary=summary_1300,
+        settings=timing_ok,
     )
     assert res_stale[0].intent is None
 
-    # 6. Fresh METAR ELIMINATED satisfies cond_peak even outside peak/trough hours (e.g. 02:00 AM on lowest market)
+    # 6. An ELIMINATED bucket no longer bypasses the trough timing window: at 02:00 AM the
+    #    forecast trough hour is still ahead, so entry waits even though the bucket is dead.
     st_low, ev_low = _make_london_lowest_event(target_date=date(2026, 8, 10))
     tz_low = ZoneInfo(st_low.tz_name)
     t_0200 = datetime(2026, 8, 10, 2, 0, tzinfo=tz_low).timestamp()
@@ -735,8 +755,9 @@ def test_p1_18c_low_temp_eliminator_guards_depth_default_price_peak_and_stale() 
         strategy=strat_low, event=ev_low, truth=truth_elim, forecast=fc_low,
         book_hub=hub_low, timer=DebounceSustainTimer(), now_ts=t_0200,
     )
-    assert res_elim[0].conditions["peak"] is True
-    assert res_elim[0].intent is not None
+    assert res_elim[0].settlement_state == "ELIMINATED"
+    assert res_elim[0].conditions["peak"] is False
+    assert res_elim[0].intent is None
 
 
 # ---------------------------------------------------------------------------

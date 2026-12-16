@@ -15,7 +15,7 @@ from ..config import PeakCheckMode, RuntimeSettings
 from .models import MarketOutcomeSpec
 from .oracle import HourlyForecastPoint, MarketCategory
 from .partition import BucketBound
-from .stations import StationSpec
+from .stations import StationSpec, resolve_station
 from .units import TempUnit, c_to_f_exact
 
 SEVERE_STORM_WMO_CODES: frozenset[int] = frozenset({95, 96, 97, 98, 99})
@@ -407,6 +407,34 @@ class WeatherRiskGateResult:
     ai_confirmed_meltdown: bool = False
 
 
+def resolve_station_peak_hour(
+    *,
+    station: StationSpec | None,
+    settings: RuntimeSettings,
+    hard_min_peak_minute_override: int | None = None,
+) -> int:
+    """Resolve effective integer peak_hour for a station.
+
+    Precedence:
+    1. Per-city override (`city_overrides[station.city].peak_hour` or `hard_min_peak_minute // 60`)
+    2. Explicit `hard_min_peak_minute_override // 60`
+    3. Station built-in `station.hard_min_peak_minute // 60`
+    4. Global fallback `settings.peak_default_hour` (for unregistered stations)
+    """
+    if station is not None:
+        city_ov = settings.city_overrides.get(station.city)
+        if city_ov is not None:
+            if city_ov.peak_hour is not None:
+                return city_ov.peak_hour
+            if city_ov.hard_min_peak_minute is not None:
+                return city_ov.hard_min_peak_minute // 60
+    if hard_min_peak_minute_override is not None:
+        return hard_min_peak_minute_override // 60
+    if station is not None:
+        return station.hard_min_peak_minute // 60
+    return settings.peak_default_hour
+
+
 def evaluate_weather_risk_gate(
     *,
     summary: CityWeatherSummary,
@@ -444,10 +472,18 @@ def evaluate_weather_risk_gate(
         return WeatherRiskGateResult(False, False, None, "FAULT_FAIL_CLOSED", "气象数据缺失或已过期(Fail-Closed)")
 
     if category == "highest":
+        resolved_peak_hour = (
+            peak_hour_override
+            if peak_hour_override is not None
+            else resolve_station_peak_hour(
+                station=resolve_station(summary.city),
+                settings=settings,
+            )
+        )
         return _eval_high_temp_weather_gate(
             summary=summary,
             settings=settings,
-            peak_hour=peak_hour_override if peak_hour_override is not None else settings.peak_default_hour,
+            peak_hour=resolved_peak_hour,
             ai_decision=ai_decision,
         )
     return _eval_low_temp_weather_gate(
@@ -722,25 +758,62 @@ def evaluate_low_temp_yes_breach(
     summary: CityWeatherSummary,
     cold_front_guard: bool = True,
     cold_front_margin_c: Decimal = Decimal("0.5"),
+    has_fresh_metar: bool = False,
+    metar_min_lower_bound: int | None = None,
+    metar_min_upper_bound: int | None = None,
 ) -> tuple[bool, str]:
-    """Return (breached, reason) for Low-Temp YES buy protection (4 original triggers)."""
-    lo, hi = bucket_continuous_bounds(target_market.bound)
-    obs_min_u = (
-        temp_c_to_unit(summary.observed_min_c, summary.unit)
-        if summary.observed_min_c is not None
-        else None
-    )
+    """Return (breached, reason) for Low-Temp YES buy protection (4 original triggers).
+
+    When `has_fresh_metar` is True and METAR quantization bounds are supplied, triggers 1 & 2
+    are evaluated against authoritative station truth and the Open-Meteo `observed_min_c`
+    comparison is skipped — mirrors `evaluate_high_temp_yes_breach` so a fresh METAR is never
+    overridden by an NWP false positive. Rival-bucket and cold-front triggers always run.
+    """
+    bound = target_market.bound
+    lo, hi = bucket_continuous_bounds(bound)
     fut_min_u = (
         temp_c_to_unit(summary.future_min_c, summary.unit)
         if summary.future_min_c is not None
         else None
     )
 
-    if obs_min_u is not None:
-        if lo is not None and obs_min_u < lo:
-            return True, f"实测最低温 {obs_min_u:.1f}°{summary.unit} 已跌破档位下界 {lo:.1f}"
-        if hi is not None and obs_min_u >= hi:
-            return True, f"实测最低温 {obs_min_u:.1f}°{summary.unit} 尚未触及档位上界 {hi:.1f}"
+    use_metar = has_fresh_metar and (
+        metar_min_lower_bound is not None or metar_min_upper_bound is not None
+    )
+
+    if use_metar:
+        # 1. Authoritative METAR daily-min quantization bounds (no NWP noise)
+        if (
+            metar_min_upper_bound is not None
+            and bound.lo_int is not None
+            and metar_min_upper_bound < bound.lo_int
+        ):
+            return (
+                True,
+                f"METAR 实测最低温 {metar_min_upper_bound}°{summary.unit} 已跌破档位下界 {bound.lo_int}°{summary.unit}",
+            )
+        # 2. Daily min has not yet come down into the bucket (timing block, not elimination)
+        if (
+            metar_min_lower_bound is not None
+            and bound.hi_int is not None
+            and metar_min_lower_bound > bound.hi_int
+        ):
+            return (
+                True,
+                f"METAR 实测最低温 {metar_min_lower_bound}°{summary.unit} 尚未触及档位上界 {bound.hi_int}°{summary.unit}",
+            )
+    else:
+        # Fallback when no fresh METAR: Open-Meteo observed min (NWP, prone to false positives)
+        obs_min_u = (
+            temp_c_to_unit(summary.observed_min_c, summary.unit)
+            if summary.observed_min_c is not None
+            else None
+        )
+        if obs_min_u is not None:
+            if lo is not None and obs_min_u < lo:
+                return True, f"实测最低温 {obs_min_u:.1f}°{summary.unit} 已跌破档位下界 {lo:.1f}"
+            if hi is not None and obs_min_u >= hi:
+                return True, f"实测最低温 {obs_min_u:.1f}°{summary.unit} 尚未触及档位上界 {hi:.1f}"
 
     # 3. Any strictly lower temperature bucket has best_bid >= 0.80
     for other in all_markets:

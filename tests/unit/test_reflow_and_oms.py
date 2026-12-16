@@ -161,6 +161,7 @@ def test_low_temp_no_supports_high_temp_lowest_bucket() -> None:
         max_spread=Decimal("0.02"),
         no_max_price=Decimal("0.99"),
         sustain_seconds=0,
+        require_fresh_metar=False,  # exercise the legacy NWP fallback path
     )
     assert strat.market_category == "highest"
     evals = evaluate_low_temp_eliminator(

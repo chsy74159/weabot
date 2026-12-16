@@ -87,6 +87,7 @@ const makeBlankStrategy = (
   min_bid2_depth_usdc: '0',
   reprice_policy: 'cancel_and_cooldown',
   no_max_price: '0.99',
+  require_fresh_metar: true,
   fast_trigger_price: '0.80',
   fast_max_price_release: '0.99',
   fast_timeout_release_seconds: 300,
@@ -683,6 +684,17 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                   <option value="IOC">IOC</option>
                   <option value="FOK">FOK</option>
                 </select>
+              </div>
+              <div className="col-span-2">
+                <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.require_fresh_metar !== false}
+                    onChange={(e) => setForm({ ...form, require_fresh_metar: e.target.checked })}
+                    className="accent-indigo-500"
+                  />
+                  仅在站点 METAR 实测新鲜时入场（推荐开启；关闭后允许用气象模型兜底判断）
+                </label>
               </div>
             </div>
           )}
