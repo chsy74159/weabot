@@ -6,9 +6,10 @@ from decimal import Decimal
 
 from ..config import RuntimeSettings
 from ..domain.models import MarketOutcomeSpec, OpenPositionView, WeatherEventSpec
-from ..domain.oracle import StationDailyTruth, evaluate_bucket_settlement_state
+from ..domain.oracle import MarketCategory, StationDailyTruth, evaluate_bucket_settlement_state
 from ..domain.orderbook import OrderBookHub
 from ..domain.orders import OrderIntent, quantize_price_to_tick
+from ..domain.partition import BucketBound
 from ..domain.units import TempUnit, f_to_c_exact
 
 _MIN_SELLABLE_SHARES = Decimal("0.01")
@@ -20,6 +21,52 @@ _MAX_RIVAL_BOOK_AGE_SECONDS = GUARDIAN_MAX_BOOK_AGE_SECONDS
 
 def _bound_in_celsius(bound_val: Decimal, unit: TempUnit) -> Decimal:
     return bound_val if unit == "C" else f_to_c_exact(bound_val)
+
+
+def check_guardian_thermal_slope_breach(
+    *,
+    bound: BucketBound,
+    truth: StationDailyTruth | None,
+    category: MarketCategory,
+    temp_buffer_c: Decimal,
+) -> tuple[bool, str]:
+    """Return (breached, reason) when fresh METAR temperature is actively trending into YES bucket boundary."""
+    if (
+        truth is None
+        or truth.obs_count == 0
+        or not truth.is_fresh
+        or truth.latest_reading is None
+        or truth.previous_reading is None
+    ):
+        return False, ""
+
+    if (
+        category == "highest"
+        and bound.hi_int is not None
+        and truth.latest_reading.temp_c > truth.previous_reading.temp_c
+    ):
+        boundary_c = _bound_in_celsius(Decimal(bound.hi_int) + Decimal("0.5"), truth.unit)
+        if truth.latest_reading.temp_c >= boundary_c - temp_buffer_c:
+            return (
+                True,
+                f"Stop-loss: station temp {truth.latest_reading.temp_c}°C rising into "
+                f"upper boundary {bound.label}",
+            )
+
+    if (
+        category == "lowest"
+        and bound.lo_int is not None
+        and truth.latest_reading.temp_c < truth.previous_reading.temp_c
+    ):
+        boundary_c = _bound_in_celsius(Decimal(bound.lo_int) - Decimal("0.5"), truth.unit)
+        if truth.latest_reading.temp_c <= boundary_c + temp_buffer_c:
+            return (
+                True,
+                f"Stop-loss: station temp {truth.latest_reading.temp_c}°C falling into "
+                f"lower boundary {bound.label}",
+            )
+
+    return False, ""
 
 
 def evaluate_position_guardian(
@@ -75,43 +122,15 @@ def evaluate_position_guardian(
                 elif pos.outcome == "NO" and s_state == "LOCKED_WIN":
                     exit_reason = f"Stop-loss: NO bucket {market.bound.label} invalidated (YES LOCKED_WIN)"
                     is_stop_loss = True
-                elif (
-                    truth.is_fresh
-                    and pos.outcome == "YES"
-                    and event.category == "highest"
-                    and market.bound.hi_int is not None
-                    and truth.latest_reading is not None
-                    and truth.previous_reading is not None
-                    and truth.latest_reading.temp_c > truth.previous_reading.temp_c
-                ):
-                    # Rising thermal slope approaching upper bound
-                    boundary_c = _bound_in_celsius(
-                        Decimal(market.bound.hi_int) + Decimal("0.5"), truth.unit
+                elif pos.outcome == "YES":
+                    slope_breached, slope_reason = check_guardian_thermal_slope_breach(
+                        bound=market.bound,
+                        truth=truth,
+                        category=event.category,
+                        temp_buffer_c=settings.stop_loss_temp_buffer_c,
                     )
-                    if truth.latest_reading.temp_c >= boundary_c - settings.stop_loss_temp_buffer_c:
-                        exit_reason = (
-                            f"Stop-loss: station temp {truth.latest_reading.temp_c}°C rising into "
-                            f"upper boundary {market.bound.label}"
-                        )
-                        is_stop_loss = True
-                elif (
-                    truth.is_fresh
-                    and pos.outcome == "YES"
-                    and event.category == "lowest"
-                    and market.bound.lo_int is not None
-                    and truth.latest_reading is not None
-                    and truth.previous_reading is not None
-                    and truth.latest_reading.temp_c < truth.previous_reading.temp_c
-                ):
-                    # Falling thermal slope approaching lower bound
-                    boundary_c = _bound_in_celsius(
-                        Decimal(market.bound.lo_int) - Decimal("0.5"), truth.unit
-                    )
-                    if truth.latest_reading.temp_c <= boundary_c + settings.stop_loss_temp_buffer_c:
-                        exit_reason = (
-                            f"Stop-loss: station temp {truth.latest_reading.temp_c}°C falling into "
-                            f"lower boundary {market.bound.label}"
-                        )
+                    if slope_breached:
+                        exit_reason = slope_reason
                         is_stop_loss = True
 
             # Orderbook rival breakout or mark-to-market drawdown stop-loss

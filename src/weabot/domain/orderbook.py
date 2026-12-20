@@ -294,7 +294,8 @@ class OrderBookHub:
             dt = ts - dq[-1].ts
             if dt < 15.0 and dq[-1].best_bid == sample.best_bid and dq[-1].best_ask == sample.best_ask:
                 return
-            if dt < 2.0:
+            # Coalesce rapid updates only within the same fixed 5s bucket and never overwrite dq[0] anchor.
+            if len(dq) >= 2 and int(ts // 5.0) == int(dq[-1].ts // 5.0):
                 dq[-1] = sample
             else:
                 dq.append(sample)

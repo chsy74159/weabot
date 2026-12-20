@@ -167,11 +167,16 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
     setSaving(true);
     try {
       const isReversal = form.strategy_type === 'high_temp_reversal';
+      const clampedScore =
+        typeof form.reversal_min_score === 'number' && Number.isFinite(form.reversal_min_score)
+          ? Math.min(100, Math.max(10, Math.round(form.reversal_min_score)))
+          : 45;
       const payload: StrategyConfig = {
         ...form,
         market_category: isReversal ? 'highest' : form.market_category || subTab,
         min_price: isReversal ? form.reversal_min_entry_price ?? form.min_price : form.min_price,
         max_price: isReversal ? form.reversal_max_entry_price ?? form.max_price : form.max_price,
+        reversal_min_score: isReversal ? clampedScore : form.reversal_min_score,
         post_only: form.strict_maker,
         min_bid2_support: form.min_bid2_price,
       };
@@ -752,10 +757,24 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                     type="number"
                     min="10"
                     max="100"
-                    value={form.reversal_min_score ?? 45}
-                    onChange={(e) =>
-                      setForm({ ...form, reversal_min_score: Number(e.target.value) })
-                    }
+                    value={form.reversal_min_score ?? ''}
+                    placeholder="45"
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      if (raw === '') {
+                        setForm({ ...form, reversal_min_score: undefined });
+                        return;
+                      }
+                      const parsed = Number(raw);
+                      if (Number.isFinite(parsed)) {
+                        setForm({ ...form, reversal_min_score: parsed });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (form.reversal_min_score == null || !Number.isFinite(form.reversal_min_score)) {
+                        setForm({ ...form, reversal_min_score: 45 });
+                      }
+                    }}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-slate-100"
                   />
                 </div>
@@ -912,7 +931,9 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                   onChange={(e) => setForm({ ...form, weather_risk_enabled: e.target.checked })}
                   className="accent-emerald-500"
                 />
-                受全局气象风控约束
+                {form.strategy_type === 'high_temp_reversal'
+                  ? '启用峰前不稳定降水否决 (非雨后放晴时拦截强降水)'
+                  : '受全局气象风控约束'}
               </label>
               {form.strategy_type !== 'high_temp_reversal' && (
                 <>

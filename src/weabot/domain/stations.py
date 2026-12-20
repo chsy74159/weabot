@@ -357,6 +357,57 @@ def _extract_wu_icao(text: str) -> str | None:
     return None
 
 
+_BENIGN_SOURCE_LABELS: frozenset[str] = frozenset(
+    {
+        "n/a",
+        "na",
+        "-",
+        "none",
+        "polymarket",
+        "weather underground",
+        "wunderground",
+        "wu",
+        "noaa",
+        "nws",
+        "national weather service",
+        "noaa/nws",
+        "noaa / nws",
+        "hko",
+        "hong kong observatory",
+    }
+)
+
+
+def _is_benign_placeholder_source_url(src_url: str) -> bool:
+    """Return True if `resolutionSource` is empty, a known official text label, or a bare root/Polymarket placeholder."""
+    raw = src_url.strip()
+    if not raw:
+        return True
+    norm_label = " ".join(raw.lower().split())
+    if norm_label in _BENIGN_SOURCE_LABELS:
+        return True
+    try:
+        parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = (parsed.path or "").strip("/")
+    query = (parsed.query or "").strip()
+    if host in {"polymarket.com", "www.polymarket.com"}:
+        return True
+    if path == "" and query == "" and (
+        host == "wunderground.com"
+        or host.endswith(".wunderground.com")
+        or host == "weather.gov"
+        or host.endswith(".weather.gov")
+        or host == "aviationweather.gov"
+        or host.endswith(".aviationweather.gov")
+        or host in {"weather.gov.hk", "www.weather.gov.hk", "hko.gov.hk", "www.hko.gov.hk"}
+    ):
+        return True
+    return False
+
+
 class SettlementRuleVerifier:
     """Validates Polymarket temperature events across NOAA METAR, Weather Underground, and HKO."""
 
@@ -368,7 +419,6 @@ class SettlementRuleVerifier:
     ) -> VerificationResult:
         src_url = (resolution_source or "").strip()
         desc = (description or "").strip()
-        combined_text = f"{src_url}\n{desc}"
 
         if _has_multi_noaa_ids(src_url) or _has_multi_noaa_ids(desc):
             station = resolve_station(city_hint)
@@ -380,25 +430,87 @@ class SettlementRuleVerifier:
                 reason="Ambiguous multi-station NOAA METAR URL",
             )
 
-        noaa_icao = _extract_noaa_site(src_url) or _extract_noaa_site(desc)
-        is_wu = bool(_WU_HOST_RE.search(src_url) or _WU_HOST_RE.search(desc))
-        wu_src_icao = _extract_wu_icao(src_url) if _WU_HOST_RE.search(src_url) else None
-        wu_desc_icao = _extract_wu_icao(desc) if _WU_HOST_RE.search(desc) else None
+        noaa_src_icao = _extract_noaa_site(src_url)
+        noaa_desc_icao = _extract_noaa_site(desc)
+        noaa_icao = noaa_src_icao or noaa_desc_icao
+
+        is_wu_src = bool(_WU_HOST_RE.search(src_url))
+        is_wu_desc = bool(_WU_HOST_RE.search(desc))
+        is_wu = is_wu_src or is_wu_desc
+        wu_src_icao = _extract_wu_icao(src_url) if is_wu_src else None
+        wu_desc_icao = _extract_wu_icao(desc) if is_wu_desc else None
         wu_icao = wu_src_icao or wu_desc_icao
-        is_hko = bool(_HKO_HOST_RE.search(combined_text))
+
+        is_hko_src = bool(_HKO_HOST_RE.search(src_url))
+        is_hko_desc = bool(_HKO_HOST_RE.search(desc))
+        is_hko = is_hko_src or is_hko_desc
+
+        src_directly_verified = bool(noaa_src_icao or wu_src_icao or is_hko_src)
+        src_is_allowed = src_directly_verified or _is_benign_placeholder_source_url(src_url)
 
         extracted_icao = noaa_icao or wu_icao
         station = resolve_station(city_hint)
-        if station is None and extracted_icao:
+        if station is None and extracted_icao and src_is_allowed:
             station = resolve_station_by_icao(extracted_icao)
-        if station is None and is_hko:
+        if station is None and is_hko and src_is_allowed and not (city_hint or "").strip():
             station = resolve_station("Hong Kong")
 
+        # 1. Cross-field oracle conflicts (checked even before station check so invalid events never dynamic-register)
+        if noaa_src_icao and noaa_desc_icao and noaa_src_icao != noaa_desc_icao:
+            return VerificationResult(
+                tradability="OBSERVE_ONLY",
+                station=station,
+                resolved_source_type="NOAA_METAR",
+                extracted_icao=noaa_desc_icao if station is not None else None,
+                reason=(
+                    f"Oracle station mismatch: source specifies {noaa_src_icao}, "
+                    f"description specifies {noaa_desc_icao}"
+                ),
+            )
+
+        if wu_src_icao and wu_desc_icao and wu_src_icao != wu_desc_icao:
+            return VerificationResult(
+                tradability="OBSERVE_ONLY",
+                station=station,
+                resolved_source_type="WUNDERGROUND",
+                extracted_icao=wu_desc_icao if station is not None else None,
+                reason=(
+                    f"Oracle station mismatch: source specifies {wu_src_icao}, "
+                    f"description specifies {wu_desc_icao}"
+                ),
+            )
+
+        if wu_icao and noaa_icao and wu_icao != noaa_icao:
+            return VerificationResult(
+                tradability="OBSERVE_ONLY",
+                station=station,
+                resolved_source_type="WUNDERGROUND",
+                extracted_icao=wu_icao if station is not None else None,
+                reason=f"Oracle station mismatch: NOAA {noaa_icao} vs Weather Underground {wu_icao}",
+            )
+
+        if is_hko and (is_wu or noaa_icao is not None):
+            return VerificationResult(
+                tradability="OBSERVE_ONLY",
+                station=station,
+                resolved_source_type="HKO",
+                extracted_icao=None,
+                reason="Oracle station mismatch: conflicting HKO and airport METAR/WU sources",
+            )
+
         if station is None:
+            if not src_is_allowed:
+                return VerificationResult(
+                    tradability="OBSERVE_ONLY",
+                    station=None,
+                    resolved_source_type="UNKNOWN",
+                    extracted_icao=None,
+                    reason=f"Unsupported or unverified resolutionSource URL for '{city_hint or 'Unknown'}'",
+                )
             resolved_src: OracleSourceType = (
                 "HKO"
                 if is_hko
-                else ("WUNDERGROUND" if is_wu else ("NOAA_METAR" if noaa_icao else "UNKNOWN"))
+                else ("WUNDERGROUND" if wu_icao else ("NOAA_METAR" if noaa_icao else "UNKNOWN"))
             )
             return VerificationResult(
                 tradability="OBSERVE_ONLY",
@@ -408,25 +520,8 @@ class SettlementRuleVerifier:
                 reason=f"Unregistered city '{city_hint or 'Unknown'}' (pending dynamic station lookup)",
             )
 
-        if wu_src_icao and wu_desc_icao and wu_src_icao != wu_desc_icao:
-            return VerificationResult(
-                tradability="OBSERVE_ONLY",
-                station=station,
-                resolved_source_type="WUNDERGROUND",
-                extracted_icao=wu_desc_icao,
-                reason=f"Oracle station mismatch: source specifies {wu_src_icao}, description specifies {wu_desc_icao}",
-            )
-
-        if wu_icao and noaa_icao and wu_icao != noaa_icao:
-            return VerificationResult(
-                tradability="OBSERVE_ONLY",
-                station=station,
-                resolved_source_type="WUNDERGROUND",
-                extracted_icao=wu_icao,
-                reason=f"Oracle station mismatch: NOAA {noaa_icao} vs Weather Underground {wu_icao}",
-            )
-
-        if extracted_icao and station.icao and extracted_icao != station.icao:
+        # 2. Registry station vs extracted oracle mismatches
+        if extracted_icao and (not station.icao or extracted_icao != station.icao):
             return VerificationResult(
                 tradability="OBSERVE_ONLY",
                 station=station,
@@ -434,11 +529,34 @@ class SettlementRuleVerifier:
                 extracted_icao=extracted_icao,
                 reason=(
                     f"Oracle station mismatch: event specifies {extracted_icao}, "
-                    f"registry expects {station.icao}"
+                    f"registry expects {station.icao or station.source_type}"
                 ),
             )
 
-        if is_hko or station.source_type == "HKO":
+        if is_hko and station.source_type != "HKO":
+            return VerificationResult(
+                tradability="OBSERVE_ONLY",
+                station=station,
+                resolved_source_type="HKO",
+                extracted_icao=None,
+                reason=(
+                    f"Oracle station mismatch: event specifies HKO, "
+                    f"registry expects {station.icao or station.source_type}"
+                ),
+            )
+
+        # 3. Reject unrecognized / non-airport resolutionSource URLs (e.g. NWS CLI, WU PWS/city page, AccuWeather, JMA)
+        if not src_is_allowed:
+            return VerificationResult(
+                tradability="OBSERVE_ONLY",
+                station=station,
+                resolved_source_type="WUNDERGROUND" if is_wu_src else "UNKNOWN",
+                extracted_icao=None,
+                reason=f"Unsupported or unverified resolutionSource URL for {station.city}",
+            )
+
+        # 4. Positive settlement oracle authorization ONLY (no blind TRADABLE_CITY or station.source_type fallthrough)
+        if is_hko and station.source_type == "HKO":
             return VerificationResult(
                 tradability="TRADABLE_HKO",
                 station=station,
@@ -447,7 +565,7 @@ class SettlementRuleVerifier:
                 reason="Verified Hong Kong Observatory (HKO Open Data)",
             )
 
-        if noaa_icao:
+        if noaa_icao and station.icao and noaa_icao == station.icao:
             return VerificationResult(
                 tradability="TRADABLE_NOAA_METAR",
                 station=station,
@@ -456,28 +574,27 @@ class SettlementRuleVerifier:
                 reason=f"Verified NOAA WRH METAR ({station.icao})",
             )
 
-        if is_wu or station.source_type == "WUNDERGROUND":
+        if is_wu:
+            if wu_icao and station.icao and wu_icao == station.icao:
+                return VerificationResult(
+                    tradability="TRADABLE_WUNDERGROUND",
+                    station=station,
+                    resolved_source_type="WUNDERGROUND",
+                    extracted_icao=wu_icao,
+                    reason=f"Verified Weather Underground via airport METAR ({station.icao})",
+                )
             return VerificationResult(
-                tradability="TRADABLE_WUNDERGROUND",
+                tradability="OBSERVE_ONLY",
                 station=station,
                 resolved_source_type="WUNDERGROUND",
-                extracted_icao=wu_icao or station.icao or None,
-                reason=f"Verified Weather Underground via airport METAR ({station.icao})",
-            )
-
-        if station.icao:
-            return VerificationResult(
-                tradability="TRADABLE_CITY",
-                station=station,
-                resolved_source_type=station.source_type,
-                extracted_icao=station.icao,
-                reason=f"Verified registered station ({station.icao})",
+                extracted_icao=None,
+                reason=f"Weather Underground source lacks verified airport daily ICAO for {station.city}",
             )
 
         return VerificationResult(
             tradability="OBSERVE_ONLY",
             station=station,
-            resolved_source_type=station.source_type,
+            resolved_source_type="UNKNOWN",
             extracted_icao=None,
-            reason=f"Station {station.city} has no supported observation source",
+            reason=f"Missing or unverified official settlement source for {station.city}",
         )

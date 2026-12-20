@@ -7,7 +7,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from ..config import RuntimeSettings
@@ -270,6 +270,7 @@ class FastReactionEngine:
         self._triggered_keys: set[str] = set()
         self._inflight_keys: set[str] = set()
         self._cooldown_until: dict[str, float] = {}
+        self._side_cooldown_until: dict[tuple[str, Literal["YES", "NO"]], float] = {}
 
     def _has_token_inflight(self, yes_token_id: str) -> bool:
         suffix = f":{yes_token_id}"
@@ -300,6 +301,60 @@ class FastReactionEngine:
         self._ask_detector.reset_all()
         self.shutdown()
         logger.info("[迅捷下单] WS 重连已清空滑窗价格历史，防止跨断线误触发")
+
+    def _is_side_in_cooldown(
+        self, trig_key: str, outcome_side: Literal["YES", "NO"], now_ts: float
+    ) -> bool:
+        if now_ts < self._cooldown_until.get(trig_key, 0.0):
+            return True
+        return now_ts < self._side_cooldown_until.get((trig_key, outcome_side), 0.0)
+
+    def apply_token_cooldown(self, token_id: str, *, now_ts: float, seconds: float) -> None:
+        """Apply directional re-entry cooldown on `token_id` (exiting NO does not block BUY_YES)."""
+        if not token_id:
+            return
+        matched: MarketOutcomeSpec | None = None
+        counter_id = self._book_hub.counter_token(token_id)
+        for cand_tok in (token_id, counter_id):
+            if not cand_tok:
+                continue
+            ev_id = self._token_to_event.get(cand_tok)
+            if ev_id is not None:
+                ev = self._events_by_id.get(ev_id)
+                if ev is not None:
+                    matched = next(
+                        (m for m in ev.markets if token_id in (m.yes_token_id, m.no_token_id)),
+                        None,
+                    )
+                    if matched is not None:
+                        break
+        if matched is None:
+            for ev in self._events_by_id.values():
+                matched = next(
+                    (m for m in ev.markets if token_id in (m.yes_token_id, m.no_token_id)),
+                    None,
+                )
+                if matched is not None:
+                    break
+
+        if matched is not None:
+            yes_tok = matched.yes_token_id
+            sides: tuple[Literal["YES", "NO"], ...] = (
+                ("NO",) if token_id == matched.no_token_id else ("YES",)
+            )
+        else:
+            yes_tok = token_id
+            sides = ("YES", "NO")
+
+        if "YES" in sides:
+            self._cancel_pending_rebounds_for_token(yes_tok)
+
+        exp = now_ts + float(seconds)
+        for strat in self._strategies:
+            trig_key = f"{strat.id}:{yes_tok}"
+            for side in sides:
+                prev = self._side_cooldown_until.get((trig_key, side), 0.0)
+                self._side_cooldown_until[(trig_key, side)] = max(prev, exp)
 
     def complete_trigger(
         self,
@@ -842,6 +897,7 @@ class FastReactionEngine:
                 if (
                     is_trig
                     and can_trigger
+                    and not self._is_side_in_cooldown(trig_key, "NO", now_ts)
                     and win_max >= strat.fast_trigger_price
                     and bid_price < strat.fast_max_price_release
                 ):
@@ -876,6 +932,7 @@ class FastReactionEngine:
                 if (
                     not is_ask_trig
                     or not can_trigger
+                    or self._is_side_in_cooldown(trig_key, "YES", now_ts)
                     or ask_win_max < strat.fast_trigger_price
                     or ask_price >= strat.fast_max_price_release
                 ):
@@ -1469,7 +1526,7 @@ class FastReactionEngine:
         if (
             key in self._triggered_keys
             or key in self._inflight_keys
-            or now_ts < self._cooldown_until.get(key, 0.0)
+            or self._is_side_in_cooldown(key, "YES", now_ts)
             or self._has_token_inflight(token_id)
         ):
             return None

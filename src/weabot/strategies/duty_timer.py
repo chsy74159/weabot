@@ -34,7 +34,12 @@ class DebounceSustainTimer:
         self._start_ts: dict[str, float] = {}
         self._unmet_since: dict[str, float] = {}
         self._cooldown_until: dict[str, float] = {}
+        self._token_cooldown_until: dict[str, float] = {}
         self._last_seen_ts: dict[str, float] = {}
+
+    @staticmethod
+    def _matches_token(key: str, token_id: str) -> bool:
+        return key == token_id or key.endswith(f":{token_id}")
 
     def set_cooldown(self, key: str, *, now_ts: float, seconds: float) -> None:
         self._start_ts.pop(key, None)
@@ -42,13 +47,51 @@ class DebounceSustainTimer:
         self._cooldown_until[key] = now_ts + float(seconds)
         self._last_seen_ts[key] = now_ts
 
+    def set_token_cooldown(self, token_id: str, *, now_ts: float, seconds: float) -> None:
+        """Reset all strategy timers on `token_id` and block re-entry across all strategies."""
+        if not token_id:
+            return
+        for k in [
+            k
+            for k in (set(self._start_ts) | set(self._unmet_since) | set(self._last_seen_ts))
+            if self._matches_token(k, token_id)
+        ]:
+            self._start_ts.pop(k, None)
+            self._unmet_since.pop(k, None)
+        exp = now_ts + float(seconds)
+        prev = self._token_cooldown_until.get(token_id, 0.0)
+        self._token_cooldown_until[token_id] = max(prev, exp)
+
+    def clear_token(self, token_id: str) -> None:
+        if not token_id:
+            return
+        self._token_cooldown_until.pop(token_id, None)
+        all_keys = (
+            set(self._start_ts)
+            | set(self._unmet_since)
+            | set(self._cooldown_until)
+            | set(self._last_seen_ts)
+        )
+        for k in [k for k in all_keys if self._matches_token(k, token_id)]:
+            self.clear(k)
+
     def get_cooldown_until(self, key: str, now_ts: float) -> float | None:
+        active_until: float | None = None
         cd = self._cooldown_until.get(key)
-        if cd is not None and cd > now_ts:
-            return cd
         if cd is not None:
-            self._cooldown_until.pop(key, None)
-        return None
+            if cd > now_ts:
+                active_until = cd
+            else:
+                self._cooldown_until.pop(key, None)
+
+        token_id = key.rsplit(":", 1)[-1] if ":" in key else key
+        tok_cd = self._token_cooldown_until.get(token_id)
+        if tok_cd is not None:
+            if tok_cd > now_ts:
+                active_until = max(active_until, tok_cd) if active_until is not None else tok_cd
+            else:
+                self._token_cooldown_until.pop(token_id, None)
+        return active_until
 
     def record(
         self,
@@ -159,6 +202,9 @@ class DebounceSustainTimer:
         expired_cd = [k for k, cd in self._cooldown_until.items() if cd <= now_ts]
         for k in expired_cd:
             self._cooldown_until.pop(k, None)
+        expired_tok_cd = [t for t, cd in self._token_cooldown_until.items() if cd <= now_ts]
+        for t in expired_tok_cd:
+            self._token_cooldown_until.pop(t, None)
         stale = [k for k, ts in self._last_seen_ts.items() if (now_ts - ts) > max_idle_seconds]
         for k in stale:
             if k not in self._cooldown_until:
@@ -176,20 +222,63 @@ class RollingDutyCycleTimer:
         self._samples: dict[str, deque[TimerSample]] = {}
         self._first_pass_ts: dict[str, float] = {}
         self._cooldown_until: dict[str, float] = {}
+        self._token_cooldown_until: dict[str, float] = {}
         self._last_seen_ts: dict[str, float] = {}
+
+    @staticmethod
+    def _matches_token(key: str, token_id: str) -> bool:
+        return key == token_id or key.endswith(f":{token_id}")
 
     def set_cooldown(self, key: str, *, now_ts: float, seconds: float) -> None:
         self.clear(key)
         self._cooldown_until[key] = now_ts + float(seconds)
         self._last_seen_ts[key] = now_ts
 
+    def set_token_cooldown(self, token_id: str, *, now_ts: float, seconds: float) -> None:
+        """Reset all strategy timers on `token_id` and block re-entry across all strategies."""
+        if not token_id:
+            return
+        for k in [
+            k
+            for k in (set(self._samples) | set(self._first_pass_ts) | set(self._last_seen_ts))
+            if self._matches_token(k, token_id)
+        ]:
+            self._samples.pop(k, None)
+            self._first_pass_ts.pop(k, None)
+        exp = now_ts + float(seconds)
+        prev = self._token_cooldown_until.get(token_id, 0.0)
+        self._token_cooldown_until[token_id] = max(prev, exp)
+
+    def clear_token(self, token_id: str) -> None:
+        if not token_id:
+            return
+        self._token_cooldown_until.pop(token_id, None)
+        all_keys = (
+            set(self._samples)
+            | set(self._first_pass_ts)
+            | set(self._cooldown_until)
+            | set(self._last_seen_ts)
+        )
+        for k in [k for k in all_keys if self._matches_token(k, token_id)]:
+            self.clear(k)
+
     def get_cooldown_until(self, key: str, now_ts: float) -> float | None:
+        active_until: float | None = None
         cd = self._cooldown_until.get(key)
-        if cd is not None and cd > now_ts:
-            return cd
         if cd is not None:
-            self._cooldown_until.pop(key, None)
-        return None
+            if cd > now_ts:
+                active_until = cd
+            else:
+                self._cooldown_until.pop(key, None)
+
+        token_id = key.rsplit(":", 1)[-1] if ":" in key else key
+        tok_cd = self._token_cooldown_until.get(token_id)
+        if tok_cd is not None:
+            if tok_cd > now_ts:
+                active_until = max(active_until, tok_cd) if active_until is not None else tok_cd
+            else:
+                self._token_cooldown_until.pop(token_id, None)
+        return active_until
 
     def record(
         self,
@@ -296,6 +385,9 @@ class RollingDutyCycleTimer:
         expired_cd = [k for k, cd in self._cooldown_until.items() if cd <= now_ts]
         for k in expired_cd:
             self._cooldown_until.pop(k, None)
+        expired_tok_cd = [t for t, cd in self._token_cooldown_until.items() if cd <= now_ts]
+        for t in expired_tok_cd:
+            self._token_cooldown_until.pop(t, None)
 
         stale_keys = [
             k

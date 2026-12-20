@@ -87,13 +87,21 @@ def test_maker_penny_jump_and_strict_maker_one_tick_abort() -> None:
     assert err == ""
     assert px == Decimal("0.971")
 
-    # Spread 1 tick (0.970 / 0.971) with strict_maker=True -> aborts to avoid crossing book
+    # Spread 1 tick (0.970 / 0.971) with strict_maker=True -> passively joins best_bid (0.970 < 0.971)
     hub.get_or_create("y").apply_snapshot(
         [(Decimal("0.970"), Decimal("20"))], [(Decimal("0.971"), Decimal("20"))], ts=101.0
     )
     px2, err2 = compute_maker_limit_price(strat, market, hub.top_of_book("y"))  # type: ignore[arg-type]
-    assert px2 is None
-    assert "1 tick" in err2
+    assert err2 == ""
+    assert px2 == Decimal("0.970")
+
+    # Locked / crossed book (0.971 / 0.971) -> aborts safely to avoid crossing
+    hub.get_or_create("y").apply_snapshot(
+        [(Decimal("0.971"), Decimal("20"))], [(Decimal("0.971"), Decimal("20"))], ts=102.0
+    )
+    px3, err3 = compute_maker_limit_price(strat, market, hub.top_of_book("y"))  # type: ignore[arg-type]
+    assert px3 is None
+    assert "锁盘" in err3 or "倒挂" in err3
 
 
 def test_low_temp_no_supports_high_temp_lowest_bucket() -> None:

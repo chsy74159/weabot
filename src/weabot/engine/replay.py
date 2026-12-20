@@ -321,6 +321,7 @@ class ReplayHarness:
                 )
 
                 open_positions = await self.ledger.list_open_positions()
+                exiting_tokens: set[str] = set()
                 guardian_intents = evaluate_position_guardian(
                     positions=open_positions,
                     events_by_id={event.event_id: event},
@@ -331,6 +332,8 @@ class ReplayHarness:
                     excluded_strategy_ids=reversal_strat_ids,
                 )
                 for gi in guardian_intents:
+                    exiting_tokens.add(gi.token_id)
+                    self.timer.set_token_cooldown(gi.token_id, now_ts=frame.ts, seconds=1800.0)
                     risk = self.risk_gate.evaluate(
                         intent=gi,
                         event=event,
@@ -360,6 +363,8 @@ class ReplayHarness:
                         now_ts=frame.ts,
                     )
                     for ri in rev_exits:
+                        exiting_tokens.add(ri.token_id)
+                        self.timer.set_token_cooldown(ri.token_id, now_ts=frame.ts, seconds=1800.0)
                         risk = self.risk_gate.evaluate(
                             intent=ri,
                             event=event,
@@ -399,7 +404,7 @@ class ReplayHarness:
                                 weather_summary=summary,
                             )
                             for c in evals:
-                                if c.intent is not None:
+                                if c.intent is not None and c.intent.token_id not in exiting_tokens:
                                     risk = self.risk_gate.evaluate(
                                         intent=c.intent,
                                         event=event,
@@ -409,13 +414,19 @@ class ReplayHarness:
                                         emergency_halted=False,
                                     )
                                     if risk.approved:
-                                        outcomes.append(
-                                            await self._submit_and_track_cash(
-                                                intent=c.intent,
-                                                risk=risk,
-                                                fee_schedule=fee_map.get(c.intent.market_id),
-                                            )
+                                        out = await self._submit_and_track_cash(
+                                            intent=c.intent,
+                                            risk=risk,
+                                            fee_schedule=fee_map.get(c.intent.market_id),
                                         )
+                                        outcomes.append(out)
+                                        if out.accepted:
+                                            self.timer.clear(c.timer.key)
+                                            open_positions = await self.ledger.list_open_positions()
+                                            open_buy_orders = await self.ledger.list_orders(
+                                                states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
+                                                limit=100,
+                                            )
                         elif strat.strategy_type == "low_temp_no":
                             evals = evaluate_low_temp_eliminator(
                                 strategy=strat,
@@ -429,7 +440,7 @@ class ReplayHarness:
                                 weather_summary=summary,
                             )
                             for c in evals:
-                                if c.intent is not None:
+                                if c.intent is not None and c.intent.token_id not in exiting_tokens:
                                     risk = self.risk_gate.evaluate(
                                         intent=c.intent,
                                         event=event,
@@ -439,23 +450,43 @@ class ReplayHarness:
                                         emergency_halted=False,
                                     )
                                     if risk.approved:
-                                        outcomes.append(
-                                            await self._submit_and_track_cash(
-                                                intent=c.intent,
-                                                risk=risk,
-                                                fee_schedule=fee_map.get(c.intent.market_id),
-                                            )
+                                        out = await self._submit_and_track_cash(
+                                            intent=c.intent,
+                                            risk=risk,
+                                            fee_schedule=fee_map.get(c.intent.market_id),
                                         )
+                                        outcomes.append(out)
+                                        if out.accepted:
+                                            self.timer.clear(c.timer.key)
+                                            open_positions = await self.ledger.list_open_positions()
+                                            open_buy_orders = await self.ledger.list_orders(
+                                                states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
+                                                limit=100,
+                                            )
                         elif strat.strategy_type == "high_temp_reversal":
                             active_ev_ids = {
                                 p.event_id
                                 for p in open_positions
-                                if p.strategy_id == strat.id and p.event_id
+                                if p.strategy_id in reversal_strat_ids and p.event_id
                             } | {
                                 str(o.get("event_id") or "")
                                 for o in open_buy_orders
-                                if o.get("strategy_id") == strat.id and o.get("side") == "BUY"
+                                if o.get("strategy_id") in reversal_strat_ids and o.get("side") == "BUY"
                             }
+                            blocked_toks: set[str] = set()
+                            for p in open_positions:
+                                if p.token_id:
+                                    blocked_toks.add(p.token_id)
+                                if p.counter_token_id:
+                                    blocked_toks.add(p.counter_token_id)
+                            for o in open_buy_orders:
+                                if o.get("side") == "BUY":
+                                    tok = str(o.get("token_id") or "")
+                                    if tok:
+                                        blocked_toks.add(tok)
+                                        ctok = self.book_hub.counter_token(tok)
+                                        if ctok:
+                                            blocked_toks.add(ctok)
                             evals = evaluate_high_temp_reversal(
                                 strategy=strat,
                                 event=event,
@@ -467,9 +498,10 @@ class ReplayHarness:
                                 settings=self.settings,
                                 weather_summary=summary,
                                 active_event_ids=active_ev_ids,
+                                blocked_token_ids=blocked_toks,
                             )
                             for c in evals:
-                                if c.intent is not None:
+                                if c.intent is not None and c.intent.token_id not in exiting_tokens:
                                     risk = self.risk_gate.evaluate(
                                         intent=c.intent,
                                         event=event,
@@ -479,13 +511,19 @@ class ReplayHarness:
                                         emergency_halted=False,
                                     )
                                     if risk.approved:
-                                        outcomes.append(
-                                            await self._submit_and_track_cash(
-                                                intent=c.intent,
-                                                risk=risk,
-                                                fee_schedule=fee_map.get(c.intent.market_id),
-                                            )
+                                        out = await self._submit_and_track_cash(
+                                            intent=c.intent,
+                                            risk=risk,
+                                            fee_schedule=fee_map.get(c.intent.market_id),
                                         )
+                                        outcomes.append(out)
+                                        if out.accepted:
+                                            self.timer.clear(c.timer.key)
+                                            open_positions = await self.ledger.list_open_positions()
+                                            open_buy_orders = await self.ledger.list_orders(
+                                                states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
+                                                limit=100,
+                                            )
                         elif strat.strategy_type == "flash_dislocation":
                             for fi in self.flash_eval.evaluate(
                                 strategy=strat,
@@ -495,6 +533,8 @@ class ReplayHarness:
                                 book_hub=self.book_hub,
                                 now_ts=frame.ts,
                             ):
+                                if fi.token_id in exiting_tokens:
+                                    continue
                                 risk = self.risk_gate.evaluate(
                                     intent=fi,
                                     event=event,

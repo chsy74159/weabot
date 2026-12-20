@@ -86,6 +86,34 @@ def _nearest_forecast_point(
     return min(day_points, key=lambda p: abs(p.ts - target_ts))
 
 
+def _resolve_effective_wind(
+    latest: ObservationReading | None,
+    nearest_fc: HourlyForecastPoint | None,
+) -> tuple[int | None, Decimal | None, Decimal | None]:
+    """Resolve (wind_dir_deg, wind_speed_kmh, wind_gust_kmh).
+
+    When METAR explicitly reports a wind group (including calm 00000KT or variable VRB where
+    wind_dir_deg is None while wind_speed_kmh is present), trust METAR and NEVER substitute
+    Open-Meteo forecast wind direction. Only fall back to forecast wind when the station
+    observation has no wind data at all (e.g., HKO text readings).
+    """
+    if latest is not None and (
+        latest.wind_dir_deg is not None
+        or latest.wind_speed_kmh is not None
+        or latest.wind_gust_kmh is not None
+    ):
+        return latest.wind_dir_deg, latest.wind_speed_kmh, latest.wind_gust_kmh
+    if nearest_fc is not None:
+        return nearest_fc.wind_direction_deg, nearest_fc.wind_speed_kmh, None
+    return None, None, None
+
+
+def _early_baseline_median(values: Sequence[Decimal]) -> Decimal:
+    """Robust baseline using median of up to the first 3 historical bids (ignores transient 1-tick pulls)."""
+    window = sorted(values[:3])
+    return window[len(window) // 2]
+
+
 def _resolve_climate_overrides(
     station: StationSpec,
     city_ov: CityOverride | None,
@@ -239,11 +267,7 @@ def _resolve_effective_peak_hour(
     latest = truth.latest_reading
     if is_coastal and latest is not None:
         nearest_fc = _nearest_forecast_point(summary.day_points, int(now_ts))
-        wind_dir = (
-            latest.wind_dir_deg
-            if latest.wind_dir_deg is not None
-            else (nearest_fc.wind_direction_deg if nearest_fc is not None else None)
-        )
+        wind_dir, _, _ = _resolve_effective_wind(latest, nearest_fc)
         sb_hour = float(
             station.typical_seabreeze_hour
             if station.typical_seabreeze_hour is not None
@@ -329,43 +353,36 @@ def compute_reversal_score(
     s3 = 0
     foehn_sectors, _ = _resolve_climate_overrides(station, city_ov)
     nearest_fc = _nearest_forecast_point(summary.day_points, int(now_ts))
-    wind_dir = (
-        latest.wind_dir_deg
-        if (latest is not None and latest.wind_dir_deg is not None)
-        else (nearest_fc.wind_direction_deg if nearest_fc is not None else None)
-    )
-    wind_spd = (
-        latest.wind_speed_kmh
-        if (latest is not None and latest.wind_speed_kmh is not None)
-        else (nearest_fc.wind_speed_kmh if nearest_fc is not None else None)
-    )
-    wind_gust = latest.wind_gust_kmh if latest is not None else None
+    wind_dir, wind_spd, wind_gust = _resolve_effective_wind(latest, nearest_fc)
     dew_c = (
         latest.dewpoint_c
         if (latest is not None and latest.dewpoint_c is not None)
         else (nearest_fc.dewpoint_c if nearest_fc is not None else None)
     )
 
-    in_foehn = is_wind_in_sectors(wind_dir, foehn_sectors)
+    has_foehn_flow = (wind_spd is not None and wind_spd >= Decimal("12")) or (
+        wind_gust is not None and wind_gust >= Decimal("20")
+    )
+    in_foehn = is_wind_in_sectors(wind_dir, foehn_sectors) and has_foehn_flow
     strong_wind = (wind_spd is not None and wind_spd >= Decimal("18")) or (
         wind_gust is not None and wind_gust >= Decimal("28")
     )
     dew_delta = _compute_dewpoint_delta(readings)
-    rh_pts_past = [
-        pt.relative_humidity_pct
-        for pt in summary.day_points
-        if pt.relative_humidity_pct is not None and now_ts - 7200 <= pt.ts <= now_ts
-    ]
-    rh_pts_fut = [
-        pt.relative_humidity_pct
-        for pt in summary.day_points
-        if pt.relative_humidity_pct is not None and now_ts < pt.ts <= now_ts + 7200
-    ]
-    rh_drop = (
-        (max(rh_pts_past) - min(rh_pts_fut)) >= Decimal("15")
-        if (rh_pts_past and rh_pts_fut)
-        else False
-    )
+    rh_drop = False
+    if dew_delta is None:
+        rh_pts_past = [
+            pt.relative_humidity_pct
+            for pt in summary.day_points
+            if pt.relative_humidity_pct is not None and now_ts - 7200 <= pt.ts <= now_ts
+        ]
+        rh_pts_fut = [
+            pt.relative_humidity_pct
+            for pt in summary.day_points
+            if pt.relative_humidity_pct is not None and now_ts < pt.ts <= now_ts + 7200
+        ]
+        if rh_pts_past and rh_pts_fut:
+            min_fut_rh = min(rh_pts_fut)
+            rh_drop = min_fut_rh <= Decimal("35") and (max(rh_pts_past) - min_fut_rh) >= Decimal("15")
     high_spread_warming = (
         latest is not None
         and dew_c is not None
@@ -429,12 +446,12 @@ def compute_reversal_score(
     )
     next_bids = [s.best_bid for s in next_hist if s.best_bid is not None]
     if len(next_bids) >= 2:
-        early_min = min(next_bids[:-1])
+        base_next = _early_baseline_median(next_bids[:-1])
         cur_next = next_bids[-1]
         if (
-            early_min > _ZERO
-            and (cur_next - early_min) >= Decimal("0.02")
-            and (cur_next - early_min) / early_min >= Decimal("0.50")
+            base_next > _ZERO
+            and (cur_next - base_next) >= Decimal("0.02")
+            and (cur_next - base_next) / base_next >= Decimal("0.50")
         ):
             s8 = 10
     if s8 == 0:
@@ -442,8 +459,10 @@ def compute_reversal_score(
             consensus_market.yes_token_id, since_ts=now_ts - 900.0, until_ts=now_ts
         )
         b_bids = [s.best_bid for s in b_hist if s.best_bid is not None]
-        if len(b_bids) >= 2 and (max(b_bids[:-1]) - b_bids[-1]) >= Decimal("0.04"):
-            s8 = 10
+        if len(b_bids) >= 2:
+            base_b = _early_baseline_median(b_bids[:-1])
+            if (base_b - b_bids[-1]) >= Decimal("0.04"):
+                s8 = 10
     if s8 > 0:
         signals.append(f"S8盘口异动({s8})")
 
@@ -523,6 +542,7 @@ def evaluate_high_temp_reversal(
     ai_decision: Literal["PASS", "MELTDOWN"] | None = None,
     hard_min_peak_minute_override: int | None = None,
     active_event_ids: set[str] | None = None,
+    blocked_token_ids: set[str] | None = None,
 ) -> list[CandidateEvaluation]:
     """Evaluate Type-A upward breakout reversal opportunities for highest-temp events."""
     if strategy.strategy_type != "high_temp_reversal":
@@ -710,21 +730,27 @@ def evaluate_high_temp_reversal(
             f"缺少买盘退出支撑 (买盘深度 ${eff_bid_depth:.1f} < ${strategy.min_bid_depth_usdc})"
         )
 
-    # P2: Time window before effective peak + buffer
+    # P2: Time window before effective peak + buffer (bypassed when fresh METAR already eliminated B for NO snipe)
+    confirmed_no_snipe = is_buy_no and b_state == "ELIMINATED" and truth.is_fresh
     peak_cutoff = breakdown.effective_peak_hour + float(strategy.reversal_peak_buffer_hours)
-    cond_time = (
-        local_dt.date() == event.target_date
-        and summary.local_float_hour >= 10.0
-        and summary.local_float_hour < peak_cutoff
-    )
+    if confirmed_no_snipe:
+        cond_time = local_dt.date() >= event.target_date
+    else:
+        cond_time = (
+            local_dt.date() == event.target_date
+            and summary.local_float_hour >= 10.0
+            and summary.local_float_hour < peak_cutoff
+        )
     if not cond_time:
         reasons.append(
             f"不在有效峰值前时间窗 (当前{summary.local_float_hour:.1f}h, 截止{peak_cutoff:.1f}h)"
         )
 
-    # P3: Remaining break gap vs upside potential
+    # P3: Remaining break gap vs bias-adjusted projected peak upside (no double-counting realized bias)
     cond_gap = False
-    if obs_max_c is not None and latest_obs_c is not None and b_hi_u is not None:
+    if confirmed_no_snipe:
+        cond_gap = True
+    elif obs_max_c is not None and latest_obs_c is not None and b_hi_u is not None:
         hi_thresh_c = b_hi_u if station.unit == "C" else f_to_c_exact(b_hi_u)
         gap_c = max(_ZERO, hi_thresh_c - obs_max_c)
         if summary.future_max_c is not None:
@@ -733,12 +759,12 @@ def evaluate_high_temp_reversal(
             fc_ceil_c = summary.today_max_c
         else:
             fc_ceil_c = obs_max_c
-        rem_nwp_c = max(_ZERO, fc_ceil_c - latest_obs_c)
         bonus_c = (
             (Decimal("0.8") if breakdown.s3_foehn_dry >= 15 else _ZERO)
             + (Decimal("0.7") if breakdown.s4_rain_rebound >= 12 else _ZERO)
         )
-        upside_c = rem_nwp_c + max(_ZERO, breakdown.bias_c or _ZERO) + bonus_c
+        projected_peak_c = fc_ceil_c + max(_ZERO, breakdown.bias_c or _ZERO) + bonus_c
+        upside_c = max(_ZERO, projected_peak_c - obs_max_c)
         cond_gap = gap_c <= strategy.reversal_hard_max_gap_c and gap_c <= max(
             Decimal("0.35"), upside_c
         )
@@ -761,7 +787,8 @@ def evaluate_high_temp_reversal(
         and (obs_max_c - latest_obs_c) >= Decimal("0.8")
     )
     veto_post_peak_cool = (
-        summary.local_float_hour >= breakdown.effective_peak_hour
+        not confirmed_no_snipe
+        and summary.local_float_hour >= breakdown.effective_peak_hour
         and (consec_cooling or drawdown_cooling)
     )
     if veto_post_peak_cool:
@@ -780,16 +807,21 @@ def evaluate_high_temp_reversal(
             if now_ts <= pt.ts <= (now_ts + 5400)
         )
     )
-    veto_storm = has_severe_storm or has_active_unstable
+    veto_storm = not confirmed_no_snipe and (has_severe_storm or has_active_unstable)
     if veto_storm:
         reasons.append("一票否决: 强对流雷暴或峰前持续不稳定降水压制")
 
-    veto_dup = active_event_ids is not None and event.event_id in active_event_ids
+    veto_dup = (active_event_ids is not None and event.event_id in active_event_ids) or (
+        blocked_token_ids is not None and target_token_id in blocked_token_ids
+    )
     if veto_dup:
-        reasons.append("一票否决: 同事件已有反转持仓或活跃买单")
+        if blocked_token_ids is not None and target_token_id in blocked_token_ids:
+            reasons.append("一票否决: 对手方向或同标的已有持仓/在途买单")
+        else:
+            reasons.append("一票否决: 同事件已有反转持仓或活跃买单")
 
     # Score & Post-Fee Net EV gate
-    cond_score = breakdown.total_score >= strategy.reversal_min_score
+    cond_score = confirmed_no_snipe or (breakdown.total_score >= strategy.reversal_min_score)
     if not cond_score:
         reasons.append(
             f"反转总分 {breakdown.total_score} < 阈值 {strategy.reversal_min_score}"
@@ -797,7 +829,7 @@ def evaluate_high_temp_reversal(
 
     win_prob = (
         Decimal("0.990")
-        if (is_buy_no and b_state == "ELIMINATED")
+        if confirmed_no_snipe
         else score_to_win_prob(breakdown.total_score)
     )
     submit_price = quantize_price_to_tick(

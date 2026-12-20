@@ -91,8 +91,8 @@ def test_non_noaa_wunderground_and_hko_stations_are_tradable() -> None:
     assert hko_alt.tradability == "TRADABLE_HKO"
 
     no_url_registered = SettlementRuleVerifier.verify("Tokyo", "")
-    assert no_url_registered.tradability == "TRADABLE_CITY"
-    assert no_url_registered.extracted_icao == "RJTT"
+    assert no_url_registered.tradability == "OBSERVE_ONLY"
+    assert no_url_registered.extracted_icao is None
 
 
 def test_mismatched_ambiguous_and_unregistered_stations_remain_observe_only() -> None:

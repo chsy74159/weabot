@@ -713,12 +713,13 @@ def evaluate_high_temp_yes_breach(
     best_bid_by_yes_token: dict[str, Decimal | None],
     summary: CityWeatherSummary,
     has_fresh_metar: bool = False,
+    rival_breakout_bid: Decimal = LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID,
 ) -> tuple[bool, str]:
     """Return (breached, reason) for High-Temp YES buy protection (original Weatherbot).
 
     When `has_fresh_metar` is True, skip Open-Meteo `observed_max_c`/`current_temp_c`
     comparison (trust authoritative METAR settlement state to avoid NWP false positives)
-    and only execute the rival higher-bucket `best_bid >= 0.80` check.
+    and only execute the rival higher-bucket `best_bid >= rival_breakout_bid` check.
     """
     bound = target_market.bound
     _, hi = bucket_continuous_bounds(bound)
@@ -735,16 +736,16 @@ def evaluate_high_temp_yes_breach(
                     f"实况温度 {cur_u:.1f}°{summary.unit} 已突破档位上界 {bound.hi_int}°{summary.unit}",
                 )
 
-    # 2. Any strictly higher temperature bucket in the same event has best_bid >= 0.80
+    # 2. Any strictly higher temperature bucket in the same event has best_bid >= rival_breakout_bid
     for other in all_markets:
         if other.yes_token_id == target_market.yes_token_id:
             continue
         if other.bound.sort_key > bound.sort_key:
             obid = best_bid_by_yes_token.get(other.yes_token_id)
-            if obid is not None and obid >= LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID:
+            if obid is not None and obid >= rival_breakout_bid:
                 return (
                     True,
-                    f"更高温度档 ({other.group_item_title}) 买一价 {obid:.3f} >= 0.80 突破",
+                    f"更高温度档 ({other.group_item_title}) 买一价 {obid:.3f} >= {rival_breakout_bid} 突破",
                 )
 
     return False, ""
@@ -761,6 +762,7 @@ def evaluate_low_temp_yes_breach(
     has_fresh_metar: bool = False,
     metar_min_lower_bound: int | None = None,
     metar_min_upper_bound: int | None = None,
+    rival_breakout_bid: Decimal = LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID,
 ) -> tuple[bool, str]:
     """Return (breached, reason) for Low-Temp YES buy protection (4 original triggers).
 
@@ -815,17 +817,17 @@ def evaluate_low_temp_yes_breach(
             if hi is not None and obs_min_u >= hi:
                 return True, f"实测最低温 {obs_min_u:.1f}°{summary.unit} 尚未触及档位上界 {hi:.1f}"
 
-    # 3. Any strictly lower temperature bucket has best_bid >= 0.80
+    # 3. Any strictly lower temperature bucket has best_bid >= rival_breakout_bid
     for other in all_markets:
         if other.yes_token_id == target_market.yes_token_id:
             continue
         o_lo, o_hi = bucket_continuous_bounds(other.bound)
         if lo is not None and o_hi is not None and o_hi <= lo + Decimal("1e-9"):
             obid = best_bid_by_yes_token.get(other.yes_token_id)
-            if obid is not None and obid >= LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID:
+            if obid is not None and obid >= rival_breakout_bid:
                 return (
                     True,
-                    f"更低温档 ({other.group_item_title}) 买一价 {obid:.3f} >= 0.80 突破",
+                    f"更低温档 ({other.group_item_title}) 买一价 {obid:.3f} >= {rival_breakout_bid} 突破",
                 )
 
     # 4. Cold-front / overnight re-dip guard

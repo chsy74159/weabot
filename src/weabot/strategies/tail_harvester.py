@@ -20,6 +20,7 @@ from ..domain.oracle import (
 from ..domain.orderbook import BinaryTopOfBook, OrderBookHub
 from ..domain.orders import OrderIntent, quantize_price_to_tick, quantize_shares
 from ..domain.weather_risk import (
+    LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID,
     CityWeatherSummary,
     build_city_weather_summary,
     check_peak_condition,
@@ -31,6 +32,7 @@ from ..domain.weather_risk import (
 )
 from .duty_timer import DebounceSustainTimer, RollingDutyCycleTimer, TimerSnapshot
 from .models import StrategyConfig
+from .position_guardian import check_guardian_thermal_slope_breach
 
 
 @dataclass(frozen=True)
@@ -127,23 +129,30 @@ def compute_maker_limit_price(
     """Original Weatherbot limit_maker penny-jump pricing with Strict Maker protection."""
     if top.best_bid is None or top.best_ask is None:
         return None, "缺少买卖一报价"
+    if strategy.strict_maker and top.best_ask <= top.best_bid:
+        return None, "买卖盘零点差或倒挂，严格挂单模式放弃防吃单"
     tick = resolve_tick_step(strategy, market, top)
     if market.tick_size > Decimal("0"):
         tick = max(tick, market.tick_size)
-    max_limit_q = quantize_price_to_tick(
-        strategy.max_limit_price,
-        market.tick_size if market.tick_size > Decimal("0") else tick,
-    )
+    mkt_tick = market.tick_size if market.tick_size > Decimal("0") else tick
+    max_limit_q = quantize_price_to_tick(strategy.max_limit_price, mkt_tick)
     calc_price = quantize_price_to_tick(top.best_bid + tick, tick)
 
+    used_passive_join = False
     if strategy.strict_maker and calc_price >= top.best_ask:
-        safe_price = quantize_price_to_tick(top.best_ask - tick, tick)
-        if safe_price > top.best_bid:
+        safe_price = quantize_price_to_tick(top.best_ask - mkt_tick, mkt_tick)
+        if safe_price >= top.best_bid and safe_price < top.best_ask:
             calc_price = safe_price
+            used_passive_join = True
         else:
-            return None, "点差仅 1 tick，严格挂单模式放弃防吃单"
+            return None, "买卖盘零点差或倒挂，严格挂单模式放弃防吃单"
 
-    final_price = quantize_price_to_tick(min(calc_price, max_limit_q), tick)
+    final_price = quantize_price_to_tick(
+        min(calc_price, max_limit_q),
+        mkt_tick if used_passive_join else tick,
+    )
+    if strategy.strict_maker and final_price >= top.best_ask:
+        return None, "计算挂单价触及卖一价，严格挂单模式放弃防吃单"
 
     if final_price >= Decimal("1") or final_price <= Decimal("0.01"):
         return None, f"计算挂单价 {final_price} 超出有效范围"
@@ -311,6 +320,11 @@ def evaluate_tail_harvester(
             and truth.obs_count > 0
             and s_state != "QUANTIZATION_AMBIGUOUS"
         )
+        eff_rival_bid = (
+            min(LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID, eff_settings.stop_loss_higher_bid_trigger)
+            if eff_settings.guardian_enabled
+            else LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID
+        )
         if s_state == "ELIMINATED":
             breached, breach_msg = True, "METAR 实测已数学淘汰该档位 (ELIMINATED)"
         elif s_state != "LOCKED_WIN":
@@ -321,6 +335,7 @@ def evaluate_tail_harvester(
                     best_bid_by_yes_token=best_bid_by_yes,
                     summary=summary,
                     has_fresh_metar=has_fresh_metar,
+                    rival_breakout_bid=eff_rival_bid,
                 )
             else:
                 breached, breach_msg = evaluate_low_temp_yes_breach(
@@ -333,6 +348,14 @@ def evaluate_tail_harvester(
                     has_fresh_metar=has_fresh_metar,
                     metar_min_lower_bound=truth.min_lower_bound,
                     metar_min_upper_bound=truth.min_upper_bound,
+                    rival_breakout_bid=eff_rival_bid,
+                )
+            if not breached and eff_settings.guardian_enabled:
+                breached, breach_msg = check_guardian_thermal_slope_breach(
+                    bound=m.bound,
+                    truth=truth,
+                    category=event.category,
+                    temp_buffer_c=eff_settings.stop_loss_temp_buffer_c,
                 )
         else:
             breached, breach_msg = False, ""

@@ -1478,3 +1478,372 @@ def test_reversal_entry_min_bid_depth_enforcement() -> None:
     )
     assert res_no_mirror[0].intent is not None
     assert res_no_mirror[0].conditions["liquidity"] is True
+
+
+def test_orderbook_high_frequency_ticks_preserve_anchor_and_ignore_flash_pull() -> None:
+    st, ev = _make_city_highest_event(
+        city="Beijing",
+        unit="C",
+        buckets=[
+            MarketBucketInput("m33", "33°C or below", "33°C or below", "y33", "n33"),
+            MarketBucketInput("m34", "34°C", "34°C", "y34", "n34"),
+            MarketBucketInput("m35", "35°C or higher", "35°C or higher", "y35", "n35"),
+        ],
+    )
+    tz = ZoneInfo(st.tz_name)
+    t0 = datetime(2026, 8, 10, 13, 0, tzinfo=tz).timestamp()
+
+    # 1. Rapid 1s updates rising 0.04 -> 0.10 MUST NOT overwrite dq[0] anchor
+    hub = OrderBookHub()
+    hub.register_pair("y35", "n35")
+    for sec in range(0, 31):
+        bid = Decimal("0.04") + (Decimal("0.06") * Decimal(sec) / Decimal("30")).quantize(Decimal("0.001"))
+        hub.get_or_create("y35").apply_snapshot(
+            [(bid, Decimal("50"))], [(bid + Decimal("0.02"), Decimal("50"))], ts=t0 + sec
+        )
+    hist = hub.get_price_history("y35", since_ts=t0 - 10.0, until_ts=t0 + 60.0)
+    assert len(hist) >= 6
+    assert hist[0].best_bid == Decimal("0.04")
+    assert hist[-1].best_bid == Decimal("0.10")
+
+    # 2. Transient 1-sample liquidity pull (0.08 -> 0.08 -> 0.01 -> 0.08) must NOT trigger S8 momentum
+    hub_flash = OrderBookHub()
+    hub_flash.register_pair("y34", "n34")
+    hub_flash.register_pair("y35", "n35")
+    hub_flash.get_or_create("y34").apply_snapshot(
+        [(Decimal("0.88"), Decimal("50"))], [(Decimal("0.90"), Decimal("50"))], ts=t0
+    )
+    for dt_s, px in [(0, "0.08"), (20, "0.08"), (40, "0.01"), (60, "0.08")]:
+        hub_flash.get_or_create("y35").apply_snapshot(
+            [(Decimal(px), Decimal("50"))], [(Decimal(px) + Decimal("0.02"), Decimal("50"))], ts=t0 + dt_s
+        )
+    fc = [HourlyForecastPoint(ts=int(t0 + 3600), temp_c=Decimal("34.0"))]
+    r = build_observation_reading(obs_ts=int(t0 + 60), reported_temp_c=Decimal("34.0"), settlement_unit="C")
+    truth = build_station_daily_truth(st, [r], target_date=date(2026, 8, 10), now_ts=t0 + 60)
+    summary = build_city_weather_summary(station=st, forecast=fc, target_date=date(2026, 8, 10), now_ts=t0 + 60)
+    bd = compute_reversal_score(
+        station=st,
+        truth=truth,
+        summary=summary,
+        consensus_market=ev.markets[1],
+        next_market=ev.markets[2],
+        book_hub=hub_flash,
+        peak_hour_cfg=15,
+        city_ov=None,
+        now_ts=t0 + 60,
+    )
+    assert bd.s8_book_momentum == 0
+
+
+def test_s3_and_s6_reject_calm_vrb_wind_forecast_fallback_and_routine_diurnal_rh() -> None:
+    st_bj, ev_bj = _make_city_highest_event(
+        city="Beijing",
+        unit="C",
+        buckets=[
+            MarketBucketInput("m33", "33°C or below", "33°C or below", "y33", "n33"),
+            MarketBucketInput("m34", "34°C", "34°C", "y34", "n34"),
+            MarketBucketInput("m35", "35°C or higher", "35°C or higher", "y35", "n35"),
+        ],
+    )
+    tz_bj = ZoneInfo(st_bj.tz_name)
+    t_1200 = datetime(2026, 8, 10, 12, 0, tzinfo=tz_bj).timestamp()
+    t_1300 = datetime(2026, 8, 10, 13, 0, tzinfo=tz_bj).timestamp()
+    t_1400 = datetime(2026, 8, 10, 14, 0, tzinfo=tz_bj).timestamp()
+    # Forecast has Foehn wind 300° @ 22 km/h and routine diurnal RH drop 60% -> 42% (> 35%)
+    fc_bj = [
+        HourlyForecastPoint(
+            ts=int(t_1200),
+            temp_c=Decimal("32.0"),
+            wind_direction_deg=300,
+            wind_speed_kmh=Decimal("22"),
+            relative_humidity_pct=Decimal("60"),
+        ),
+        HourlyForecastPoint(
+            ts=int(t_1300),
+            temp_c=Decimal("33.0"),
+            wind_direction_deg=300,
+            wind_speed_kmh=Decimal("22"),
+            relative_humidity_pct=Decimal("52"),
+        ),
+        HourlyForecastPoint(
+            ts=int(t_1400),
+            temp_c=Decimal("34.0"),
+            wind_direction_deg=300,
+            wind_speed_kmh=Decimal("22"),
+            relative_humidity_pct=Decimal("42"),
+        ),
+    ]
+    hub_bj = OrderBookHub()
+    summary_bj = build_city_weather_summary(
+        station=st_bj, forecast=fc_bj, target_date=date(2026, 8, 10), now_ts=t_1300
+    )
+
+    # 1. Calm 00000KT METAR must NOT fall back to forecast 300° Foehn wind
+    r_calm = [
+        build_observation_reading(
+            obs_ts=int(t_1200), reported_temp_c=Decimal("32.5"), settlement_unit="C", raw_metar="ZBAA 100400Z 00000KT 33/20"
+        ),
+        build_observation_reading(
+            obs_ts=int(t_1300), reported_temp_c=Decimal("33.5"), settlement_unit="C", raw_metar="ZBAA 100500Z 00000KT 34/20"
+        ),
+    ]
+    truth_calm = build_station_daily_truth(st_bj, r_calm, target_date=date(2026, 8, 10), now_ts=t_1300)
+    bd_calm = compute_reversal_score(
+        station=st_bj,
+        truth=truth_calm,
+        summary=summary_bj,
+        consensus_market=ev_bj.markets[1],
+        next_market=ev_bj.markets[2],
+        book_hub=hub_bj,
+        peak_hour_cfg=15,
+        city_ov=None,
+        now_ts=t_1300,
+    )
+    assert bd_calm.s3_foehn_dry == 0
+
+    # 2. Light 30003KT (5.6 km/h < 12 km/h) breeze in Foehn azimuth with flat dewpoint -> S3 = 0
+    r_light = [
+        build_observation_reading(
+            obs_ts=int(t_1200), reported_temp_c=Decimal("32.5"), settlement_unit="C", raw_metar="ZBAA 100400Z 30003KT 33/20"
+        ),
+        build_observation_reading(
+            obs_ts=int(t_1300), reported_temp_c=Decimal("33.5"), settlement_unit="C", raw_metar="ZBAA 100500Z 30003KT 34/20"
+        ),
+    ]
+    truth_light = build_station_daily_truth(st_bj, r_light, target_date=date(2026, 8, 10), now_ts=t_1300)
+    bd_light = compute_reversal_score(
+        station=st_bj,
+        truth=truth_light,
+        summary=summary_bj,
+        consensus_market=ev_bj.markets[1],
+        next_market=ev_bj.markets[2],
+        book_hub=hub_bj,
+        peak_hour_cfg=15,
+        city_ov=None,
+        now_ts=t_1300,
+    )
+    assert bd_light.s3_foehn_dry == 0
+
+    # 3. Coastal Shanghai with calm 00000KT METAR must NOT fall back to forecast offshore wind for S6
+    st_sh, ev_sh = _make_city_highest_event(
+        city="Shanghai",
+        unit="C",
+        buckets=[
+            MarketBucketInput("m29", "29°C or below", "29°C or below", "y29", "n29"),
+            MarketBucketInput("m30", "30°C", "30°C", "y30", "n30"),
+            MarketBucketInput("m31", "31°C or higher", "31°C or higher", "y31", "n31"),
+        ],
+    )
+    fc_sh = [
+        HourlyForecastPoint(ts=int(t_1300), temp_c=Decimal("29.5"), wind_direction_deg=290),
+        HourlyForecastPoint(ts=int(t_1400), temp_c=Decimal("30.0"), wind_direction_deg=110),
+    ]
+    r_sh = [
+        build_observation_reading(
+            obs_ts=int(t_1300), reported_temp_c=Decimal("29.8"), settlement_unit="C", raw_metar="ZSPD 100500Z 00000KT 30/22"
+        ),
+    ]
+    truth_sh = build_station_daily_truth(st_sh, r_sh, target_date=date(2026, 8, 10), now_ts=t_1300)
+    summary_sh = build_city_weather_summary(
+        station=st_sh, forecast=fc_sh, target_date=date(2026, 8, 10), now_ts=t_1300
+    )
+    bd_sh = compute_reversal_score(
+        station=st_sh,
+        truth=truth_sh,
+        summary=summary_sh,
+        consensus_market=ev_sh.markets[1],
+        next_market=ev_sh.markets[2],
+        book_hub=OrderBookHub(),
+        peak_hour_cfg=15,
+        city_ov=None,
+        now_ts=t_1300,
+    )
+    assert bd_sh.s6_seabreeze_delay == 0
+
+
+def test_p3_does_not_double_count_realized_warm_bias_near_peak() -> None:
+    st, ev = _make_city_highest_event(
+        city="Beijing",
+        unit="C",
+        buckets=[
+            MarketBucketInput("m35", "35°C or below", "35°C or below", "y35", "n35"),
+            MarketBucketInput("m36", "36°C", "36°C", "y36", "n36"),
+            MarketBucketInput("m37", "37°C or higher", "37°C or higher", "y37", "n37"),
+        ],
+    )
+    tz = ZoneInfo(st.tz_name)
+    t_1400 = datetime(2026, 8, 10, 14, 0, tzinfo=tz).timestamp()
+    t_1455 = datetime(2026, 8, 10, 14, 55, tzinfo=tz).timestamp()
+    t_1500 = datetime(2026, 8, 10, 15, 0, tzinfo=tz).timestamp()
+
+    # NWP peaks at 32.5°C at 15:00; station is already 35.1°C (+2.6°C warm bias already realized!).
+    # Bias-adjusted projected peak is 32.5 + 2.6 = 35.1°C -> remaining upside above 35.1°C is 0.0°C (< 1.4°C gap to 36.5°C).
+    fc = [
+        HourlyForecastPoint(ts=int(t_1400), temp_c=Decimal("32.5")),
+        HourlyForecastPoint(ts=int(t_1500), temp_c=Decimal("32.5")),
+    ]
+    readings = [
+        build_observation_reading(
+            obs_ts=int(t_1400), reported_temp_c=Decimal("35.1"), settlement_unit="C", raw_metar="ZBAA 100600Z 18005KT 35/18"
+        ),
+        build_observation_reading(
+            obs_ts=int(t_1455), reported_temp_c=Decimal("35.1"), settlement_unit="C", raw_metar="ZBAA 100655Z 18005KT 35/18"
+        ),
+    ]
+    truth = build_station_daily_truth(st, readings, target_date=date(2026, 8, 10), now_ts=t_1455)
+    summary = build_city_weather_summary(station=st, forecast=fc, target_date=date(2026, 8, 10), now_ts=t_1455)
+
+    hub = OrderBookHub()
+    hub.register_pair("y36", "n36")
+    hub.get_or_create("y36").apply_snapshot(
+        [(Decimal("0.88"), Decimal("100"))], [(Decimal("0.90"), Decimal("100"))], ts=t_1455
+    )
+    hub.get_or_create("n36").apply_snapshot(
+        [(Decimal("0.10"), Decimal("100"))], [(Decimal("0.12"), Decimal("100"))], ts=t_1455
+    )
+
+    strat = StrategyConfig(
+        name="RevNoDoubleBias",
+        strategy_type="high_temp_reversal",
+        reversal_min_score=20,
+        observe_only=False,
+        sustain_seconds=0,
+        order_amount_usdc=Decimal("5"),
+    )
+    res = evaluate_high_temp_reversal(
+        strategy=strat,
+        event=ev,
+        truth=truth,
+        forecast=fc,
+        book_hub=hub,
+        timer=DebounceSustainTimer(),
+        now_ts=t_1455,
+        weather_summary=summary,
+    )
+    assert len(res) == 1
+    assert res[0].intent is None
+    assert any("突破空间不足" in r for r in res[0].peak_reasons)
+
+
+def test_confirmed_eliminated_no_snipe_bypasses_score_and_time_window() -> None:
+    st, ev = _make_city_highest_event(
+        city="Beijing",
+        unit="C",
+        buckets=[
+            MarketBucketInput("m33", "33°C or below", "33°C or below", "y33", "n33"),
+            MarketBucketInput("m34", "34°C", "34°C", "y34", "n34"),
+            MarketBucketInput("m35", "35°C or higher", "35°C or higher", "y35", "n35"),
+        ],
+    )
+    tz = ZoneInfo(st.tz_name)
+    t_1500 = datetime(2026, 8, 10, 15, 0, tzinfo=tz).timestamp()
+    t_1700 = datetime(2026, 8, 10, 17, 0, tzinfo=tz).timestamp()
+    fc = [
+        HourlyForecastPoint(ts=int(t_1500), temp_c=Decimal("35.0")),
+        HourlyForecastPoint(ts=int(t_1700), temp_c=Decimal("34.5")),
+    ]
+    # Fresh METAR at 17:00 (past 15:00 peak, zero warm bias -> score < 45) mathematically eliminates m34 (34°C)
+    r_elim = build_observation_reading(
+        obs_ts=int(t_1700), reported_temp_c=Decimal("35.0"), settlement_unit="C", raw_metar="ZBAA 100900Z 18004KT 35/19"
+    )
+    truth = build_station_daily_truth(st, [r_elim], target_date=date(2026, 8, 10), now_ts=t_1700)
+    summary = build_city_weather_summary(station=st, forecast=fc, target_date=date(2026, 8, 10), now_ts=t_1700)
+
+    hub = OrderBookHub()
+    hub.register_pair("y34", "n34")
+    hub.get_or_create("y34").apply_snapshot(
+        [(Decimal("0.85"), Decimal("100"))], [(Decimal("0.87"), Decimal("100"))], ts=t_1700
+    )
+    hub.get_or_create("n34").apply_snapshot(
+        [(Decimal("0.13"), Decimal("100"))], [(Decimal("0.15"), Decimal("100"))], ts=t_1700
+    )
+
+    strat = StrategyConfig(
+        name="RevSnipeElim",
+        strategy_type="high_temp_reversal",
+        reversal_target_mode="buy_consensus_no",
+        reversal_min_score=60,
+        observe_only=False,
+        sustain_seconds=0,
+        order_amount_usdc=Decimal("5"),
+    )
+    res = evaluate_high_temp_reversal(
+        strategy=strat,
+        event=ev,
+        truth=truth,
+        forecast=fc,
+        book_hub=hub,
+        timer=DebounceSustainTimer(),
+        now_ts=t_1700,
+        weather_summary=summary,
+    )
+    assert len(res) == 1
+    assert res[0].intent is not None
+    assert res[0].intent.token_id == "n34"
+    assert res[0].intent.outcome == "NO"
+
+
+@pytest.mark.asyncio
+async def test_replay_cross_strategy_reversal_dedup_prevents_double_open(tmp_path: Path) -> None:
+    st, ev = _make_city_highest_event(
+        city="Beijing",
+        unit="C",
+        buckets=[
+            MarketBucketInput("m33", "33°C or below", "33°C or below", "y33", "n33"),
+            MarketBucketInput("m34", "34°C", "34°C", "y34", "n34"),
+            MarketBucketInput("m35", "35°C or higher", "35°C or higher", "y35", "n35"),
+        ],
+    )
+    tz = ZoneInfo(st.tz_name)
+    t_1200 = datetime(2026, 8, 10, 12, 0, tzinfo=tz).timestamp()
+    t_1300 = datetime(2026, 8, 10, 13, 0, tzinfo=tz).timestamp()
+    t_1500 = datetime(2026, 8, 10, 15, 0, tzinfo=tz).timestamp()
+    fc = [
+        HourlyForecastPoint(ts=int(t_1200), temp_c=Decimal("31.5")),
+        HourlyForecastPoint(ts=int(t_1300), temp_c=Decimal("32.5")),
+        HourlyForecastPoint(ts=int(t_1500), temp_c=Decimal("34.0")),
+    ]
+    readings = [
+        build_observation_reading(
+            obs_ts=int(t_1200), reported_temp_c=Decimal("32.8"), settlement_unit="C",
+            raw_metar="ZBAA 100400Z 21006KT 33/14", fallback_dewpoint_c=Decimal("14.0"),
+        ),
+        build_observation_reading(
+            obs_ts=int(t_1300), reported_temp_c=Decimal("34.4"), settlement_unit="C",
+            raw_metar="ZBAA 100500Z 30014KT 34/10", fallback_dewpoint_c=Decimal("10.5"),
+        ),
+    ]
+    strat_no = StrategyConfig(
+        id="rev_no", name="RevNO", strategy_type="high_temp_reversal",
+        reversal_target_mode="buy_consensus_no", observe_only=False, sustain_seconds=0,
+        order_amount_usdc=Decimal("5"),
+    )
+    strat_yes = StrategyConfig(
+        id="rev_yes", name="RevYES", strategy_type="high_temp_reversal",
+        reversal_target_mode="buy_next_yes", observe_only=False, sustain_seconds=0,
+        order_amount_usdc=Decimal("5"),
+    )
+
+    harness = ReplayHarness(
+        db_path=tmp_path / "dedup.db",
+        initial_balance=Decimal("100"),
+        settings=RuntimeSettings(),
+    )
+    report = await harness.run(
+        event=ev,
+        all_readings=readings,
+        forecast=fc,
+        strategies=[strat_no, strat_yes],
+        frames=[
+            ReplayFrame(
+                ts=t_1300,
+                book_snapshots={
+                    "y34": ([(Decimal("0.88"), Decimal("100"))], [(Decimal("0.90"), Decimal("100"))]),
+                    "n34": ([(Decimal("0.10"), Decimal("100"))], [(Decimal("0.12"), Decimal("100"))]),
+                    "y35": ([(Decimal("0.09"), Decimal("100"))], [(Decimal("0.11"), Decimal("100"))]),
+                },
+            )
+        ],
+    )
+    assert len(report.outcomes) == 1
+    assert len(report.positions) == 1

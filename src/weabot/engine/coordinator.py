@@ -40,6 +40,7 @@ from ..domain.stations import (
 )
 from ..domain.units import ObservationReading, TempUnit
 from ..domain.weather_risk import (
+    LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID,
     CityWeatherSummary,
     build_city_weather_summary,
     evaluate_high_temp_yes_breach,
@@ -61,6 +62,7 @@ from ..strategies.low_temp_eliminator import evaluate_low_temp_eliminator
 from ..strategies.models import StrategyConfig
 from ..strategies.position_guardian import (
     GUARDIAN_MAX_BOOK_AGE_SECONDS,
+    check_guardian_thermal_slope_breach,
     evaluate_position_guardian,
 )
 from ..strategies.tail_harvester import (
@@ -79,6 +81,7 @@ _ZERO = Decimal("0")
 _GUARDIAN_BOOK_REFRESH_LEAD_SECONDS = 10.0
 _BOOK_PROACTIVE_REFRESH_AGE_SECONDS = 95.0
 _STALE_REFRESH_RETRY_COOLDOWN_SECONDS = 25.0
+_EXIT_REENTRY_COOLDOWN_SECONDS = 1800.0
 
 
 class TradingCoordinator:
@@ -225,6 +228,22 @@ class TradingCoordinator:
 
     def _active_timer(self, settings: RuntimeSettings) -> DebounceSustainTimer | RollingDutyCycleTimer:
         return self.duty_timer if settings.sustain_timer_mode == "duty_cycle" else self.debounce_timer
+
+    def _apply_exit_cooldown(
+        self,
+        token_id: str,
+        *,
+        now_ts: float,
+        seconds: float = _EXIT_REENTRY_COOLDOWN_SECONDS,
+    ) -> None:
+        """Apply cross-strategy re-entry cooldown after stop-loss, auto-exit, reflow, or manual close."""
+        if not token_id:
+            return
+        self.debounce_timer.set_token_cooldown(token_id, now_ts=now_ts, seconds=seconds)
+        self.duty_timer.set_token_cooldown(token_id, now_ts=now_ts, seconds=seconds)
+        apply_fast_cd = getattr(self.fast_engine, "apply_token_cooldown", None)
+        if callable(apply_fast_cd):
+            apply_fast_cd(token_id, now_ts=now_ts, seconds=seconds)
 
     def _should_abort_submit(self, intent: OrderIntent) -> bool:
         if not self.emergency_halted:
@@ -1104,7 +1123,7 @@ class TradingCoordinator:
         settings: RuntimeSettings,
         now_ts: float,
     ) -> None:
-        """Original Weatherbot active limit_maker management: bid2 invalidation cancel & expiry reprice."""
+        """Active limit_maker management: live pre-deadline invalidation cancel & expiry reprice."""
         active_orders = await self.ledger.list_orders(
             states=("LIVE_OPEN", "PARTIALLY_FILLED"), limit=100
         )
@@ -1118,9 +1137,16 @@ class TradingCoordinator:
             fs = self._fee_map.get(ord_row["market_id"], FeeSchedule())
             strat = strategies_by_id.get(ord_row["strategy_id"])
             deadline = float(ord_row.get("local_deadline_ts") or 0.0)
+            is_maker_buy = (
+                ord_row.get("side") == "BUY"
+                and (
+                    ord_row.get("strategy_type") == "tail_limit_maker"
+                    or (strat is not None and strat.strategy_type == "tail_limit_maker")
+                )
+            )
 
-            # Fallback local GTD deadline cancellation for deleted strategies, non-maker strategies, or limit SELLs
-            if ord_row.get("side") != "BUY" or strat is None or strat.strategy_type != "tail_limit_maker":
+            # Fallback local GTD deadline cancellation for non-maker strategies or limit SELLs
+            if not is_maker_buy:
                 if deadline > 0 and now_ts >= deadline:
                     await self.oms.cancel_order(
                         order_id=order_id,
@@ -1130,6 +1156,44 @@ class TradingCoordinator:
                 continue
 
             token_id = ord_row["token_id"]
+
+            # 0a. Bot paused or emergency halted -> cancel resting maker BUY orders immediately
+            if not self.bot_running or self.emergency_halted:
+                reason = (
+                    "紧急熔断激活，自动撤销在途限价买单"
+                    if self.emergency_halted
+                    else "策略机器人已暂停，自动撤销在途限价买单"
+                )
+                ok = await self.oms.cancel_order(
+                    order_id=order_id,
+                    reason=reason,
+                    fee_schedule=fs,
+                )
+                if ok:
+                    get_log_ring_buffer().add_event(
+                        "WARNING",
+                        f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} {reason}",
+                        city=ord_row["city"],
+                    )
+                continue
+
+            # 0b. Strategy deleted or disabled -> cancel resting maker BUY orders immediately
+            if strat is None or not strat.enabled:
+                ok = await self.oms.cancel_order(
+                    order_id=order_id,
+                    reason="策略已停用或已删除，自动撤销在途限价买单",
+                    fee_schedule=fs,
+                )
+                if strat is not None:
+                    timer.set_cooldown(f"{strat.id}:{token_id}", now_ts=now_ts, seconds=60.0)
+                if ok:
+                    get_log_ring_buffer().add_event(
+                        "WARNING",
+                        f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} 所属策略已停用或删除，已自动撤单",
+                        city=ord_row["city"],
+                    )
+                continue
+
             ev = self._events_by_id.get(ord_row["event_id"])
             market = (
                 next((m for m in ev.markets if m.market_id == ord_row["market_id"]), None)
@@ -1139,27 +1203,275 @@ class TradingCoordinator:
             top = self.book_hub.top_of_book(token_id)
             timer_key = f"{strat.id}:{token_id}"
 
-            # 1. Cancel on Bid2 invalidation (protects against collapsing or vanished support beneath our resting bid)
+            # 0c. Event/market untradable, closed, resolved, or city disabled -> cancel immediately
             if (
-                strat.cancel_on_invalidation
-                and strat.min_bid2_price_enabled
-                and top is not None
-                and (top.best_bid2 is None or top.best_bid2 < strat.min_bid2_price)
+                ev is None
+                or not ev.is_tradable
+                or ev.verification.station is None
+                or market is None
+                or market.closed
+                or market.resolved
+                or not market.accepting_orders
             ):
-                bid2_desc = f"{top.best_bid2:.3f}" if top.best_bid2 is not None else "买二缺失(空档)"
                 ok = await self.oms.cancel_order(
                     order_id=order_id,
-                    reason=f"买二支撑跌破 ({bid2_desc} < {strat.min_bid2_price}) 自动撤单",
+                    reason="盘口已关闭或不可交易，自动撤销在途限价买单",
                     fee_schedule=fs,
                 )
                 timer.set_cooldown(timer_key, now_ts=now_ts, seconds=60.0)
                 if ok:
                     get_log_ring_buffer().add_event(
                         "WARNING",
-                        f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} 买二支撑失效 ({bid2_desc} < {strat.min_bid2_price}) 已撤单并冷却 60s",
+                        f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} 盘口已关闭或不可交易，已自动撤单",
                         city=ord_row["city"],
                     )
                 continue
+
+            st = ev.verification.station
+            city_ov = settings.city_overrides.get(st.city)
+            city_ok = (city_ov is None or city_ov.enabled) and st.city not in strat.disabled_cities
+            if not city_ok:
+                ok = await self.oms.cancel_order(
+                    order_id=order_id,
+                    reason="城市已被禁用，自动撤销在途限价买单",
+                    fee_schedule=fs,
+                )
+                timer.set_cooldown(timer_key, now_ts=now_ts, seconds=60.0)
+                if ok:
+                    get_log_ring_buffer().add_event(
+                        "WARNING",
+                        f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} 城市已禁用，已自动撤单",
+                        city=ord_row["city"],
+                    )
+                continue
+
+            # Precompute live oracle, weather, AI, and thermal/rival breach state on EVERY scan
+            truth = self._truths_by_event.get(ev.event_id)
+            s_state = (
+                evaluate_bucket_settlement_state(market.bound, truth, ev.category)
+                if truth is not None
+                else "STILL_LIVE"
+            )
+            ord_outcome = str(ord_row.get("outcome") or "YES").upper()
+            math_invalidated = (
+                (ord_outcome == "YES" and s_state == "ELIMINATED")
+                or (ord_outcome == "NO" and s_state == "LOCKED_WIN")
+            )
+            if math_invalidated:
+                ok = await self.oms.cancel_order(
+                    order_id=order_id,
+                    reason=f"METAR 实测已数学否定该档位 ({s_state}) 自动撤单",
+                    fee_schedule=fs,
+                )
+                self._apply_exit_cooldown(token_id, now_ts=now_ts)
+                if ok:
+                    get_log_ring_buffer().add_event(
+                        "WARNING",
+                        f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} METAR 实测已数学否定 ({s_state})，已立即撤单并进入防买回冷却",
+                        city=ord_row["city"],
+                    )
+                continue
+
+            peak_ovr = city_ov.hard_min_peak_minute if city_ov else None
+            trough_ovr = city_ov.hard_min_trough_minute if city_ov else None
+            peak_hour_cfg = resolve_station_peak_hour(
+                station=st,
+                settings=settings,
+                hard_min_peak_minute_override=peak_ovr,
+            )
+            trough_hour_cfg = (
+                city_ov.trough_hour
+                if (city_ov is not None and city_ov.trough_hour is not None)
+                else (trough_ovr // 60 if trough_ovr is not None else settings.trough_default_hour)
+            )
+            has_fresh_metar = (
+                truth is not None
+                and truth.is_fresh
+                and truth.obs_count > 0
+                and s_state != "QUANTIZATION_AMBIGUOUS"
+            )
+            metar_ok = s_state != "ELIMINATED"
+            metar_reason = ""
+            if settings.metar_hard_gate_enabled:
+                if truth is None or not truth.is_fresh:
+                    metar_ok = False
+                    metar_reason = "METAR 实测缺失或过期"
+                else:
+                    pp = evaluate_peak_pass(
+                        station=st,
+                        truth=truth,
+                        forecast=self.open_meteo.get_cached(st.city),
+                        now_ts=now_ts,
+                        category=ev.category,
+                        target_bound=market.bound,
+                        hard_min_peak_minute_override=peak_ovr,
+                        hard_min_trough_minute_override=trough_ovr,
+                    )
+                    metar_ok = pp.passed
+                    if not metar_ok:
+                        metar_reason = "; ".join(pp.reasons) or "METAR 硬门控未通过"
+            elif settings.metar_breach_guard_enabled:
+                metar_ok = s_state not in ("ELIMINATED", "QUANTIZATION_AMBIGUOUS")
+                if not metar_ok:
+                    metar_reason = f"METAR 边界保护拦截 ({s_state})"
+
+            if not metar_ok:
+                ok = await self.oms.cancel_order(
+                    order_id=order_id,
+                    reason=f"METAR 门控失效 ({metar_reason or s_state}) 自动撤单",
+                    fee_schedule=fs,
+                )
+                timer.set_cooldown(timer_key, now_ts=now_ts, seconds=60.0)
+                if ok:
+                    get_log_ring_buffer().add_event(
+                        "WARNING",
+                        f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} METAR 门控失效 ({metar_reason or s_state}) 已撤单并冷却 60s",
+                        city=ord_row["city"],
+                    )
+                continue
+
+            ai_assess = self._get_ai_assessment(
+                st.city, target_date=ev.target_date, now_ts=now_ts
+            )
+            ai_dec = ai_assess.decision if ai_assess is not None else None
+            summary = self._summaries_by_event.get(ev.event_id) or self._build_event_weather_summary(
+                ev, settings, now_ts
+            )
+            weather_ok = True
+            weather_reason = ""
+            temp_ok = True
+            breach_reason = ""
+            weather_cap: Decimal | None = None
+            if summary is not None:
+                weather_gate = evaluate_weather_risk_gate(
+                    summary=summary,
+                    category=ev.category,
+                    settings=settings,
+                    strategy_weather_risk_enabled=strat.weather_risk_enabled,
+                    is_no=(ord_outcome == "NO"),
+                    peak_hour_override=peak_hour_cfg,
+                    trough_hour_override=trough_hour_cfg,
+                    ai_decision=ai_dec,
+                )
+                weather_ok = weather_gate.can_trade
+                weather_reason = weather_gate.reason
+                if weather_gate.should_limit and weather_gate.max_amount_usdc is not None:
+                    weather_cap = weather_gate.max_amount_usdc
+                if s_state == "ELIMINATED":
+                    temp_ok = False
+                    breach_reason = "METAR 已淘汰"
+                elif s_state != "LOCKED_WIN":
+                    best_bid_by_yes: dict[str, Decimal | None] = {
+                        mk.yes_token_id: (
+                            tb.best_bid
+                            if (tb := self.book_hub.top_of_book(mk.yes_token_id))
+                            else None
+                        )
+                        for mk in ev.markets
+                    }
+                    eff_rival_bid = (
+                        min(LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID, settings.stop_loss_higher_bid_trigger)
+                        if settings.guardian_enabled
+                        else LOWER_OR_HIGHER_BUCKET_BREAKOUT_BID
+                    )
+                    if ev.category == "highest":
+                        breached, breach_reason = evaluate_high_temp_yes_breach(
+                            target_market=market,
+                            all_markets=ev.markets,
+                            best_bid_by_yes_token=best_bid_by_yes,
+                            summary=summary,
+                            has_fresh_metar=has_fresh_metar,
+                            rival_breakout_bid=eff_rival_bid,
+                        )
+                    else:
+                        breached, breach_reason = evaluate_low_temp_yes_breach(
+                            target_market=market,
+                            all_markets=ev.markets,
+                            best_bid_by_yes_token=best_bid_by_yes,
+                            summary=summary,
+                            cold_front_guard=settings.low_temp_cold_front_guard,
+                            cold_front_margin_c=settings.low_temp_cold_front_margin_deg,
+                            has_fresh_metar=has_fresh_metar,
+                            metar_min_lower_bound=(
+                                truth.min_lower_bound if truth is not None else None
+                            ),
+                            metar_min_upper_bound=(
+                                truth.min_upper_bound if truth is not None else None
+                            ),
+                            rival_breakout_bid=eff_rival_bid,
+                        )
+                    if not breached and settings.guardian_enabled and truth is not None:
+                        breached, breach_reason = check_guardian_thermal_slope_breach(
+                            bound=market.bound,
+                            truth=truth,
+                            category=ev.category,
+                            temp_buffer_c=settings.stop_loss_temp_buffer_c,
+                        )
+                    temp_ok = not breached
+
+            ai_veto_blocked = (
+                ev.category == "highest"
+                and settings.weather_risk_enabled
+                and ai_assess is not None
+                and ai_assess.verdict == "VETO_BLOCK"
+            )
+
+            # 1. Pre-deadline dynamic invalidation protection (applies to LIMIT_GTC, LIMIT_GTD, and keep_until_expiry)
+            if strat.cancel_on_invalidation:
+                if not temp_ok:
+                    ok = await self.oms.cancel_order(
+                        order_id=order_id,
+                        reason=f"温度/邻档突破失效 ({breach_reason}) 自动撤单",
+                        fee_schedule=fs,
+                    )
+                    timer.set_cooldown(timer_key, now_ts=now_ts, seconds=60.0)
+                    if ok:
+                        get_log_ring_buffer().add_event(
+                            "WARNING",
+                            f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} 温度/邻档突破失效 ({breach_reason}) 已撤单并冷却 60s",
+                            city=ord_row["city"],
+                        )
+                    continue
+
+                if not weather_ok or ai_veto_blocked:
+                    veto_desc = (
+                        f"AI 暴风雨熔断 ({ai_assess.reason})"
+                        if ai_veto_blocked and ai_assess is not None
+                        else weather_reason
+                    )
+                    ok = await self.oms.cancel_order(
+                        order_id=order_id,
+                        reason=f"气象/AI 风控熔断 ({veto_desc}) 自动撤单",
+                        fee_schedule=fs,
+                    )
+                    timer.set_cooldown(timer_key, now_ts=now_ts, seconds=60.0)
+                    if ok:
+                        get_log_ring_buffer().add_event(
+                            "WARNING",
+                            f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} 气象/AI 风控熔断 ({veto_desc}) 已撤单并冷却 60s",
+                            city=ord_row["city"],
+                        )
+                    continue
+
+                if (
+                    strat.min_bid2_price_enabled
+                    and top is not None
+                    and (top.best_bid2 is None or top.best_bid2 < strat.min_bid2_price)
+                ):
+                    bid2_desc = f"{top.best_bid2:.3f}" if top.best_bid2 is not None else "买二缺失(空档)"
+                    ok = await self.oms.cancel_order(
+                        order_id=order_id,
+                        reason=f"买二支撑跌破 ({bid2_desc} < {strat.min_bid2_price}) 自动撤单",
+                        fee_schedule=fs,
+                    )
+                    timer.set_cooldown(timer_key, now_ts=now_ts, seconds=60.0)
+                    if ok:
+                        get_log_ring_buffer().add_event(
+                            "WARNING",
+                            f"[限价保护] {ord_row['city']} {ord_row['bucket_label']} 买二支撑失效 ({bid2_desc} < {strat.min_bid2_price}) 已撤单并冷却 60s",
+                            city=ord_row["city"],
+                        )
+                    continue
 
             # 2. Local GTD timeout -> apply reprice_policy
             if deadline > 0 and now_ts >= deadline:
@@ -1167,21 +1479,7 @@ class TradingCoordinator:
                 if policy == "keep_until_expiry":
                     continue
 
-                if (
-                    policy == "cancel_and_reprice"
-                    and strat.enabled
-                    and ev is not None
-                    and ev.is_tradable
-                    and ev.verification.station is not None
-                    and market is not None
-                    and not market.closed
-                    and not market.resolved
-                    and market.accepting_orders
-                    and top is not None
-                ):
-                    st = ev.verification.station
-                    city_ov = settings.city_overrides.get(st.city)
-                    city_ok = (city_ov is None or city_ov.enabled) and st.city not in strat.disabled_cities
+                if policy == "cancel_and_reprice" and top is not None:
                     book_fresh = not (top.updated_ts > 0 and (now_ts - top.updated_ts) > 120.0)
                     spread_ok = (
                         top.spread is not None
@@ -1213,106 +1511,6 @@ class TradingCoordinator:
                     )
                     solidity_ok, _ = check_bid_solidity(strat, top)
 
-                    truth = self._truths_by_event.get(ev.event_id)
-                    s_state = (
-                        evaluate_bucket_settlement_state(market.bound, truth, ev.category)
-                        if truth is not None
-                        else "STILL_LIVE"
-                    )
-                    peak_ovr = city_ov.hard_min_peak_minute if city_ov else None
-                    trough_ovr = city_ov.hard_min_trough_minute if city_ov else None
-                    peak_hour_cfg = resolve_station_peak_hour(
-                        station=st,
-                        settings=settings,
-                        hard_min_peak_minute_override=peak_ovr,
-                    )
-                    trough_hour_cfg = (
-                        city_ov.trough_hour
-                        if (city_ov is not None and city_ov.trough_hour is not None)
-                        else (trough_ovr // 60 if trough_ovr is not None else settings.trough_default_hour)
-                    )
-                    has_fresh_metar = (
-                        truth is not None
-                        and truth.is_fresh
-                        and truth.obs_count > 0
-                        and s_state != "QUANTIZATION_AMBIGUOUS"
-                    )
-                    metar_ok = s_state != "ELIMINATED"
-                    if settings.metar_hard_gate_enabled:
-                        metar_ok = truth is not None and evaluate_peak_pass(
-                            station=st,
-                            truth=truth,
-                            forecast=self.open_meteo.get_cached(st.city),
-                            now_ts=now_ts,
-                            category=ev.category,
-                            target_bound=market.bound,
-                            hard_min_peak_minute_override=peak_ovr,
-                            hard_min_trough_minute_override=trough_ovr,
-                        ).passed
-                    elif settings.metar_breach_guard_enabled:
-                        metar_ok = s_state not in ("ELIMINATED", "QUANTIZATION_AMBIGUOUS")
-
-                    ai_assess = self._get_ai_assessment(
-                        st.city, target_date=ev.target_date, now_ts=now_ts
-                    )
-                    ai_dec = ai_assess.decision if ai_assess is not None else None
-                    summary = self._summaries_by_event.get(ev.event_id) or self._build_event_weather_summary(
-                        ev, settings, now_ts
-                    )
-                    weather_ok = True
-                    temp_ok = True
-                    weather_cap: Decimal | None = None
-                    if summary is not None:
-                        weather_gate = evaluate_weather_risk_gate(
-                            summary=summary,
-                            category=ev.category,
-                            settings=settings,
-                            strategy_weather_risk_enabled=strat.weather_risk_enabled,
-                            is_no=False,
-                            peak_hour_override=peak_hour_cfg,
-                            trough_hour_override=trough_hour_cfg,
-                            ai_decision=ai_dec,
-                        )
-                        weather_ok = weather_gate.can_trade
-                        if weather_gate.should_limit and weather_gate.max_amount_usdc is not None:
-                            weather_cap = weather_gate.max_amount_usdc
-                        if s_state == "ELIMINATED":
-                            temp_ok = False
-                        elif s_state != "LOCKED_WIN":
-                            best_bid_by_yes: dict[str, Decimal | None] = {
-                                mk.yes_token_id: (
-                                    tb.best_bid
-                                    if (tb := self.book_hub.top_of_book(mk.yes_token_id))
-                                    else None
-                                )
-                                for mk in ev.markets
-                            }
-                            if ev.category == "highest":
-                                breached, _ = evaluate_high_temp_yes_breach(
-                                    target_market=market,
-                                    all_markets=ev.markets,
-                                    best_bid_by_yes_token=best_bid_by_yes,
-                                    summary=summary,
-                                    has_fresh_metar=has_fresh_metar,
-                                )
-                            else:
-                                breached, _ = evaluate_low_temp_yes_breach(
-                                    target_market=market,
-                                    all_markets=ev.markets,
-                                    best_bid_by_yes_token=best_bid_by_yes,
-                                    summary=summary,
-                                    cold_front_guard=settings.low_temp_cold_front_guard,
-                                    cold_front_margin_c=settings.low_temp_cold_front_margin_deg,
-                                    has_fresh_metar=has_fresh_metar,
-                                    metar_min_lower_bound=(
-                                        truth.min_lower_bound if truth is not None else None
-                                    ),
-                                    metar_min_upper_bound=(
-                                        truth.min_upper_bound if truth is not None else None
-                                    ),
-                                )
-                            temp_ok = not breached
-
                     can_reprice = (
                         city_ok
                         and book_fresh
@@ -1324,10 +1522,24 @@ class TradingCoordinator:
                         and solidity_ok
                         and metar_ok
                         and weather_ok
+                        and not ai_veto_blocked
                         and temp_ok
                         and new_px is not None
                     )
                     if can_reprice and new_px is not None:
+                        old_px = Decimal(str(ord_row.get("limit_price") or "0"))
+                        chain_exp = int(ord_row.get("chain_expiration_ts") or 0)
+                        is_same_price_passive_join = (
+                            new_px == old_px
+                            and top.best_bid == old_px
+                            and top.best_ask is not None
+                            and (top.best_ask - top.best_bid) <= eff_tick
+                            and (chain_exp == 0 or (chain_exp - now_ts) > 20.0)
+                        )
+                        if is_same_price_passive_join:
+                            # Preserve CLOB FIFO queue priority when resting on a 1-tick passive join
+                            # until price moves or chain GTD expiration approaches within 20s.
+                            continue
                         cancelled = await self.oms.cancel_order(
                             order_id=order_id,
                             reason="限价超时自动撤单重挂",
@@ -1399,6 +1611,8 @@ class TradingCoordinator:
                                     allow_existing_position_topup=(fil_sh > _ZERO),
                                     fee_schedule=fs,
                                 )
+                                if out.accepted:
+                                    timer.clear(timer_key)
                                 get_log_ring_buffer().add_event(
                                     "INFO",
                                     f"[限价重挂] {fresh['city']} {fresh['bucket_label']} @{new_px:.3f}: {out.message}",
@@ -1553,6 +1767,7 @@ class TradingCoordinator:
 
         candidates: list[CandidateEvaluation] = []
         intents: list[tuple[OrderIntent, WeatherEventSpec, StationDailyTruth | None, str | None]] = []
+        exiting_tokens: set[str] = set()
 
         reversal_strat_ids = {
             s.id for s in strategies if s.strategy_type == "high_temp_reversal"
@@ -1579,6 +1794,9 @@ class TradingCoordinator:
             for gi in guardian_intents:
                 ev = events_by_id_snap.get(gi.event_id)
                 if ev is not None:
+                    exiting_tokens.add(gi.token_id)
+                    if self.bot_running and not self.emergency_halted:
+                        self._apply_exit_cooldown(gi.token_id, now_ts=now_ts)
                     intents.append((gi, ev, truths_by_event.get(ev.event_id), None))
 
         # 1b. Dedicated High-Temp Reversal take-profit & post-peak time-stop exits
@@ -1608,17 +1826,32 @@ class TradingCoordinator:
             for ri in rev_exit_intents:
                 ev = events_by_id_snap.get(ri.event_id)
                 if ev is not None:
+                    exiting_tokens.add(ri.token_id)
+                    if self.bot_running and not self.emergency_halted:
+                        self._apply_exit_cooldown(ri.token_id, now_ts=now_ts)
                     intents.append((ri, ev, truths_by_event.get(ev.event_id), None))
 
-        active_event_ids_by_strat: dict[str, set[str]] = {}
+        active_reversal_event_ids: set[str] = set()
+        blocked_reversal_tokens: set[str] = set()
         for pos in open_positions:
             if pos.strategy_id in reversal_strat_ids and pos.event_id:
-                active_event_ids_by_strat.setdefault(pos.strategy_id, set()).add(pos.event_id)
+                active_reversal_event_ids.add(pos.event_id)
+            if pos.token_id:
+                blocked_reversal_tokens.add(pos.token_id)
+            if pos.counter_token_id:
+                blocked_reversal_tokens.add(pos.counter_token_id)
         for o in active_orders_for_ws:
             sid = str(o.get("strategy_id") or "")
             ev_id = str(o.get("event_id") or "")
-            if sid in reversal_strat_ids and ev_id and o.get("side") == "BUY":
-                active_event_ids_by_strat.setdefault(sid, set()).add(ev_id)
+            if o.get("side") == "BUY":
+                if sid in reversal_strat_ids and ev_id:
+                    active_reversal_event_ids.add(ev_id)
+                tok = str(o.get("token_id") or "")
+                if tok:
+                    blocked_reversal_tokens.add(tok)
+                    ctok = self.book_hub.counter_token(tok)
+                    if ctok:
+                        blocked_reversal_tokens.add(ctok)
 
         # 2. Main Polling Strategies (tail_market_taker, tail_limit_maker, low_temp_no, high_temp_reversal)
         for ev in events_snap:
@@ -1658,7 +1891,10 @@ class TradingCoordinator:
                     )
                     candidates.extend(evals)
                     for c in evals:
-                        if c.intent is not None:
+                        if c.intent is not None and c.intent.token_id not in exiting_tokens:
+                            blocked_reversal_tokens.add(c.intent.token_id)
+                            if c.intent.counter_token_id:
+                                blocked_reversal_tokens.add(c.intent.counter_token_id)
                             intents.append((c.intent, ev, truth, c.timer.key))
                 elif strat.strategy_type == "low_temp_no":
                     evals = evaluate_low_temp_eliminator(
@@ -1677,7 +1913,10 @@ class TradingCoordinator:
                     )
                     candidates.extend(evals)
                     for c in evals:
-                        if c.intent is not None:
+                        if c.intent is not None and c.intent.token_id not in exiting_tokens:
+                            blocked_reversal_tokens.add(c.intent.token_id)
+                            if c.intent.counter_token_id:
+                                blocked_reversal_tokens.add(c.intent.counter_token_id)
                             intents.append((c.intent, ev, truth, c.timer.key))
                 elif strat.strategy_type == "high_temp_reversal":
                     evals = evaluate_high_temp_reversal(
@@ -1692,11 +1931,16 @@ class TradingCoordinator:
                         weather_summary=summary,
                         ai_decision=ai_dec,
                         hard_min_peak_minute_override=peak_ovr,
-                        active_event_ids=active_event_ids_by_strat.get(strat.id, set()),
+                        active_event_ids=active_reversal_event_ids,
+                        blocked_token_ids=blocked_reversal_tokens,
                     )
                     candidates.extend(evals)
                     for c in evals:
-                        if c.intent is not None:
+                        if c.intent is not None and c.intent.token_id not in exiting_tokens:
+                            active_reversal_event_ids.add(ev.event_id)
+                            blocked_reversal_tokens.add(c.intent.token_id)
+                            if c.intent.counter_token_id:
+                                blocked_reversal_tokens.add(c.intent.counter_token_id)
                             intents.append((c.intent, ev, truth, c.timer.key))
                         elif strat.observe_only and c.timer.status == "TRIGGERED":
                             self._log_throttled_warning(
@@ -1753,6 +1997,10 @@ class TradingCoordinator:
             )
             outcomes.append(outcome)
             if outcome.accepted:
+                if intent.side == "BUY" and timer_key is not None:
+                    timer.clear(timer_key)
+                elif intent.side == "SELL":
+                    self._apply_exit_cooldown(intent.token_id, now_ts=now_ts)
                 get_log_ring_buffer().add_event(
                     "INFO",
                     f"[实盘下单] {intent.side} {intent.outcome} {intent.city} {intent.bucket_label}: {outcome.message}",
@@ -1853,6 +2101,7 @@ class TradingCoordinator:
                         now_ts=now_ts,
                     )
             if out.accepted or out.state == "PARTIALLY_FILLED":
+                self._apply_exit_cooldown(intent.token_id, now_ts=now_ts)
                 get_log_ring_buffer().add_event(
                     "INFO",
                     f"[资金回流] 平仓 {intent.city} {intent.bucket_label}: {out.message}",
@@ -2020,12 +2269,15 @@ class TradingCoordinator:
             emergency_halted=self.emergency_halted,
             is_manual=True,
         )
-        return await self._submit_intent_and_sync_cash(
+        out = await self._submit_intent_and_sync_cash(
             intent=intent,
             risk=risk,
             allow_multi_same_side=False,
             fee_schedule=self._fee_map.get(pos.market_id),
         )
+        if out.accepted or out.state == "PARTIALLY_FILLED":
+            self._apply_exit_cooldown(pos.token_id, now_ts=now_ts)
+        return out
 
     async def _settle_resolved_positions(self) -> None:
         now_ts = self.clock.now_ts()
