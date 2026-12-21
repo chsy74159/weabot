@@ -88,6 +88,7 @@ const makeBlankStrategy = (
   reprice_policy: 'cancel_and_cooldown',
   no_max_price: '0.99',
   require_fresh_metar: true,
+  require_peak_passed: true,
   fast_trigger_price: '0.80',
   fast_max_price_release: '0.99',
   fast_timeout_release_seconds: 300,
@@ -701,6 +702,21 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                   仅在站点 METAR 实测新鲜时入场（推荐开启；关闭后允许用气象模型兜底判断）
                 </label>
               </div>
+              <div className="col-span-2">
+                <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.require_peak_passed !== false}
+                    onChange={(e) => setForm({ ...form, require_peak_passed: e.target.checked })}
+                    className="accent-indigo-500"
+                  />
+                  {form.market_category === 'lowest'
+                    ? '要求已过达谷条件（关闭后进入目标日期即可提前买 NO，仍保留目标日期/LOCKED_WIN/METAR红线）'
+                    : form.market_category === 'both'
+                    ? '要求已过达峰/达谷条件（关闭后进入目标日期即可提前买 NO，仍保留目标日期/LOCKED_WIN/METAR红线）'
+                    : '要求已过达峰条件（关闭后进入目标日期即可提前买 NO，仍保留目标日期/LOCKED_WIN/METAR红线）'}
+                </label>
+              </div>
             </div>
           )}
 
@@ -1088,6 +1104,15 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
                     {s.strategy_type === 'high_temp_reversal' && s.observe_only && (
                       <span className="ml-1.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300 border border-amber-500/30">
                         仅观察
+                      </span>
+                    )}
+                    {s.strategy_type === 'low_temp_no' && s.require_peak_passed === false && (
+                      <span className="ml-1.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300 border border-amber-500/30">
+                        {s.market_category === 'lowest'
+                          ? '免达谷'
+                          : s.market_category === 'both'
+                          ? '免达峰/谷'
+                          : '免达峰'}
                       </span>
                     )}
                   </div>

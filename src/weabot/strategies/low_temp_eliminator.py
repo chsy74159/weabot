@@ -145,6 +145,10 @@ def evaluate_low_temp_eliminator(
             False,
             "排除档买 NO 要求新鲜 METAR 实测 (require_fresh_metar)，当前站点实测缺失或过期",
         )
+    elif local_dt.date() < summary.target_date:
+        cond_peak, peak_msg = False, "尚未进入盘口目标日期"
+    elif not strategy.require_peak_passed:
+        cond_peak, peak_msg = True, "已跳过达峰/达谷时间校验（仅校验目标日期）"
     elif event.category == "highest":
         cond_peak, peak_msg = check_peak_condition(
             summary=summary,

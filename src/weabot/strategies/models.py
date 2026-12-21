@@ -90,6 +90,8 @@ class StrategyConfig(BaseModel):
     # Fail-closed: refuse to enter on Open-Meteo NWP evidence when station METAR is missing/stale.
     # Only an irreversible METAR elimination may authorize a NO entry (default ON).
     require_fresh_metar: bool = True
+    # Require daily peak/trough timing gate before entering Buy NO (default ON; target-date gate still enforced when OFF).
+    require_peak_passed: bool = True
 
     # Fast Reaction / Flash Dislocation specific
     fast_trigger_price: Decimal = Field(default=Decimal("0.80"), gt=Decimal("0"), lt=Decimal("1"))
@@ -248,6 +250,7 @@ class StrategyUpdate(BaseModel):
     reprice_policy: RepricePolicy | None = None
     no_max_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     require_fresh_metar: bool | None = None
+    require_peak_passed: bool | None = None
     fast_trigger_price: Decimal | None = Field(default=None, gt=Decimal("0"), lt=Decimal("1"))
     fast_max_price_release: Decimal | None = Field(default=None, gt=Decimal("0"), le=Decimal("1"))
     fast_timeout_release_seconds: int | None = Field(default=None, ge=5, le=86400)
