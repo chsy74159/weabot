@@ -41,6 +41,10 @@ BYTES32_ZERO = "0x00000000000000000000000000000000000000000000000000000000000000
 PUSD_ADDRESS = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 USDC_E_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 USDC_NATIVE_ADDRESS = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
+POSITION_MANAGER_V2_ADDR = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
+MAX_UINT256 = (1 << 256) - 1
+_ERC20_ALLOWANCE_SELECTOR = "0xdd62ed3e"
+_ERC1155_IS_APPROVED_FOR_ALL_SELECTOR = "0xe985e9c5"
 
 _USDC_DECIMALS = Decimal("1000000")
 _CTF_V2_DOMAIN_NAME = "Polymarket CTF Exchange"
@@ -539,13 +543,20 @@ class PolymarketClobAdapter:
         self._signer = signer
         self._creds_lock = asyncio.Lock()
         self._book_tick_sizes: dict[str, Decimal] = {}
+        self._book_meta: dict[str, dict[str, Any]] = {}
 
     def get_book_tick_size(self, token_id: str) -> Decimal | None:
         return self._book_tick_sizes.get(token_id)
 
+    def get_book_meta(self, token_id: str) -> dict[str, Any] | None:
+        meta = self._book_meta.get(token_id)
+        return dict(meta) if meta is not None else None
+
     def prune_tokens(self, active_tokens: set[str]) -> None:
         for tok in [t for t in self._book_tick_sizes if t not in active_tokens]:
             self._book_tick_sizes.pop(tok, None)
+        for tok in [t for t in self._book_meta if t not in active_tokens]:
+            self._book_meta.pop(tok, None)
 
     async def ensure_api_creds(self) -> ClobApiCreds:
         if self._signer.creds is not None:
@@ -593,6 +604,31 @@ class PolymarketClobAdapter:
                         self._book_tick_sizes[token_id] = tick_val
                 except Exception:
                     pass
+            raw_epoch = data.get("epoch")
+            epoch_val = str(raw_epoch).strip() if raw_epoch is not None and str(raw_epoch).strip() else None
+            raw_seq = data.get("seq")
+            seq_val: int | None = None
+            if raw_seq is not None and not isinstance(raw_seq, bool):
+                try:
+                    parsed_seq = int(raw_seq)
+                    if parsed_seq >= 0:
+                        seq_val = parsed_seq
+                except (TypeError, ValueError):
+                    pass
+            raw_ts = data.get("timestamp")
+            ts_ms: int | None = None
+            if raw_ts is not None and not isinstance(raw_ts, bool):
+                try:
+                    parsed_ts = int(str(raw_ts).strip())
+                    if parsed_ts > 0:
+                        ts_ms = parsed_ts
+                except (TypeError, ValueError):
+                    pass
+            self._book_meta[token_id] = {
+                "epoch": epoch_val,
+                "seq": seq_val,
+                "server_ts_ms": ts_ms,
+            }
             bids = [
                 (Decimal(str(b["price"])), Decimal(str(b["size"])))
                 for b in (data.get("bids") or [])
@@ -865,7 +901,7 @@ class PolymarketClobAdapter:
         Returns query_success=False if all RPC endpoints fail or return malformed/error payloads.
         """
         addr = (wallet_address or self._signer.maker_address or "").strip()
-        if not addr.startswith("0x") or len(addr) != 42:
+        if not is_hex_address(addr):
             return {
                 "query_success": False,
                 "usdc_collateral": Decimal("0"),
@@ -927,6 +963,152 @@ class PolymarketClobAdapter:
             "usdc_collateral": Decimal("0"),
             "usdc_total": Decimal("0"),
             "pol": Decimal("0"),
+        }
+
+    async def get_v2_allowance_health(self, wallet_address: str | None = None) -> dict[str, Any]:
+        """Read-only Polygon RPC check for Protocol V2 / ExchangeV3 & max pUSD allowances."""
+        addr = (wallet_address or self._signer.maker_address or "").strip()
+        if not is_hex_address(addr):
+            return {
+                "query_success": False,
+                "healthy": False,
+                "wallet_address": addr,
+                "exchange_v3": EXCHANGE_V3_ADDR,
+                "position_manager_v2": POSITION_MANAGER_V2_ADDR,
+                "pusd_allowance_v3_is_max": False,
+                "pusd_allowance_v3_display": "UNKNOWN",
+                "v2_position_approved_v3": False,
+                "pusd_allowance_ctf_is_max": False,
+                "pusd_allowance_negrisk_is_max": False,
+                "issues": ["钱包地址无效，无法检查链上授权状态"],
+            }
+
+        def _pad(a: str) -> str:
+            return a[2:].lower().rjust(64, "0")
+
+        owner_pad = _pad(addr)
+        v3_pad = _pad(EXCHANGE_V3_ADDR)
+        ctf2_pad = _pad(CTF_EXCHANGE_ADDR)
+        nr2_pad = _pad(NEGRISK_CTF_EXCHANGE_ADDR)
+        client = self._http.get("polymarket")
+
+        batch = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "eth_call",
+                "params": [{"to": PUSD_ADDRESS, "data": _ERC20_ALLOWANCE_SELECTOR + owner_pad + v3_pad}, "latest"],
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "eth_call",
+                "params": [
+                    {
+                        "to": POSITION_MANAGER_V2_ADDR,
+                        "data": _ERC1155_IS_APPROVED_FOR_ALL_SELECTOR + owner_pad + v3_pad,
+                    },
+                    "latest",
+                ],
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "eth_call",
+                "params": [{"to": PUSD_ADDRESS, "data": _ERC20_ALLOWANCE_SELECTOR + owner_pad + ctf2_pad}, "latest"],
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "eth_call",
+                "params": [{"to": PUSD_ADDRESS, "data": _ERC20_ALLOWANCE_SELECTOR + owner_pad + nr2_pad}, "latest"],
+            },
+        ]
+
+        for rpc in self._env.rpc_urls:
+            try:
+                resp = await client.post(rpc, json=batch, timeout=6.0)
+                if resp.status_code != 200:
+                    continue
+                payload = resp.json()
+                if not isinstance(payload, list):
+                    logger.debug(f"[PolygonRPC] Non-batch allowance response from {rpc}: {str(payload)[:160]}")
+                    continue
+                res: dict[int, str] = {}
+                err_ids: set[int] = set()
+                for item in payload:
+                    if not isinstance(item, dict):
+                        continue
+                    item_id = item.get("id")
+                    if "error" in item:
+                        if isinstance(item_id, int):
+                            err_ids.add(item_id)
+                        continue
+                    result_val = item.get("result")
+                    if (
+                        isinstance(item_id, int)
+                        and isinstance(result_val, str)
+                        and result_val.startswith("0x")
+                        and len(result_val) > 2
+                    ):
+                        res[item_id] = result_val
+                if 1 in err_ids or 2 in err_ids or 1 not in res or 2 not in res:
+                    logger.debug(
+                        f"[PolygonRPC] Incomplete/error essential allowance batch from {rpc}: "
+                        f"keys={list(res.keys())} err_ids={sorted(err_ids)}"
+                    )
+                    continue
+
+                allow_v3_raw = int(res[1], 16)
+                pusd_v3_is_max = allow_v3_raw == MAX_UINT256
+                pusd_v3_display = (
+                    "MAX"
+                    if pusd_v3_is_max
+                    else str((Decimal(allow_v3_raw) / _USDC_DECIMALS).quantize(Decimal("0.01")))
+                )
+                pos_v3_approved = bool(int(res[2], 16))
+                pusd_ctf_is_max = (int(res[3], 16) == MAX_UINT256) if 3 in res else False
+                pusd_nr_is_max = (int(res[4], 16) == MAX_UINT256) if 4 in res else False
+
+                issues: list[str] = []
+                if not pusd_v3_is_max:
+                    issues.append(
+                        f"pUSD 对 ExchangeV3 当前授权额度为 {pusd_v3_display}（非最大额度 uint256.max），12/29 后买单将被拒单"
+                    )
+                if not pos_v3_approved:
+                    issues.append(
+                        "Protocol V2 仓位合约 (PositionManager) 未对 ExchangeV3 开启 setApprovalForAll，卖出/止损/资金回流将被拒单"
+                    )
+                healthy = pusd_v3_is_max and pos_v3_approved
+                return {
+                    "query_success": True,
+                    "healthy": healthy,
+                    "wallet_address": addr,
+                    "exchange_v3": EXCHANGE_V3_ADDR,
+                    "position_manager_v2": POSITION_MANAGER_V2_ADDR,
+                    "pusd_allowance_v3_is_max": pusd_v3_is_max,
+                    "pusd_allowance_v3_display": pusd_v3_display,
+                    "v2_position_approved_v3": pos_v3_approved,
+                    "pusd_allowance_ctf_is_max": pusd_ctf_is_max,
+                    "pusd_allowance_negrisk_is_max": pusd_nr_is_max,
+                    "issues": issues,
+                }
+            except Exception as e:
+                logger.debug(f"[PolygonRPC] Allowance check failed on {rpc}: {e}")
+                continue
+
+        return {
+            "query_success": False,
+            "healthy": False,
+            "wallet_address": addr,
+            "exchange_v3": EXCHANGE_V3_ADDR,
+            "position_manager_v2": POSITION_MANAGER_V2_ADDR,
+            "pusd_allowance_v3_is_max": False,
+            "pusd_allowance_v3_display": "UNKNOWN",
+            "v2_position_approved_v3": False,
+            "pusd_allowance_ctf_is_max": False,
+            "pusd_allowance_negrisk_is_max": False,
+            "issues": ["链上授权状态查询失败 (Polygon RPC 不可用)"],
         }
 
     async def get_remote_position_value(self, wallet_address: str | None = None) -> dict[str, Any]:

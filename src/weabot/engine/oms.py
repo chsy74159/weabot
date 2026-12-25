@@ -16,7 +16,7 @@ from ..domain.clock import Clock
 from ..domain.fees import FeeSchedule
 from ..domain.orders import TERMINAL_ORDER_STATES, OrderIntent, compute_gtd_chain_expiration
 from ..logging_utils import get_log_ring_buffer
-from ..persistence.ledger import AsyncLedger
+from ..persistence.ledger import AsyncLedger, infer_row_protocol_version
 from .risk_gate import RiskDecision
 
 logger = logging.getLogger("OMS")
@@ -169,9 +169,10 @@ class OrderManagementSystem:
         clock: Clock,
         ledger: AsyncLedger,
         gateway: ExecutionGateway,
-        on_buy_fill: Callable[[Decimal, float], None] | None = None,
+        on_buy_fill: Callable[..., None] | None = None,
         should_abort_submit: Callable[[OrderIntent], bool] | Callable[[], bool] | None = None,
         wallet_cash_reader: Callable[[], Decimal | None] | None = None,
+        wallet_pusd_reader: Callable[[], Decimal | None] | None = None,
     ):
         self._clock = clock
         self._ledger = ledger
@@ -179,6 +180,7 @@ class OrderManagementSystem:
         self._on_buy_fill = on_buy_fill
         self._should_abort_submit = should_abort_submit
         self._wallet_cash_reader = wallet_cash_reader
+        self._wallet_pusd_reader = wallet_pusd_reader
         self._orphan_alert_last_ts: dict[str, float] = {}
         self._inflight_submits: set[str] = set()
         self._order_locks: dict[str, asyncio.Lock] = {}
@@ -226,14 +228,23 @@ class OrderManagementSystem:
         is_final: bool,
         clob_order_id: str | None = None,
         now_ts: float | None = None,
+        protocol_version: str = "",
     ) -> Decimal:
         fill_ts = self._clock.now_ts() if now_ts is None else now_ts
         notified = False
 
-        def _handle_committed(spent: Decimal) -> None:
+        def _notify_buy_fill(spent: Decimal, pv: str) -> None:
+            if self._on_buy_fill is None or str(side).upper() != "BUY" or spent <= _ZERO:
+                return
+            if len(inspect.signature(self._on_buy_fill).parameters) >= 3:
+                self._on_buy_fill(spent, fill_ts, pv)
+            else:
+                self._on_buy_fill(spent, fill_ts)
+
+        def _handle_committed(spent: Decimal, pv: str = "") -> None:
             nonlocal notified
             if self._on_buy_fill is not None and str(side).upper() == "BUY" and spent > _ZERO:
-                self._on_buy_fill(spent, fill_ts)
+                _notify_buy_fill(spent, pv or protocol_version)
                 notified = True
 
         apply_kwargs: dict[str, Any] = {
@@ -263,7 +274,7 @@ class OrderManagementSystem:
             eff_fee = fee_schedule.total_fee_usdc(delta_shares, fill_price, is_maker=is_maker)
             spent = (delta_shares * fill_price) + eff_fee
             if spent > _ZERO:
-                self._on_buy_fill(spent, fill_ts)
+                _notify_buy_fill(spent, protocol_version)
         return delta_shares
 
     async def _lookup_order(
@@ -339,6 +350,8 @@ class OrderManagementSystem:
         fee_schedule: FeeSchedule | None = None,
         wallet_cash_usdc: Decimal | None = None,
         wallet_cash_reader: Callable[[], Decimal | None] | None = None,
+        wallet_pusd_usdc: Decimal | None = None,
+        wallet_pusd_reader: Callable[[], Decimal | None] | None = None,
     ) -> ExecutionOutcome:
         if not risk.approved or risk.adjusted_intent is None:
             return ExecutionOutcome(False, None, "REJECTED_RISK", risk.reason)
@@ -347,8 +360,25 @@ class OrderManagementSystem:
             return ExecutionOutcome(False, None, "REJECTED_RISK", "未配置实盘私钥签名器")
 
         eff_intent = risk.adjusted_intent
+        eff_meta = eff_intent.metadata or {}
+        intent_proto = str(eff_meta.get("protocol_version") or "").strip().lower()
+        if intent_proto not in ("v1", "v2"):
+            ex_m = str(eff_meta.get("exchange_version") or "").strip()
+            if ex_m == "3":
+                intent_proto = "v2"
+            elif ex_m == "2":
+                intent_proto = "v1"
+            else:
+                intent_proto = ""
+        if not intent_proto:
+            intent_proto = infer_row_protocol_version(
+                intent_proto, eff_intent.token_id, eff_intent.counter_token_id
+            )
+
         eff_cash_reader = wallet_cash_reader if wallet_cash_reader is not None else self._wallet_cash_reader
         eff_wallet_cash = eff_cash_reader() if eff_cash_reader is not None else wallet_cash_usdc
+        eff_pusd_reader = wallet_pusd_reader if wallet_pusd_reader is not None else self._wallet_pusd_reader
+        eff_wallet_pusd = eff_pusd_reader() if eff_pusd_reader is not None else wallet_pusd_usdc
         if eff_intent.side == "BUY" and eff_wallet_cash is None:
             return ExecutionOutcome(
                 False, None, "REJECTED_RISK", "实盘钱包余额查询失败 (Fail-Closed)"
@@ -387,11 +417,13 @@ class OrderManagementSystem:
             "wallet_cash_usdc": eff_wallet_cash,
             "now_ts": now_ts,
         }
-        if (
-            eff_cash_reader is not None
-            and "wallet_cash_reader" in inspect.signature(self._ledger.reserve_and_create_intent).parameters
-        ):
+        reserve_params = inspect.signature(self._ledger.reserve_and_create_intent).parameters
+        if eff_cash_reader is not None and "wallet_cash_reader" in reserve_params:
             reserve_kwargs["wallet_cash_reader"] = eff_cash_reader
+        if (eff_pusd_reader is not None or wallet_pusd_usdc is not None) and "wallet_pusd_usdc" in reserve_params:
+            reserve_kwargs["wallet_pusd_usdc"] = eff_wallet_pusd
+            if eff_pusd_reader is not None and "wallet_pusd_reader" in reserve_params:
+                reserve_kwargs["wallet_pusd_reader"] = eff_pusd_reader
 
         reserve = await self._ledger.reserve_and_create_intent(**reserve_kwargs)
         if not reserve.accepted or reserve.order_id is None:
@@ -433,6 +465,7 @@ class OrderManagementSystem:
                         is_final=True,
                         clob_order_id=res.clob_order_id,
                         now_ts=self._clock.now_ts(),
+                        protocol_version=intent_proto,
                     )
                     return ExecutionOutcome(True, order_id, "FILLED", f"已成交 {sh}@{px:.4f}")
 
@@ -479,6 +512,7 @@ class OrderManagementSystem:
                                     is_final=False,
                                     clob_order_id=res.clob_order_id,
                                     now_ts=self._clock.now_ts(),
+                                    protocol_version=intent_proto,
                                 )
                                 return ExecutionOutcome(
                                     True,
@@ -501,6 +535,7 @@ class OrderManagementSystem:
                                     is_final=True,
                                     clob_order_id=res.clob_order_id,
                                     now_ts=self._clock.now_ts(),
+                                    protocol_version=intent_proto,
                                 )
                                 return ExecutionOutcome(
                                     True,
@@ -531,6 +566,7 @@ class OrderManagementSystem:
                     is_final=is_full,
                     clob_order_id=res.clob_order_id,
                     now_ts=self._clock.now_ts(),
+                    protocol_version=intent_proto,
                 )
                 eff_state = "FILLED" if is_full else "PARTIALLY_FILLED"
                 if not is_full and self._check_abort_submit(eff_intent):
@@ -757,6 +793,7 @@ class OrderManagementSystem:
                                     is_final=is_final,
                                     clob_order_id=order_hash,
                                     now_ts=self._clock.now_ts(),
+                                    protocol_version=infer_row_protocol_version(ord_row.get("protocol_version"), ord_row.get("token_id"), ord_row.get("counter_token_id")),
                                 )
                                 if is_final:
                                     self._terminal_order_locks.add(order_id)
@@ -858,6 +895,7 @@ class OrderManagementSystem:
                 is_final=True,
                 clob_order_id=clob_id,
                 now_ts=eff_ts,
+                protocol_version=infer_row_protocol_version(ord_row.get("protocol_version"), ord_row.get("token_id"), ord_row.get("counter_token_id")),
             )
             self._terminal_order_locks.add(order_id)
         elif _is_remote_canceled_status(r_status):
@@ -884,6 +922,7 @@ class OrderManagementSystem:
                     is_final=True,
                     clob_order_id=clob_id,
                     now_ts=eff_ts,
+                    protocol_version=infer_row_protocol_version(ord_row.get("protocol_version"), ord_row.get("token_id"), ord_row.get("counter_token_id")),
                 )
                 self._terminal_order_locks.add(order_id)
             else:
@@ -916,6 +955,7 @@ class OrderManagementSystem:
                     is_final=False,
                     clob_order_id=clob_id,
                     now_ts=eff_ts,
+                    protocol_version=infer_row_protocol_version(ord_row.get("protocol_version"), ord_row.get("token_id"), ord_row.get("counter_token_id")),
                 )
             elif state not in ("LIVE_OPEN", "PARTIALLY_FILLED") or not ord_row.get("clob_order_id"):
                 target_live: Any = "PARTIALLY_FILLED" if state == "PARTIALLY_FILLED" else "LIVE_OPEN"
@@ -1109,6 +1149,7 @@ class OrderManagementSystem:
                         is_maker=is_maker,
                         is_final=True,
                         now_ts=self._clock.now_ts(),
+                        protocol_version=infer_row_protocol_version(ord_row.get("protocol_version"), ord_row.get("token_id"), ord_row.get("counter_token_id")),
                     )
                     self._terminal_order_locks.add(order_id)
                     return True
@@ -1138,6 +1179,7 @@ class OrderManagementSystem:
                         is_maker=is_maker,
                         is_final=False,
                         now_ts=self._clock.now_ts(),
+                        protocol_version=infer_row_protocol_version(ord_row.get("protocol_version"), ord_row.get("token_id"), ord_row.get("counter_token_id")),
                     )
                 return False
 
@@ -1180,6 +1222,7 @@ class OrderManagementSystem:
                             is_final=False,
                             clob_order_id=clob_id,
                             now_ts=self._clock.now_ts(),
+                            protocol_version=infer_row_protocol_version(ord_row.get("protocol_version"), ord_row.get("token_id"), ord_row.get("counter_token_id")),
                         )
                     msg = (
                         f"[OMS] 撤单后远端订单 {order_id} (clob_id={clob_id}) 仍处于非终态 "
@@ -1220,6 +1263,7 @@ class OrderManagementSystem:
                     is_maker=is_maker,
                     is_final=True,
                     now_ts=self._clock.now_ts(),
+                    protocol_version=infer_row_protocol_version(ord_row.get("protocol_version"), ord_row.get("token_id"), ord_row.get("counter_token_id")),
                 )
                 self._terminal_order_locks.add(order_id)
                 return True
@@ -1242,6 +1286,7 @@ class OrderManagementSystem:
                 is_maker=is_maker,
                 is_final=True,
                 now_ts=self._clock.now_ts(),
+                protocol_version=infer_row_protocol_version(ord_row.get("protocol_version"), ord_row.get("token_id"), ord_row.get("counter_token_id")),
             )
             self._terminal_order_locks.add(order_id)
             return True
@@ -1318,6 +1363,7 @@ class OrderManagementSystem:
                                     is_final=False,
                                     clob_order_id=clob_id,
                                     now_ts=self._clock.now_ts(),
+                                    protocol_version=infer_row_protocol_version(fresh.get("protocol_version"), fresh.get("token_id"), fresh.get("counter_token_id")),
                                 )
                             self.last_cancel_all_remote_ok = False
                             msg = (
@@ -1343,6 +1389,7 @@ class OrderManagementSystem:
                         is_maker=is_maker,
                         is_final=True,
                         now_ts=self._clock.now_ts(),
+                        protocol_version=infer_row_protocol_version(fresh.get("protocol_version"), fresh.get("token_id"), fresh.get("counter_token_id")),
                     )
                     self._terminal_order_locks.add(order_id)
                     cancelled += 1

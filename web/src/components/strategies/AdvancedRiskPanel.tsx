@@ -1,6 +1,70 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp, ShieldAlert } from 'lucide-react';
 import type { RuntimeSettingsData } from '../../types/api';
+
+interface ClampedIntInputProps {
+  value: number;
+  fallback: number;
+  min: number;
+  max: number;
+  onCommit: (value: number) => void;
+  className?: string;
+}
+
+const ClampedIntInput: React.FC<ClampedIntInputProps> = ({
+  value,
+  fallback,
+  min,
+  max,
+  onCommit,
+  className,
+}) => {
+  const [draft, setDraft] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(String(value));
+    }
+  }, [value, focused]);
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      value={draft}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        if (raw.trim() === '') return;
+        const parsed = Number(raw);
+        if (Number.isInteger(parsed) && parsed >= min && parsed <= max) {
+          onCommit(parsed);
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const trimmed = draft.trim();
+        const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
+        const base = Number.isFinite(parsed) ? Math.trunc(parsed) : fallback;
+        const clamped = Math.min(max, Math.max(min, base));
+        setDraft(String(clamped));
+        if (clamped !== value) {
+          onCommit(clamped);
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.currentTarget.blur();
+        }
+      }}
+      className={className}
+    />
+  );
+};
 
 interface AdvancedRiskPanelProps {
   runtime: RuntimeSettingsData;
@@ -98,6 +162,65 @@ export const AdvancedRiskPanel: React.FC<AdvancedRiskPanelProps> = ({ runtime, o
                     step="0.02"
                     value={runtime.stop_loss_price_ratio}
                     onChange={(e) => onUpdate({ stop_loss_price_ratio: e.target.value })}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+          <div className="pt-2 border-t border-slate-800 space-y-2">
+            <label className="flex items-center justify-between text-cyan-300 font-semibold">
+              <span>NEX 每日维护窗口保护（自动暂停新开仓并预撤限价买单，默认关闭）</span>
+              <input
+                type="checkbox"
+                checked={Boolean(runtime.nex_maintenance_guard_enabled)}
+                onChange={(e) => onUpdate({ nex_maintenance_guard_enabled: e.target.checked })}
+                className="accent-cyan-500"
+              />
+            </label>
+            {runtime.nex_maintenance_guard_enabled && (
+              <div className="grid grid-cols-4 gap-2">
+                <div>
+                  <label className="block text-[10px] text-slate-400">维护开始 (UTC时)</label>
+                  <ClampedIntInput
+                    min={0}
+                    max={23}
+                    value={runtime.nex_maintenance_utc_hour ?? 15}
+                    fallback={15}
+                    onCommit={(v) => onUpdate({ nex_maintenance_utc_hour: v })}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400">维护开始 (UTC分)</label>
+                  <ClampedIntInput
+                    min={0}
+                    max={59}
+                    value={runtime.nex_maintenance_utc_minute ?? 0}
+                    fallback={0}
+                    onCommit={(v) => onUpdate({ nex_maintenance_utc_minute: v })}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400">提前撤单 (分钟)</label>
+                  <ClampedIntInput
+                    min={0}
+                    max={60}
+                    value={runtime.nex_maintenance_pre_cancel_minutes ?? 5}
+                    fallback={5}
+                    onCommit={(v) => onUpdate({ nex_maintenance_pre_cancel_minutes: v })}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-400">持续时长 (分钟)</label>
+                  <ClampedIntInput
+                    min={5}
+                    max={180}
+                    value={runtime.nex_maintenance_duration_minutes ?? 60}
+                    fallback={60}
+                    onCommit={(v) => onUpdate({ nex_maintenance_duration_minutes: v })}
                     className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-slate-100"
                   />
                 </div>

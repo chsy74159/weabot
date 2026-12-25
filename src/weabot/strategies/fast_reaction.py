@@ -302,6 +302,15 @@ class FastReactionEngine:
         self.shutdown()
         logger.info("[迅捷下单] WS 重连已清空滑窗价格历史，防止跨断线误触发")
 
+    def clear_token_history(self, token_id: str) -> None:
+        """Clear sliding price windows & pending rebounds for a token undergoing orderbook resync."""
+        if not token_id:
+            return
+        self._detector.clear_token(token_id)
+        self._ask_detector.clear_token(token_id)
+        self._cancel_pending_rebounds_for_token(token_id)
+        logger.debug(f"[迅捷下单] 盘口重同步已清空单 token 滑窗历史: {token_id}")
+
     def _is_side_in_cooldown(
         self, trig_key: str, outcome_side: Literal["YES", "NO"], now_ts: float
     ) -> bool:

@@ -210,8 +210,10 @@ def test_p1_17a_dst_spring_forward_excludes_overnight_6h_remark() -> None:
         target_date=date(2026, 3, 8),
         now_ts=dt_0700_edt.timestamp() + 60,
     )
-    # 07:00 EDT - 6h = 00:00 EST on 03-08 -> 6h max 18.0C = 64F IS included
-    assert truth_0700.max_lower_bound == 64
+    # Even when 07:00 EDT - 6h = 00:00 EST sits fully inside 03-08, METAR 6h max/min remarks
+    # (10180 -> 64F, 20090 -> 48F) are not qualifying settlement values and must be excluded.
+    assert truth_0700.max_lower_bound == 50
+    assert truth_0700.min_upper_bound == 50
 
 
 def test_p1_17a_post_midnight_freshness_and_lowest_post_date_bypass() -> None:

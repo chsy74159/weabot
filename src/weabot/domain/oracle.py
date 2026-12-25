@@ -130,11 +130,10 @@ def build_station_daily_truth(
     min_lo_candidates: list[int] = [r.min_possible_settlement for r in day_readings]
     min_hi_candidates: list[int] = [r.max_possible_settlement for r in day_readings]
 
-    # Include 6-hour max/min remarks ONLY if the entire 6-hour window sits inside target_date.
-    day_start_dt = datetime(
-        target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=tz
-    )
-    day_start_ts = int(day_start_dt.timestamp())
+    # Settlement counts hourly T-group / body temps of routine METAR observations, NOT METAR
+    # 6-hour max/min remarks (1xxxx/2xxxx, e.g. KDAL 2026-12-24 2353Z `10078` -> 46°F caused a
+    # false ELIMINATED on the winning 44-45°F bucket). Keep daily_max/min_settlement for HKO
+    # official daily extremes only.
     for r in day_readings:
         if r.daily_max_settlement is not None:
             max_lo_candidates.append(r.daily_max_settlement)
@@ -142,13 +141,6 @@ def build_station_daily_truth(
         if r.daily_min_settlement is not None:
             min_lo_candidates.append(r.daily_min_settlement)
             min_hi_candidates.append(r.daily_min_settlement)
-        if r.obs_ts - 6 * 3600 >= day_start_ts:
-            if r.six_hour_max_settlement is not None:
-                max_lo_candidates.append(r.six_hour_max_settlement)
-                max_hi_candidates.append(r.six_hour_max_settlement)
-            if r.six_hour_min_settlement is not None:
-                min_lo_candidates.append(r.six_hour_min_settlement)
-                min_hi_candidates.append(r.six_hour_min_settlement)
 
     max_lo = max(max_lo_candidates)
     max_hi = max(max_hi_candidates)

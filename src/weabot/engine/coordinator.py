@@ -74,7 +74,7 @@ from ..strategies.tail_harvester import (
 from .dashboard_view import DashboardViewBuilder
 from .oms import ExecutionOutcome, LiveClobGateway, OrderManagementSystem
 from .reflow import ReflowEngine
-from .risk_gate import PreTradeRiskGate
+from .risk_gate import PreTradeRiskGate, evaluate_nex_maintenance_window
 
 logger = logging.getLogger("TradingCoordinator")
 _ZERO = Decimal("0")
@@ -82,6 +82,8 @@ _GUARDIAN_BOOK_REFRESH_LEAD_SECONDS = 10.0
 _BOOK_PROACTIVE_REFRESH_AGE_SECONDS = 95.0
 _STALE_REFRESH_RETRY_COOLDOWN_SECONDS = 25.0
 _EXIT_REENTRY_COOLDOWN_SECONDS = 1800.0
+_ALLOWANCE_CHECK_INTERVAL_SECONDS = 300.0
+_ALLOWANCE_UNHEALTHY_RETRY_SECONDS = 60.0
 
 
 class TradingCoordinator:
@@ -120,6 +122,7 @@ class TradingCoordinator:
             http_factory=self.http_factory,
             on_book_tick=self._on_ws_book_tick,
             on_reconnect=self._on_ws_reconnect,
+            on_book_resync=self._on_ws_book_resync,
         )
 
         self.debounce_timer = DebounceSustainTimer(grace_seconds=8.0)
@@ -136,6 +139,7 @@ class TradingCoordinator:
             on_buy_fill=self._record_filled_buy_debit,
             should_abort_submit=self._should_abort_submit,
             wallet_cash_reader=lambda: self._live_wallet_cash_usdc,
+            wallet_pusd_reader=self._read_wallet_pusd_for_v2,
         )
 
         self.bot_running: bool = False
@@ -151,8 +155,18 @@ class TradingCoordinator:
         self._live_wallet_cash_usdc: Decimal | None = None
         self._last_rpc_wallet_cash_usdc: Decimal | None = None
         self._recent_filled_buy_debits: list[tuple[float, Decimal]] = []
+        self._live_wallet_pusd_usdc: Decimal | None = None
+        self._last_rpc_wallet_pusd_usdc: Decimal | None = None
+        self._recent_filled_pusd_buy_debits: list[tuple[float, Decimal]] = []
+        self._pusd_balance_tracked: bool = False
+        self._maint_cancel_retry_after: dict[str, float] = {}
+        self._live_wallet_usdce_usdc: Decimal | None = None
         self._live_pol_balance: Decimal = _ZERO
         self._live_remote_position_value_usdc: Decimal | None = None
+        self._allowance_health: dict[str, Any] | None = None
+        self._last_allowance_check_ts: float = 0.0
+        self._last_allowance_query_ok: bool = True
+        self._allowance_initial_logged: bool = False
         self._needs_snapshot_sync: bool = False
         self._snapshot_sync_gen: int = 0
         self._priority_tokens: list[str] = []
@@ -165,6 +179,7 @@ class TradingCoordinator:
         self._cycle_lock = asyncio.Lock()
         self._reflow_lock = asyncio.Lock()
         self._balance_lock = asyncio.Lock()
+        self._allowance_lock = asyncio.Lock()
         self._view_builder = DashboardViewBuilder(self)
 
     def _get_ai_assessment(
@@ -195,13 +210,98 @@ class TradingCoordinator:
         else:
             clear_fn(city)
 
-    def _record_filled_buy_debit(self, spent: Decimal, ts: float | None = None) -> None:
+    def _record_filled_buy_debit(
+        self, spent: Decimal, ts: float | None = None, protocol_version: str = ""
+    ) -> None:
         if spent <= _ZERO:
             return
         debit_ts = self.clock.now_ts() if ts is None else ts
         if self._live_wallet_cash_usdc is not None:
             self._live_wallet_cash_usdc = max(_ZERO, self._live_wallet_cash_usdc - spent)
         self._recent_filled_buy_debits.append((debit_ts, spent))
+        if str(protocol_version or "").strip().lower() != "v1":
+            if self._live_wallet_pusd_usdc is not None:
+                self._live_wallet_pusd_usdc = max(_ZERO, self._live_wallet_pusd_usdc - spent)
+            self._recent_filled_pusd_buy_debits.append((debit_ts, spent))
+
+    def _read_wallet_pusd_for_v2(self) -> Decimal | None:
+        if self._live_wallet_pusd_usdc is not None:
+            return self._live_wallet_pusd_usdc
+        if self._pusd_balance_tracked:
+            return None
+        return self._live_wallet_cash_usdc
+
+    def _register_persisted_protocol_versions(
+        self,
+        open_positions: list[OpenPositionView],
+        open_orders: list[dict[str, Any]],
+    ) -> None:
+        """Seed OrderSigner with persisted V1/V2 protocol versions from SQLite across restarts."""
+        for pos in open_positions:
+            pv = str(pos.protocol_version or "").strip().lower()
+            if pv in ("v1", "v2"):
+                ex_ver = 3 if pv == "v2" else 2
+                self.signer.register_token_exchange_version(pos.token_id, ex_ver)
+                if pos.counter_token_id:
+                    self.signer.register_token_exchange_version(pos.counter_token_id, ex_ver)
+        for o in open_orders:
+            pv = str(o.get("protocol_version") or "").strip().lower()
+            if pv in ("v1", "v2"):
+                ex_ver = 3 if pv == "v2" else 2
+                tok = str(o.get("token_id") or "")
+                ctok = str(o.get("counter_token_id") or "")
+                if tok:
+                    self.signer.register_token_exchange_version(tok, ex_ver)
+                if ctok:
+                    self.signer.register_token_exchange_version(ctok, ex_ver)
+
+    def _attach_protocol_metadata(
+        self,
+        intent: OrderIntent,
+        *,
+        event: WeatherEventSpec | None = None,
+        position: OpenPositionView | None = None,
+    ) -> OrderIntent:
+        """Attach explicit protocol_version/exchange_version metadata so signing & ledger never guess."""
+        meta = dict(intent.metadata or {})
+        pv = str(meta.get("protocol_version") or "").strip().lower()
+        if pv not in ("v1", "v2"):
+            ex_m = str(meta.get("exchange_version") or "").strip()
+            if ex_m == "3":
+                pv = "v2"
+            elif ex_m == "2":
+                pv = "v1"
+        if pv not in ("v1", "v2"):
+            ev = event if event is not None else self._events_by_id.get(intent.event_id)
+            if ev is not None:
+                mkt = next((m for m in ev.markets if m.market_id == intent.market_id), None)
+                cand_pv = str(
+                    (mkt.protocol_version if mkt is not None else ev.protocol_version) or ""
+                ).strip().lower()
+                if cand_pv in ("v1", "v2"):
+                    pv = cand_pv
+        if pv not in ("v1", "v2") and position is not None:
+            pos_pv = str(position.protocol_version or "").strip().lower()
+            if pos_pv in ("v1", "v2"):
+                pv = pos_pv
+        if pv not in ("v1", "v2"):
+            cached_ex = self.signer._token_exchange_version.get(str(intent.token_id))
+            if cached_ex == 3:
+                pv = "v2"
+            elif cached_ex == 2:
+                pv = "v1"
+        if pv not in ("v1", "v2"):
+            return intent
+
+        ex_ver = 3 if pv == "v2" else 2
+        self.signer.register_token_exchange_version(intent.token_id, ex_ver)
+        if intent.counter_token_id:
+            self.signer.register_token_exchange_version(intent.counter_token_id, ex_ver)
+        if meta.get("protocol_version") == pv and meta.get("exchange_version") == str(ex_ver):
+            return intent
+        meta["protocol_version"] = pv
+        meta["exchange_version"] = str(ex_ver)
+        return replace(intent, metadata=meta)
 
     def _log_throttled_warning(
         self,
@@ -283,6 +383,43 @@ class TradingCoordinator:
                 name="ws_reconnect_hydrate",
             )
 
+    async def _fallback_rest_resync_book(self, token_id: str, *, delay_seconds: float = 1.5) -> None:
+        """Give WS resubscribe first shot at authoritative (epoch, seq) book; fall back to REST if still dirty."""
+        if delay_seconds > 0.0:
+            await asyncio.sleep(delay_seconds)
+        book = self.book_hub.get(token_id)
+        if book is not None and book.has_snapshot and not book.needs_resync:
+            return
+        await self._force_refresh_single_book(token_id)
+
+    def _on_ws_book_resync(self, token_id: str, reason: str) -> None:
+        """Clear fast-reaction history & schedule REST fallback if WS resubscribe does not heal book."""
+        clear_fn = getattr(self.fast_engine, "clear_token_history", None)
+        if callable(clear_fn):
+            clear_fn(token_id)
+            counter = self.book_hub.counter_token(token_id)
+            if counter:
+                clear_fn(counter)
+        if reason in ("GAP", "EPOCH_CHANGED"):
+            self._log_throttled_warning(
+                ("ws_book_resync", token_id, reason),
+                self.clock.now_ts(),
+                f"[盘口同步] token {token_id[:10]}... 检测到 NEX {reason}，已清空脏盘口并触发重同步",
+                interval_sec=30.0,
+            )
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        ws_active_sub = (
+            self.clob_ws.status == "CONNECTED" and token_id in self.clob_ws.subscribed_tokens
+        )
+        delay = 1.5 if ws_active_sub else 0.0
+        self._spawn_bg_task(
+            self._fallback_rest_resync_book(token_id, delay_seconds=delay),
+            name=f"ws_resync_book:{token_id[:12]}",
+        )
+
     def _effective_tick_size(self, token_id: str, fallback: Decimal) -> Decimal:
         live_tick = self.book_hub.get_tick_size(token_id)
         if live_tick is not None and live_tick > _ZERO:
@@ -319,26 +456,60 @@ class TradingCoordinator:
         allow_multi_same_side: bool,
         allow_existing_position_topup: bool = False,
         fee_schedule: FeeSchedule | None = None,
+        event: WeatherEventSpec | None = None,
+        position: OpenPositionView | None = None,
     ) -> ExecutionOutcome:
-        """Submit order via OMS and immediately deduct FILLED BUY spend from in-memory cash guard."""
+        """Submit order via OMS, enforcing strict pUSD collateral on V2 BUYs and syncing cash guard."""
+        enriched_intent = self._attach_protocol_metadata(intent, event=event, position=position)
+        eff_risk = risk
+        if getattr(risk, "adjusted_intent", None) is not None:
+            adj = self._attach_protocol_metadata(
+                risk.adjusted_intent, event=event, position=position
+            )
+            if adj is not risk.adjusted_intent:
+                eff_risk = replace(risk, adjusted_intent=adj)
+
+        eff_meta = (
+            eff_risk.adjusted_intent.metadata
+            if getattr(eff_risk, "adjusted_intent", None) is not None
+            else enriched_intent.metadata
+        )
+        is_v2_buy = enriched_intent.side == "BUY" and (
+            str(eff_meta.get("protocol_version") or "").lower() == "v2"
+            or str(eff_meta.get("exchange_version") or "") == "3"
+        )
+        submit_params = inspect.signature(self.oms.submit_intent).parameters
         submit_kwargs: dict[str, Any] = {
-            "intent": intent,
-            "risk": risk,
+            "intent": enriched_intent,
+            "risk": eff_risk,
             "allow_multi_same_side": allow_multi_same_side,
             "allow_existing_position_topup": allow_existing_position_topup,
             "fee_schedule": fee_schedule,
             "wallet_cash_usdc": self._live_wallet_cash_usdc,
         }
-        if "wallet_cash_reader" in inspect.signature(self.oms.submit_intent).parameters:
+        if "wallet_cash_reader" in submit_params:
             submit_kwargs["wallet_cash_reader"] = lambda: self._live_wallet_cash_usdc
+        if is_v2_buy:
+            if "wallet_pusd_usdc" in submit_params:
+                submit_kwargs["wallet_pusd_usdc"] = self._read_wallet_pusd_for_v2()
+                if "wallet_pusd_reader" in submit_params:
+                    submit_kwargs["wallet_pusd_reader"] = self._read_wallet_pusd_for_v2
+            elif self._live_wallet_pusd_usdc is not None or self._pusd_balance_tracked:
+                submit_kwargs["wallet_cash_usdc"] = self._read_wallet_pusd_for_v2()
+                if "wallet_cash_reader" in submit_params:
+                    submit_kwargs["wallet_cash_reader"] = self._read_wallet_pusd_for_v2
         outcome = await self.oms.submit_intent(**submit_kwargs)
         if (
-            intent.side == "BUY"
+            enriched_intent.side == "BUY"
             and outcome.state == "FILLED"
             and self._live_wallet_cash_usdc is not None
             and getattr(self.oms, "_on_buy_fill", None) is None
         ):
-            spent = risk.adjusted_intent.amount_usdc if risk.adjusted_intent is not None else intent.amount_usdc
+            spent = (
+                eff_risk.adjusted_intent.amount_usdc
+                if getattr(eff_risk, "adjusted_intent", None) is not None
+                else enriched_intent.amount_usdc
+            )
             if outcome.order_id:
                 ord_row = await self.ledger.get_order(outcome.order_id)
                 if ord_row is not None:
@@ -348,7 +519,11 @@ class TradingCoordinator:
                     actual_fee = Decimal(str(ord_row["fee_usdc"]))
                     if actual_gross + actual_fee > _ZERO:
                         spent = actual_gross + actual_fee
-            self._record_filled_buy_debit(spent, self.clock.now_ts())
+            self._record_filled_buy_debit(
+                spent,
+                self.clock.now_ts(),
+                protocol_version=str(eff_meta.get("protocol_version") or ""),
+            )
         return outcome
 
     async def _execute_fast_intent(self, intent: OrderIntent) -> None:
@@ -371,6 +546,7 @@ class TradingCoordinator:
                 emergency_halted=self.emergency_halted,
                 ai_assessment=ai_assess,
                 is_manual=False,
+                now_ts=now_ts,
             )
             if not risk.approved:
                 get_log_ring_buffer().add_event(
@@ -384,6 +560,7 @@ class TradingCoordinator:
                 risk=risk,
                 allow_multi_same_side=settings.allow_multi_strategy_same_side,
                 fee_schedule=self._fee_map.get(intent.market_id),
+                event=ev,
             )
             accepted = outcome.accepted
             lvl = "INFO" if outcome.accepted else "WARNING"
@@ -408,6 +585,12 @@ class TradingCoordinator:
             closed_dust = await self.ledger.close_dust_positions(now_ts=self.clock.now_ts())
             if closed_dust > 0:
                 logger.info(f"[Startup] 自动归档 {closed_dust} 笔不可卖出粉尘残仓 (<0.01 shares)")
+            startup_positions = await self.ledger.list_open_positions()
+            startup_orders = await self.ledger.list_orders(
+                states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
+                limit=1000,
+            )
+            self._register_persisted_protocol_versions(startup_positions, startup_orders)
         except LedgerCorruptionError as e:
             self.emergency_halted = True
             self.emergency_reason = str(e)
@@ -434,6 +617,11 @@ class TradingCoordinator:
 
         self._started = True
         await self.clob_ws.start()
+        if self.signer.is_ready:
+            self._spawn_bg_task(
+                self.refresh_allowance_health(force=True),
+                name="startup_allowance_check",
+            )
         self._tasks = [
             asyncio.create_task(self._catalog_loop()),
             asyncio.create_task(self._weather_loop()),
@@ -789,7 +977,7 @@ class TradingCoordinator:
             open_positions = await self.ledger.list_open_positions()
             open_orders = await self.ledger.list_orders(
                 states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
-                limit=100,
+                limit=1000,
             )
         protected_event_ids: set[str] = {
             p.event_id for p in open_positions if p.event_id
@@ -797,10 +985,23 @@ class TradingCoordinator:
             str(o["event_id"]) for o in open_orders if o.get("event_id")
         }
 
+        prev_events_snap = list(self._events)
         prev_events_by_id = dict(self._events_by_id)
         raw_events = await self.gamma.fetch_events()
-        events: list[WeatherEventSpec] = []
         now_ts = self.clock.now_ts()
+        gamma_all_ok = getattr(self.gamma, "last_fetch_all_ok", True) is not False
+        gamma_any_ok = getattr(self.gamma, "last_fetch_ok", True) is not False
+        if not raw_events and prev_events_by_id and (not gamma_any_ok or not gamma_all_ok):
+            self._log_throttled_warning(
+                ("gamma_all_failed", "catalog", "retain"),
+                now_ts,
+                f"[Catalog] Gamma API {'全端点' if not gamma_any_ok else '部分端点'}拉取失败且无新事件，保留现有 {len(self._events)} 个盘口事件缓存与 WS 订阅等待恢复",
+                interval_sec=60.0,
+                also_log=True,
+            )
+            return
+
+        events: list[WeatherEventSpec] = []
         for ev in raw_events:
             if ev.verification.station is None and ev.verification.extracted_icao:
                 ev = await self._resolve_dynamic_station(ev)
@@ -813,6 +1014,30 @@ class TradingCoordinator:
                 if day_diff > 1 or (day_diff == 1 and local_dt.hour >= 12):
                     continue
             events.append(ev)
+
+        if not gamma_all_ok and prev_events_snap:
+            fetched_ids = {e.event_id for e in events}
+            merged_count = 0
+            for prev_ev in prev_events_snap:
+                if prev_ev.event_id in fetched_ids:
+                    continue
+                if prev_ev.event_id not in protected_event_ids and prev_ev.verification.station is not None:
+                    tz = ZoneInfo(prev_ev.verification.station.tz_name)
+                    local_dt = datetime.fromtimestamp(now_ts, tz=tz)
+                    day_diff = (local_dt.date() - prev_ev.target_date).days
+                    if day_diff > 1 or (day_diff == 1 and local_dt.hour >= 12):
+                        continue
+                events.append(prev_ev)
+                fetched_ids.add(prev_ev.event_id)
+                merged_count += 1
+            if merged_count > 0:
+                self._log_throttled_warning(
+                    ("gamma_partial_failed", "catalog", "retain"),
+                    now_ts,
+                    f"[Catalog] Gamma API 部分端点拉取失败，已合并保留 {merged_count} 个未过期缓存盘口事件",
+                    interval_sec=60.0,
+                    also_log=True,
+                )
 
         events_by_id: dict[str, WeatherEventSpec] = {e.event_id: e for e in events}
         for ev_id in protected_event_ids:
@@ -859,6 +1084,24 @@ class TradingCoordinator:
                 )
                 if c_tok:
                     active_tokens.add(c_tok)
+        self._register_persisted_protocol_versions(open_positions, open_orders)
+        market_proto_map = {
+            m.market_id: m.protocol_version
+            for ev in events_by_id.values()
+            for m in ev.markets
+            if m.protocol_version in ("v1", "v2")
+        }
+        if self.ledger.is_initialized and market_proto_map:
+            backfill_fn = getattr(self.ledger, "backfill_protocol_versions", None)
+            if callable(backfill_fn):
+                backfilled = await backfill_fn(market_proto_map)
+                if backfilled > 0:
+                    open_positions = await self.ledger.list_open_positions()
+                    open_orders = await self.ledger.list_orders(
+                        states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
+                        limit=1000,
+                    )
+                    self._register_persisted_protocol_versions(open_positions, open_orders)
         self._fee_map = fee_map
 
         for prune_target in (
@@ -907,7 +1150,7 @@ class TradingCoordinator:
                 continue
             seen.add(tok)
             book = self.book_hub.get_or_create(tok)
-            if force_all or not book.has_snapshot:
+            if force_all or not book.has_snapshot or book.needs_resync:
                 sync_targets.add(tok)
                 targets.append(tok)
             elif (
@@ -928,12 +1171,45 @@ class TradingCoordinator:
 
         async def _pull(tok: str) -> bool:
             async with sem:
+                book_before = self.book_hub.get(tok)
+                pre_dirty = (
+                    (book_before is None)
+                    or (not book_before.has_snapshot)
+                    or book_before.needs_resync
+                )
+                pre_epoch = book_before.epoch if book_before is not None else None
+                pre_seq = book_before.seq if book_before is not None else None
+                pre_updated_ts = book_before.updated_ts if book_before is not None else 0.0
                 snap = await self.clob.get_orderbook(tok)
                 if snap is None:
                     return False
-                self.book_hub.get_or_create(tok).apply_snapshot(
-                    snap[0], snap[1], self.clock.now_ts()
+                meta = self._get_clob_book_meta(tok)
+                cur_ts = self.clock.now_ts()
+                book = self.book_hub.get_or_create(tok)
+                # Do not let an in-flight unsequenced REST response clobber a live WS (epoch, seq)
+                # snapshot that arrived while the HTTP request was in flight.
+                ws_arrived_inflight = (
+                    meta.get("epoch") is None
+                    and meta.get("seq") is None
+                    and book.has_snapshot
+                    and not book.needs_resync
+                    and book.epoch is not None
+                    and (
+                        pre_dirty
+                        or book.epoch != pre_epoch
+                        or book.seq != pre_seq
+                        or book.updated_ts > pre_updated_ts
+                    )
                 )
+                if not ws_arrived_inflight:
+                    book.apply_snapshot(
+                        snap[0],
+                        snap[1],
+                        cur_ts,
+                        epoch=meta.get("epoch"),
+                        seq=meta.get("seq"),
+                        server_ts_ms=meta.get("server_ts_ms"),
+                    )
                 self._stale_refresh_last_attempt_ts.pop(tok, None)
                 get_tick_fn = getattr(self.clob, "get_book_tick_size", None)
                 if callable(get_tick_fn):
@@ -977,16 +1253,70 @@ class TradingCoordinator:
                 f"[BookHydrate] {stale_failed}/{len(targets) - len(sync_targets)} aging orderbook refresh(es) failed; will retry after cooldown"
             )
 
-    async def _force_refresh_single_book(self, token_id: str) -> None:
-        now_ts = self.clock.now_ts()
+    def _get_clob_book_meta(self, token_id: str) -> dict[str, Any]:
+        get_meta_fn = getattr(self.clob, "get_book_meta", None)
+        if callable(get_meta_fn):
+            meta = get_meta_fn(token_id)
+            if isinstance(meta, dict):
+                return meta
+        return {}
+
+    async def _refresh_one_token_book(self, token_id: str) -> None:
+        book_before = self.book_hub.get(token_id)
+        pre_dirty = (
+            (book_before is None)
+            or (not book_before.has_snapshot)
+            or book_before.needs_resync
+        )
+        pre_epoch = book_before.epoch if book_before is not None else None
+        pre_seq = book_before.seq if book_before is not None else None
+        pre_updated_ts = book_before.updated_ts if book_before is not None else 0.0
         snap = await self.clob.get_orderbook(token_id)
         if snap is not None:
-            self.book_hub.get_or_create(token_id).apply_snapshot(snap[0], snap[1], now_ts)
+            meta = self._get_clob_book_meta(token_id)
+            cur_ts = self.clock.now_ts()
+            book = self.book_hub.get_or_create(token_id)
+            # Do not let an in-flight unsequenced REST response clobber a live WS (epoch, seq)
+            # snapshot that arrived while the HTTP request was in flight.
+            ws_arrived_inflight = (
+                meta.get("epoch") is None
+                and meta.get("seq") is None
+                and book.has_snapshot
+                and not book.needs_resync
+                and book.epoch is not None
+                and (
+                    pre_dirty
+                    or book.epoch != pre_epoch
+                    or book.seq != pre_seq
+                    or book.updated_ts > pre_updated_ts
+                )
+            )
+            if not ws_arrived_inflight:
+                book.apply_snapshot(
+                    snap[0],
+                    snap[1],
+                    cur_ts,
+                    epoch=meta.get("epoch"),
+                    seq=meta.get("seq"),
+                    server_ts_ms=meta.get("server_ts_ms"),
+                )
             get_tick_fn = getattr(self.clob, "get_book_tick_size", None)
             if callable(get_tick_fn):
                 tick = get_tick_fn(token_id)
                 if tick is not None and tick > _ZERO:
                     self.book_hub.set_tick_size(token_id, tick)
+
+    async def _force_refresh_single_book(self, token_id: str) -> None:
+        counter_id = self.book_hub.counter_token(token_id)
+        if counter_id and counter_id != token_id:
+            c_book = self.book_hub.get(counter_id)
+            if c_book is None or not c_book.has_snapshot or c_book.needs_resync:
+                await asyncio.gather(
+                    self._refresh_one_token_book(token_id),
+                    self._refresh_one_token_book(counter_id),
+                )
+                return
+        await self._refresh_one_token_book(token_id)
 
     async def _refresh_stale_guardian_books(
         self,
@@ -1125,40 +1455,37 @@ class TradingCoordinator:
     ) -> None:
         """Active limit_maker management: live pre-deadline invalidation cancel & expiry reprice."""
         active_orders = await self.ledger.list_orders(
-            states=("LIVE_OPEN", "PARTIALLY_FILLED"), limit=100
+            states=("LIVE_OPEN", "LIVE_DELAYED", "PARTIALLY_FILLED"), limit=1000
         )
+        active_order_ids = {str(o.get("order_id") or "") for o in active_orders}
+        self._maint_cancel_retry_after = {
+            oid: retry_ts
+            for oid, retry_ts in self._maint_cancel_retry_after.items()
+            if oid in active_order_ids
+        }
         timer = self._active_timer(settings)
 
         for ord_row in active_orders:
             if ord_row.get("order_kind") not in ("LIMIT_GTC", "LIMIT_GTD"):
+                continue
+            if ord_row.get("state") == "LIVE_DELAYED" and not ord_row.get("clob_order_id"):
                 continue
 
             order_id = ord_row["order_id"]
             fs = self._fee_map.get(ord_row["market_id"], FeeSchedule())
             strat = strategies_by_id.get(ord_row["strategy_id"])
             deadline = float(ord_row.get("local_deadline_ts") or 0.0)
+            is_buy_limit = ord_row.get("side") == "BUY"
             is_maker_buy = (
-                ord_row.get("side") == "BUY"
+                is_buy_limit
                 and (
                     ord_row.get("strategy_type") == "tail_limit_maker"
                     or (strat is not None and strat.strategy_type == "tail_limit_maker")
                 )
             )
 
-            # Fallback local GTD deadline cancellation for non-maker strategies or limit SELLs
-            if not is_maker_buy:
-                if deadline > 0 and now_ts >= deadline:
-                    await self.oms.cancel_order(
-                        order_id=order_id,
-                        reason="本地 GTD 挂单超时兜底撤单",
-                        fee_schedule=fs,
-                    )
-                continue
-
-            token_id = ord_row["token_id"]
-
-            # 0a. Bot paused or emergency halted -> cancel resting maker BUY orders immediately
-            if not self.bot_running or self.emergency_halted:
+            # 0a. Bot paused or emergency halted -> cancel ALL resting limit BUY orders immediately
+            if is_buy_limit and (not self.bot_running or self.emergency_halted):
                 reason = (
                     "紧急熔断激活，自动撤销在途限价买单"
                     if self.emergency_halted
@@ -1176,6 +1503,40 @@ class TradingCoordinator:
                         city=ord_row["city"],
                     )
                 continue
+
+            # 0a-2. NEX daily maintenance window guard -> cancel ALL resting limit BUY orders before/during maintenance
+            if is_buy_limit:
+                in_maint, maint_reason = evaluate_nex_maintenance_window(now_ts, settings)
+                if in_maint:
+                    if now_ts < self._maint_cancel_retry_after.get(order_id, 0.0):
+                        continue
+                    ok = await self.oms.cancel_order(
+                        order_id=order_id,
+                        reason=f"{maint_reason}，自动撤销在途限价买单",
+                        fee_schedule=fs,
+                    )
+                    if ok:
+                        self._maint_cancel_retry_after.pop(order_id, None)
+                        get_log_ring_buffer().add_event(
+                            "WARNING",
+                            f"[维护保护] {ord_row['city']} {ord_row['bucket_label']} {maint_reason}，已自动撤单",
+                            city=ord_row["city"],
+                        )
+                    else:
+                        self._maint_cancel_retry_after[order_id] = now_ts + 20.0
+                    continue
+
+            # Fallback local GTD deadline cancellation for non-maker strategies or limit SELLs
+            if not is_maker_buy:
+                if deadline > 0 and now_ts >= deadline:
+                    await self.oms.cancel_order(
+                        order_id=order_id,
+                        reason="本地 GTD 挂单超时兜底撤单",
+                        fee_schedule=fs,
+                    )
+                continue
+
+            token_id = ord_row["token_id"]
 
             # 0b. Strategy deleted or disabled -> cancel resting maker BUY orders immediately
             if strat is None or not strat.enabled:
@@ -1602,6 +1963,7 @@ class TradingCoordinator:
                                 emergency_halted=self.emergency_halted,
                                 ai_assessment=ai_assess,
                                 is_manual=False,
+                                now_ts=now_ts,
                             )
                             if risk.approved:
                                 out = await self._submit_intent_and_sync_cash(
@@ -1610,6 +1972,7 @@ class TradingCoordinator:
                                     allow_multi_same_side=settings.allow_multi_strategy_same_side,
                                     allow_existing_position_topup=(fil_sh > _ZERO),
                                     fee_schedule=fs,
+                                    event=ev,
                                 )
                                 if out.accepted:
                                     timer.clear(timer_key)
@@ -1630,15 +1993,111 @@ class TradingCoordinator:
                 )
                 timer.set_cooldown(timer_key, now_ts=now_ts, seconds=30.0 if cancelled else 60.0)
 
-    async def refresh_account_balances(self) -> dict[str, bool]:
-        """Refresh on-chain collateral (pUSD/USDC/POL) and Polymarket Data API v2 position value."""
+    async def refresh_allowance_health(self, *, force: bool = False) -> dict[str, Any] | None:
+        """Read-only startup/periodic check for ExchangeV3 max pUSD & V2 PositionManager approvals."""
+        async with self._allowance_lock:
+            if not self.signer.is_ready:
+                self._allowance_health = None
+                self._last_allowance_check_ts = 0.0
+                return None
+
+            now_ts = self.clock.now_ts()
+            prev = self._allowance_health
+            interval = (
+                _ALLOWANCE_CHECK_INTERVAL_SECONDS
+                if (self._last_allowance_query_ok and prev is not None and prev.get("healthy"))
+                else _ALLOWANCE_UNHEALTHY_RETRY_SECONDS
+            )
+            if not force and prev is not None and (now_ts - self._last_allowance_check_ts) < interval:
+                return prev
+
+            check_fn = getattr(self.clob, "get_v2_allowance_health", None)
+            if not callable(check_fn):
+                return prev
+
+            try:
+                res = await check_fn()
+            except Exception as exc:
+                self._last_allowance_query_ok = False
+                self._last_allowance_check_ts = now_ts
+                self._log_throttled_warning(
+                    ("v2_allowance_rpc_failed", "exchange_v3", "rpc"),
+                    now_ts,
+                    f"[V2授权体检] 链上授权状态查询异常 ({exc})，稍后自动重试",
+                    interval_sec=300.0,
+                    also_log=True,
+                )
+                return prev
+
+            if not isinstance(res, dict):
+                self._last_allowance_query_ok = False
+                self._last_allowance_check_ts = now_ts
+                self._log_throttled_warning(
+                    ("v2_allowance_rpc_failed", "exchange_v3", "rpc"),
+                    now_ts,
+                    "[V2授权体检] 链上授权状态返回格式异常，稍后自动重试",
+                    interval_sec=300.0,
+                    also_log=True,
+                )
+                return prev
+
+            res_with_ts = {**res, "checked_ts": now_ts}
+            self._last_allowance_check_ts = now_ts
+            if not res_with_ts.get("query_success"):
+                self._last_allowance_query_ok = False
+                self._log_throttled_warning(
+                    ("v2_allowance_rpc_failed", "exchange_v3", "rpc"),
+                    now_ts,
+                    "[V2授权体检] 链上授权状态查询失败 (Polygon RPC 不可用)，稍后自动重试",
+                    interval_sec=300.0,
+                    also_log=True,
+                )
+                # Preserve previously confirmed status across transient RPC blips so active alerts never flap off
+                if prev is not None and prev.get("query_success"):
+                    return prev
+                self._allowance_health = res_with_ts
+                return res_with_ts
+
+            self._last_allowance_query_ok = True
+            self._allowance_health = res_with_ts
+
+            was_unhealthy = prev is not None and prev.get("query_success") and not prev.get("healthy")
+            if res_with_ts.get("healthy"):
+                if not self._allowance_initial_logged or was_unhealthy:
+                    self._allowance_initial_logged = True
+                    msg = (
+                        "[V2授权体检] ExchangeV3 授权正常: "
+                        "pUSD=MAX (uint256.max), PositionManager setApprovalForAll=True"
+                    )
+                    logger.info(msg)
+                    get_log_ring_buffer().add_event("INFO", msg, logger_name="Allowance")
+            else:
+                self._allowance_initial_logged = True
+                issues = "; ".join(str(x) for x in (res_with_ts.get("issues") or []))
+                self._log_throttled_warning(
+                    ("v2_allowance_unhealthy", "exchange_v3", issues),
+                    now_ts,
+                    f"[V2授权告警] {issues}",
+                    interval_sec=300.0,
+                    also_log=True,
+                )
+            return res_with_ts
+
+    async def refresh_account_balances(self, *, force_allowance: bool = False) -> dict[str, bool]:
+        """Refresh on-chain collateral (pUSD/USDC/POL), V2 allowance health, and Data API v2 position value."""
         async with self._balance_lock:
             if not self.signer.is_ready:
                 self._live_wallet_cash_usdc = None
                 self._last_rpc_wallet_cash_usdc = None
                 self._recent_filled_buy_debits.clear()
+                self._live_wallet_pusd_usdc = None
+                self._last_rpc_wallet_pusd_usdc = None
+                self._recent_filled_pusd_buy_debits.clear()
+                self._pusd_balance_tracked = False
+                self._live_wallet_usdce_usdc = None
                 self._live_pol_balance = _ZERO
                 self._live_remote_position_value_usdc = None
+                self._allowance_health = None
                 return {"balance_ok": False, "position_value_ok": False}
 
             rpc_start_ts = self.clock.now_ts()
@@ -1650,6 +2109,21 @@ class TradingCoordinator:
             balance_ok = False
             if isinstance(bal_res, dict) and bal_res.get("query_success"):
                 now_ts = self.clock.now_ts()
+                pusd_bal = bal_res.get("pusd")
+                usdce_bal = bal_res.get("usdc_e")
+                if (
+                    isinstance(pusd_bal, Decimal)
+                    and isinstance(usdce_bal, Decimal)
+                    and usdce_bal > _ZERO
+                    and pusd_bal < Decimal("5")
+                ):
+                    self._log_throttled_warning(
+                        ("pusd_low_usdce_present", "wallet", "collateral"),
+                        now_ts,
+                        f"[V2抵押品提示] 钱包当前 pUSD=${pusd_bal:.2f}、USDC.e=${usdce_bal:.2f}；Protocol V2 天气盘仅接受 pUSD 结算，请确认已兑换为 pUSD",
+                        interval_sec=600.0,
+                        also_log=True,
+                    )
                 raw_collateral = bal_res.get("usdc_collateral")
                 rpc_cash = raw_collateral if raw_collateral is not None else bal_res["usdc_total"]
                 # Drop debits older than 120s (protects against Polygon Relayer settlement lag >35s while FIFO drop clears confirmed fills immediately)
@@ -1681,16 +2155,53 @@ class TradingCoordinator:
                 self._last_rpc_wallet_cash_usdc = rpc_cash
                 pending_debits = sum((amt for _, amt in self._recent_filled_buy_debits), _ZERO)
                 self._live_wallet_cash_usdc = max(_ZERO, rpc_cash - pending_debits)
+                if isinstance(pusd_bal, Decimal):
+                    self._pusd_balance_tracked = True
+                    self._recent_filled_pusd_buy_debits = [
+                        (ts, amt)
+                        for ts, amt in self._recent_filled_pusd_buy_debits
+                        if (now_ts - ts) <= 120.0
+                    ]
+                    if (
+                        self._last_rpc_wallet_pusd_usdc is not None
+                        and pusd_bal < self._last_rpc_wallet_pusd_usdc
+                        and self._recent_filled_pusd_buy_debits
+                    ):
+                        confirmed_p_drop = self._last_rpc_wallet_pusd_usdc - pusd_bal
+                        rem_p: list[tuple[float, Decimal]] = []
+                        for ts, amt in self._recent_filled_pusd_buy_debits:
+                            if ts > rpc_start_ts:
+                                rem_p.append((ts, amt))
+                                continue
+                            if confirmed_p_drop >= amt:
+                                confirmed_p_drop -= amt
+                            elif confirmed_p_drop > _ZERO:
+                                rem_p.append((ts, amt - confirmed_p_drop))
+                                confirmed_p_drop = _ZERO
+                            else:
+                                rem_p.append((ts, amt))
+                        self._recent_filled_pusd_buy_debits = rem_p
+                    self._last_rpc_wallet_pusd_usdc = pusd_bal
+                    pending_p_debits = sum(
+                        (amt for _, amt in self._recent_filled_pusd_buy_debits), _ZERO
+                    )
+                    self._live_wallet_pusd_usdc = max(_ZERO, pusd_bal - pending_p_debits)
+                else:
+                    self._live_wallet_pusd_usdc = self._live_wallet_cash_usdc
+                self._live_wallet_usdce_usdc = usdce_bal if isinstance(usdce_bal, Decimal) else None
                 self._live_pol_balance = bal_res["pol"]
                 balance_ok = True
             else:
                 self._live_wallet_cash_usdc = None
+                self._live_wallet_pusd_usdc = None
+                self._live_wallet_usdce_usdc = None
 
             position_value_ok = False
             if isinstance(pos_res, dict) and pos_res.get("query_success"):
                 self._live_remote_position_value_usdc = pos_res["position_value_usdc"]
                 position_value_ok = True
 
+            await self.refresh_allowance_health(force=force_allowance)
             return {"balance_ok": balance_ok, "position_value_ok": position_value_ok}
 
     async def run_strategy_cycle(self) -> list[ExecutionOutcome]:
@@ -1744,7 +2255,7 @@ class TradingCoordinator:
         open_positions = await self.ledger.list_open_positions()
         active_orders_for_ws = await self.ledger.list_orders(
             states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
-            limit=100,
+            limit=1000,
         )
         priority_tokens = self._compute_priority_ws_tokens(
             open_positions=open_positions,
@@ -1954,6 +2465,7 @@ class TradingCoordinator:
         self._candidates = candidates
         timer.prune_stale(now_ts)
 
+        open_pos_by_id = {p.position_id: p for p in open_positions}
         outcomes: list[ExecutionOutcome] = []
         for intent, ev, truth, timer_key in intents:
             live_tick = self.book_hub.get_tick_size(intent.token_id)
@@ -1975,6 +2487,7 @@ class TradingCoordinator:
                 emergency_halted=self.emergency_halted,
                 ai_assessment=ai_assess,
                 is_manual=False,
+                now_ts=now_ts,
             )
             if not risk.approved:
                 reason_display = (
@@ -1994,6 +2507,8 @@ class TradingCoordinator:
                 risk=risk,
                 allow_multi_same_side=settings.allow_multi_strategy_same_side,
                 fee_schedule=fee_map.get(intent.market_id),
+                event=ev,
+                position=open_pos_by_id.get(intent.position_id or ""),
             )
             outcomes.append(outcome)
             if outcome.accepted:
@@ -2039,11 +2554,21 @@ class TradingCoordinator:
         if self.emergency_halted:
             return [], "紧急熔断已激活，无法执行资金回流"
         positions = await self.ledger.list_open_positions()
+        has_v2 = any(e.protocol_version == "v2" for e in self._events_by_id.values()) or any(
+            str(p.protocol_version or "").lower() == "v2" for p in positions
+        )
+        reflow_cash = self._live_wallet_cash_usdc
+        if has_v2 and self._live_wallet_pusd_usdc is not None:
+            reflow_cash = (
+                min(reflow_cash, self._live_wallet_pusd_usdc)
+                if reflow_cash is not None
+                else self._live_wallet_pusd_usdc
+            )
         intents, summary = await self.reflow_engine.check_and_build_intents(
             positions=positions,
             events_by_id=self._events_by_id,
             settings=settings,
-            wallet_cash_usdc=self._live_wallet_cash_usdc,
+            wallet_cash_usdc=reflow_cash,
             now_ts=now_ts,
             force=force,
             force_refresh_book=self._force_refresh_single_book,
@@ -2060,17 +2585,20 @@ class TradingCoordinator:
                 bot_running=self.bot_running,
                 emergency_halted=self.emergency_halted,
                 is_manual=force,
+                now_ts=now_ts,
             )
             if not risk.approved:
                 continue
+            pos = pos_by_id.get(intent.position_id or "")
             out = await self._submit_intent_and_sync_cash(
                 intent=intent,
                 risk=risk,
                 allow_multi_same_side=False,
                 fee_schedule=self._fee_map.get(intent.market_id),
+                event=ev,
+                position=pos,
             )
             outcomes.append(out)
-            pos = pos_by_id.get(intent.position_id or "")
             if out.state in ("FILLED", "PARTIALLY_FILLED") and pos is not None:
                 recorded = False
                 if out.order_id:
@@ -2186,6 +2714,7 @@ class TradingCoordinator:
             bot_running=self.bot_running,
             emergency_halted=self.emergency_halted,
             is_manual=True,
+            now_ts=now_ts,
         )
         if self.signer.is_ready and self._live_wallet_cash_usdc is None:
             await self.refresh_account_balances()
@@ -2195,6 +2724,7 @@ class TradingCoordinator:
             risk=risk,
             allow_multi_same_side=True,
             fee_schedule=market.fee_schedule,
+            event=ev,
         )
         get_log_ring_buffer().add_event(
             "INFO" if outcome_res.accepted else "WARNING",
@@ -2268,12 +2798,15 @@ class TradingCoordinator:
             bot_running=self.bot_running,
             emergency_halted=self.emergency_halted,
             is_manual=True,
+            now_ts=now_ts,
         )
         out = await self._submit_intent_and_sync_cash(
             intent=intent,
             risk=risk,
             allow_multi_same_side=False,
             fee_schedule=self._fee_map.get(pos.market_id),
+            event=ev,
+            position=pos,
         )
         if out.accepted or out.state == "PARTIALLY_FILLED":
             self._apply_exit_cooldown(pos.token_id, now_ts=now_ts)

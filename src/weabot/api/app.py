@@ -317,7 +317,7 @@ def create_app(
     @app.get("/api/dashboard", dependencies=[Depends(_auth_dep)])
     async def get_dashboard(refresh: bool = False) -> dict[str, Any]:
         if refresh:
-            await coordinator.refresh_account_balances()
+            await coordinator.refresh_account_balances(force_allowance=True)
         return await coordinator.get_dashboard_snapshot()
 
     @app.post("/api/bot/start", dependencies=[Depends(_auth_dep)])

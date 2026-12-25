@@ -26,8 +26,10 @@ from ..domain.weather_risk import (
     resolve_station_peak_hour,
 )
 from ..logging_utils import get_log_ring_buffer
+from ..persistence.ledger import is_v2_protocol_row
 from ..strategies.models import StrategyConfig
 from ..strategies.tail_harvester import CandidateEvaluation
+from .risk_gate import evaluate_nex_maintenance_window
 
 if TYPE_CHECKING:
     from .coordinator import TradingCoordinator
@@ -211,7 +213,7 @@ class DashboardViewBuilder:
         positions = await c.ledger.list_positions(limit=100)
         open_orders = await c.ledger.list_orders(
             states=("SIGNED_PENDING", "LIVE_OPEN", "LIVE_DELAYED", "RECONCILING", "PARTIALLY_FILLED"),
-            limit=100,
+            limit=1000,
         )
         all_orders = await c.ledger.list_orders(limit=150)
         fills = await c.ledger.list_fills(limit=100)
@@ -251,6 +253,23 @@ class DashboardViewBuilder:
 
         tradable_count = sum(1 for e in c._events if e.is_tradable)
         observe_count = len(c._events) - tradable_count
+        in_maint, maint_reason = evaluate_nex_maintenance_window(now_ts, settings)
+        pusd_bal = getattr(c, "_live_wallet_pusd_usdc", None)
+        usdce_bal = getattr(c, "_live_wallet_usdce_usdc", None)
+        v2_reserved = sum(
+            (
+                Decimal(str(o["reserved_usdc"]))
+                for o in open_orders
+                if o.get("side") == "BUY"
+                and is_v2_protocol_row(
+                    o.get("protocol_version"),
+                    o.get("token_id"),
+                    o.get("counter_token_id"),
+                )
+            ),
+            _ZERO,
+        )
+        available_pusd = max(_ZERO, pusd_bal - v2_reserved) if pusd_bal is not None else None
 
         return {
             "ts": now_ts,
@@ -262,8 +281,20 @@ class DashboardViewBuilder:
             "clob_ws_status": c.clob_ws.status,
             "clob_ws_subscribed_tokens": c.clob_ws.subscribed_count,
             "clob_ws_messages": c.clob_ws.message_count,
+            "clob_ws_seq_gaps": getattr(c.clob_ws, "seq_gap_count", 0),
+            "clob_ws_epoch_changes": getattr(c.clob_ws, "epoch_change_count", 0),
+            "allowance_health": getattr(c, "_allowance_health", None),
+            "nex_maintenance_active": in_maint,
+            "nex_maintenance_reason": maint_reason,
             "account": {
                 "cash_usdc": str(cash.quantize(Decimal("0.01"))),
+                "pusd_usdc": str(pusd_bal.quantize(Decimal("0.01"))) if pusd_bal is not None else None,
+                "available_pusd_usdc": (
+                    str(available_pusd.quantize(Decimal("0.01")))
+                    if available_pusd is not None
+                    else None
+                ),
+                "usdc_e_usdc": str(usdce_bal.quantize(Decimal("0.01"))) if usdce_bal is not None else None,
                 "reserved_usdc": str(reserved.quantize(Decimal("0.01"))),
                 "available_usdc": str(available.quantize(Decimal("0.01"))),
                 "position_value_usdc": str(effective_position_value.quantize(Decimal("0.01"))),
@@ -306,6 +337,7 @@ class DashboardViewBuilder:
         strategies: list[StrategyConfig],
     ) -> dict[str, Any]:
         c = self._c
+        in_maint, maint_reason = evaluate_nex_maintenance_window(now_ts, settings)
         return {
             "ts": now_ts,
             "signer_ready": c.signer.is_ready,
@@ -316,8 +348,16 @@ class DashboardViewBuilder:
             "clob_ws_status": c.clob_ws.status,
             "clob_ws_subscribed_tokens": c.clob_ws.subscribed_count,
             "clob_ws_messages": c.clob_ws.message_count,
+            "clob_ws_seq_gaps": getattr(c.clob_ws, "seq_gap_count", 0),
+            "clob_ws_epoch_changes": getattr(c.clob_ws, "epoch_change_count", 0),
+            "allowance_health": getattr(c, "_allowance_health", None),
+            "nex_maintenance_active": in_maint,
+            "nex_maintenance_reason": maint_reason,
             "account": {
                 "cash_usdc": "0.00",
+                "pusd_usdc": None,
+                "available_pusd_usdc": None,
+                "usdc_e_usdc": None,
                 "reserved_usdc": "0.00",
                 "available_usdc": "0.00",
                 "position_value_usdc": "0.00",

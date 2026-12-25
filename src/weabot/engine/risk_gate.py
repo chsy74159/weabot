@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from ..adapters.ai_sentinel import SentinelAssessment
@@ -10,6 +12,31 @@ from ..config import RuntimeSettings
 from ..domain.models import WeatherEventSpec
 from ..domain.oracle import StationDailyTruth, evaluate_bucket_settlement_state
 from ..domain.orders import OrderIntent, quantize_shares
+
+
+def evaluate_nex_maintenance_window(
+    now_ts: float, settings: RuntimeSettings
+) -> tuple[bool, str]:
+    """Return (in_window, reason) when inside the configured daily NEX UTC maintenance window."""
+    if not settings.nex_maintenance_guard_enabled:
+        return False, ""
+    dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    minute_of_day = dt.hour * 60 + dt.minute + (dt.second / 60.0)
+    base_min = settings.nex_maintenance_utc_hour * 60 + settings.nex_maintenance_utc_minute
+    pre_min = max(0, int(settings.nex_maintenance_pre_cancel_minutes))
+    dur_min = max(5, int(settings.nex_maintenance_duration_minutes))
+    start_min = (base_min - pre_min) % 1440
+    end_min = (base_min + dur_min) % 1440
+    window_len = min(1440, pre_min + dur_min)
+    elapsed = (minute_of_day - start_min) % 1440.0
+    if elapsed < window_len:
+        start_h, start_m = divmod(start_min, 60)
+        end_h, end_m = divmod(end_min, 60)
+        return (
+            True,
+            f"NEX 每日维护窗口保护中 ({start_h:02d}:{start_m:02d}–{end_h:02d}:{end_m:02d} UTC)，暂停自动开仓与挂单",
+        )
+    return False, ""
 
 
 @dataclass(frozen=True)
@@ -35,6 +62,7 @@ class PreTradeRiskGate:
         emergency_halted: bool,
         ai_assessment: SentinelAssessment | None = None,
         is_manual: bool = False,
+        now_ts: float | None = None,
     ) -> RiskDecision:
         city_override = settings.city_overrides.get(intent.city)
         city_cap = (
@@ -56,6 +84,16 @@ class PreTradeRiskGate:
         if intent.side == "BUY":
             if not bot_running and not is_manual:
                 return RiskDecision(False, "策略机器人处于暂停状态", None, city_cap, target_cap)
+
+            if not is_manual and settings.nex_maintenance_guard_enabled:
+                check_ts = (
+                    now_ts
+                    if now_ts is not None
+                    else (intent.created_ts if intent.created_ts > 0 else time.time())
+                )
+                in_maint, maint_reason = evaluate_nex_maintenance_window(check_ts, settings)
+                if in_maint:
+                    return RiskDecision(False, maint_reason, None, city_cap, target_cap)
 
             if event is None or (not event.is_tradable and not is_manual):
                 reason = event.observe_only_reason if event else "未知盘口事件"

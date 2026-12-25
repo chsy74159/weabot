@@ -56,6 +56,11 @@ export const KpiStrip: React.FC<KpiStripProps> = ({
         </div>
         <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-400 font-mono">
           <span>可用 ${acct?.available_usdc ?? '0.00'}</span>
+          {acct?.available_pusd_usdc != null &&
+            acct?.usdc_e_usdc != null &&
+            Number(acct.usdc_e_usdc) > 0 && (
+              <span className="text-amber-300">pUSD ${acct.available_pusd_usdc}</span>
+            )}
           <span>持仓 ${acct?.position_value_usdc ?? '0.00'}</span>
           <span className="text-indigo-300">POL {acct?.pol_balance ?? '0'}</span>
         </div>

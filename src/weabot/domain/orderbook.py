@@ -10,6 +10,8 @@ from typing import Callable, Iterable, Literal
 _ONE = Decimal("1")
 _ZERO = Decimal("0")
 
+DeltaSyncStatus = Literal["APPLIED", "STALE", "GAP", "EPOCH_CHANGED", "NO_SNAPSHOT"]
+
 
 @dataclass(frozen=True)
 class PriceLevel:
@@ -44,7 +46,7 @@ class BinaryTopOfBook:
 
 
 class L2OrderBook:
-    """In-memory L2 orderbook for a single CLOB token_id."""
+    """In-memory L2 orderbook for a single CLOB token_id with NEX epoch/seq sync tracking."""
 
     def __init__(
         self,
@@ -57,33 +59,139 @@ class L2OrderBook:
         self.asks: dict[Decimal, Decimal] = {}
         self.updated_ts: float = 0.0
         self.has_snapshot: bool = False
+        self.epoch: str | None = None
+        self.seq: int | None = None
+        self.server_ts_ms: int = 0
+        self.needs_resync: bool = False
 
     def apply_snapshot(
         self,
         bids: Iterable[tuple[Decimal, Decimal]],
         asks: Iterable[tuple[Decimal, Decimal]],
         ts: float,
-    ) -> None:
-        self.bids = {p: s for p, s in bids if _ZERO < p < _ONE and s > _ZERO}
-        self.asks = {p: s for p, s in asks if _ZERO < p < _ONE and s > _ZERO}
+        *,
+        epoch: str | None = None,
+        seq: int | None = None,
+        server_ts_ms: int | None = None,
+    ) -> bool:
+        """Apply full L2 snapshot with NEX epoch/seq & server timestamp monotonicity guards.
+
+        Returns True if the snapshot was applied (or refreshed updated_ts), False if dropped as stale.
+        """
+        new_bids = {p: s for p, s in bids if _ZERO < p < _ONE and s > _ZERO}
+        new_asks = {p: s for p, s in asks if _ZERO < p < _ONE and s > _ZERO}
+        norm_epoch = str(epoch).strip() if epoch is not None and str(epoch).strip() else None
+        norm_seq = int(seq) if seq is not None else None
+        norm_ts_ms = int(server_ts_ms) if server_ts_ms is not None and int(server_ts_ms) > 0 else 0
+
+        if norm_epoch is not None and norm_seq is not None:
+            if (
+                self.has_snapshot
+                and not self.needs_resync
+                and self.epoch == norm_epoch
+                and self.seq is not None
+                and norm_seq < self.seq
+            ):
+                return False
+            if (
+                self.has_snapshot
+                and not self.needs_resync
+                and self.epoch is not None
+                and self.epoch != norm_epoch
+                and norm_ts_ms > 0
+                and self.server_ts_ms > 0
+                and norm_ts_ms < self.server_ts_ms
+            ):
+                return False
+            self.bids = new_bids
+            self.asks = new_asks
+            self.updated_ts = float(ts)
+            self.has_snapshot = True
+            self.needs_resync = False
+            self.epoch = norm_epoch
+            self.seq = norm_seq
+            if norm_ts_ms > self.server_ts_ms:
+                self.server_ts_ms = norm_ts_ms
+            if self._on_update is not None and self.updated_ts > 0.0:
+                self._on_update(self.token_id, self.updated_ts)
+            return True
+
+        # Unsequenced snapshot (e.g. REST GET /book without epoch/seq)
+        if self.has_snapshot and not self.needs_resync and self.epoch is not None:
+            if norm_ts_ms > 0 and self.server_ts_ms > 0 and norm_ts_ms < self.server_ts_ms:
+                return False
+            if new_bids == self.bids and new_asks == self.asks:
+                # Proactive refresh confirmed identical book: keep WS (epoch, seq) baseline intact.
+                self.updated_ts = float(ts)
+                if norm_ts_ms > self.server_ts_ms:
+                    self.server_ts_ms = norm_ts_ms
+                if self._on_update is not None and self.updated_ts > 0.0:
+                    self._on_update(self.token_id, self.updated_ts)
+                return True
+
+        self.bids = new_bids
+        self.asks = new_asks
         self.updated_ts = float(ts)
         self.has_snapshot = True
+        self.needs_resync = False
+        self.epoch = None
+        self.seq = None
+        if norm_ts_ms > self.server_ts_ms:
+            self.server_ts_ms = norm_ts_ms
         if self._on_update is not None and self.updated_ts > 0.0:
             self._on_update(self.token_id, self.updated_ts)
+        return True
 
-    def invalidate(self) -> None:
-        """Clear cached levels and mark snapshot missing so re-subscription forces REST hydration."""
+    def invalidate(self, *, needs_resync: bool = False) -> None:
+        """Clear cached levels and sync state so re-subscription or resync forces a clean snapshot."""
         self.bids.clear()
         self.asks.clear()
         self.updated_ts = 0.0
         self.has_snapshot = False
+        self.epoch = None
+        self.seq = None
+        self.server_ts_ms = 0
+        self.needs_resync = needs_resync
 
     def apply_price_changes(
         self,
         changes: Iterable[tuple[Literal["BUY", "SELL"], Decimal, Decimal]],
         ts: float,
-    ) -> None:
-        """Apply incremental L2 updates; size <= 0 removes the level."""
+        *,
+        epoch: str | None = None,
+        seq: int | None = None,
+        server_ts_ms: int | None = None,
+    ) -> DeltaSyncStatus:
+        """Apply incremental L2 updates with NEX epoch/seq continuity verification.
+
+        When epoch & seq are provided:
+        - Requires an existing non-dirty snapshot (else returns NO_SNAPSHOT).
+        - Drops duplicate/out-of-order seq <= current seq (returns STALE).
+        - Invalidates the book on epoch switch (EPOCH_CHANGED) or seq jump > seq + 1 (GAP).
+        """
+        norm_epoch = str(epoch).strip() if epoch is not None and str(epoch).strip() else None
+        norm_seq = int(seq) if seq is not None else None
+        norm_ts_ms = int(server_ts_ms) if server_ts_ms is not None and int(server_ts_ms) > 0 else 0
+
+        if norm_epoch is not None and norm_seq is not None:
+            if not self.has_snapshot or self.needs_resync:
+                self.needs_resync = True
+                return "NO_SNAPSHOT"
+            if self.epoch is None or self.seq is None:
+                # Unsequenced REST snapshot cannot safely anchor incremental NEX deltas of unknown base seq.
+                self.invalidate(needs_resync=True)
+                return "NO_SNAPSHOT"
+            else:
+                if norm_epoch != self.epoch:
+                    self.invalidate(needs_resync=True)
+                    return "EPOCH_CHANGED"
+                if norm_seq <= self.seq:
+                    return "STALE"
+                if norm_seq > self.seq + 1:
+                    self.invalidate(needs_resync=True)
+                    return "GAP"
+                self.seq = norm_seq
+
         for side, price, size in changes:
             if price <= _ZERO or price >= _ONE:
                 continue
@@ -93,8 +201,11 @@ class L2OrderBook:
             else:
                 target[price] = size
         self.updated_ts = float(ts)
+        if norm_ts_ms > self.server_ts_ms:
+            self.server_ts_ms = norm_ts_ms
         if self._on_update is not None and self.updated_ts > 0.0:
             self._on_update(self.token_id, self.updated_ts)
+        return "APPLIED"
 
     def sorted_bids(self) -> list[PriceLevel]:
         return [PriceLevel(p, s) for p, s in sorted(self.bids.items(), key=lambda kv: kv[0], reverse=True)]
@@ -342,34 +453,40 @@ class OrderBookHub:
 
     def top_of_book(self, token_id: str) -> BinaryTopOfBook | None:
         book = self._books.get(token_id)
-        if book is None:
+        if book is None or book.needs_resync:
             return None
         c_id = self._pairs.get(token_id)
         c_book = self._books.get(c_id) if c_id else None
+        if c_book is not None and c_book.needs_resync:
+            return None
         return compute_top_of_book(book, c_book)
 
     def effective_asks(self, token_id: str) -> list[PriceLevel]:
         book = self._books.get(token_id)
-        if book is None:
+        if book is None or book.needs_resync:
             return []
         c_id = self._pairs.get(token_id)
         c_book = self._books.get(c_id) if c_id else None
+        if c_book is not None and c_book.needs_resync:
+            return []
         _, asks = synthesize_binary_book(book, c_book)
         return asks
 
     def effective_bids(self, token_id: str) -> list[PriceLevel]:
         book = self._books.get(token_id)
-        if book is None:
+        if book is None or book.needs_resync:
             return []
         c_id = self._pairs.get(token_id)
         c_book = self._books.get(c_id) if c_id else None
+        if c_book is not None and c_book.needs_resync:
+            return []
         bids, _ = synthesize_binary_book(book, c_book)
         return bids
 
-    def invalidate_snapshot(self, token_id: str) -> None:
+    def invalidate_snapshot(self, token_id: str, *, needs_resync: bool = False) -> None:
         book = self._books.get(token_id)
         if book is not None:
-            book.invalidate()
+            book.invalidate(needs_resync=needs_resync)
         self._price_history.pop(token_id, None)
 
     def prune_tokens(self, active_tokens: set[str]) -> None:

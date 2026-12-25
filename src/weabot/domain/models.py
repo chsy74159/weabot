@@ -104,4 +104,5 @@ class OpenPositionView:
     min_order_size: Decimal
     strategy_id: str
     opened_ts: float
+    protocol_version: str = ""
     metadata: dict[str, str] = field(default_factory=dict)

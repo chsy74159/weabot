@@ -392,6 +392,13 @@ class RuntimeSettings(BaseModel):
         default=Decimal("0.82"), gt=Decimal("0.1"), lt=Decimal("0.99")
     )
 
+    # Optional NEX daily maintenance window guard (default OFF; Polymarket NEX ~15:00 UTC 15-60m)
+    nex_maintenance_guard_enabled: bool = False
+    nex_maintenance_utc_hour: int = Field(default=15, ge=0, le=23)
+    nex_maintenance_utc_minute: int = Field(default=0, ge=0, le=59)
+    nex_maintenance_pre_cancel_minutes: int = Field(default=5, ge=0, le=60)
+    nex_maintenance_duration_minutes: int = Field(default=60, ge=5, le=180)
+
     # Optional runtime proxy overrides (None = inherit from .env)
     proxy_enabled: bool | None = None
     proxy_url: str | None = None

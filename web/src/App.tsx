@@ -597,6 +597,53 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* Protocol V2 / ExchangeV3 链上授权异常横幅 */}
+      {signerReady &&
+        snapshot?.allowance_health &&
+        (!snapshot.allowance_health.query_success || !snapshot.allowance_health.healthy) && (
+          <div className="bg-amber-950/90 border-b border-amber-500/50">
+            <div className="max-w-[1440px] mx-auto px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-amber-200 font-medium">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                <span>
+                  {snapshot.allowance_health.query_success
+                    ? 'Protocol V2 / ExchangeV3 链上授权异常：'
+                    : 'Protocol V2 / ExchangeV3 链上授权体检未完成：'}
+                  {snapshot.allowance_health.issues?.length
+                    ? snapshot.allowance_health.issues.join('；')
+                    : 'Polygon RPC 不可用'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshAll(true, true)}
+                className="rounded-lg border border-amber-400/50 bg-amber-900/70 hover:bg-amber-800 px-2.5 py-1 font-medium text-amber-100 transition"
+              >
+                重新体检
+              </button>
+            </div>
+          </div>
+        )}
+
+      {/* NEX 每日维护窗口保护横幅 */}
+      {snapshot?.nex_maintenance_active && (
+        <div className="bg-cyan-950/85 border-b border-cyan-500/40">
+          <div className="max-w-[1440px] mx-auto px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-cyan-200">
+            <div className="flex items-center gap-2 font-medium">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-cyan-400" />
+              <span>{snapshot.nex_maintenance_reason || 'NEX 每日维护窗口保护中，暂停自动开仓与挂单'}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTab('strategies')}
+              className="rounded-lg border border-cyan-400/40 bg-cyan-900/60 hover:bg-cyan-800 px-2.5 py-1 font-medium text-cyan-100 transition"
+            >
+              调整窗口
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 主内容区域：常驻 5 卡 KPI + 聚光灯 + 当前标签页 + 底部实时日志抽屉 */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 py-4">
         <KpiStrip

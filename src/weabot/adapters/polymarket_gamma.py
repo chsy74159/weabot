@@ -269,6 +269,10 @@ class PolymarketGammaAdapter:
 
     def __init__(self, http_factory: HttpClientFactory):
         self._http = http_factory
+        self.last_fetch_ok: bool = True
+        self.last_fetch_all_ok: bool = True
+        self.last_fetch_succeeded_endpoints: int = 0
+        self.last_fetch_total_endpoints: int = 0
 
     async def fetch_events(self) -> list[WeatherEventSpec]:
         client = self._http.get("polymarket")
@@ -280,6 +284,7 @@ class PolymarketGammaAdapter:
         )
         seen_slugs: set[str] = set()
         specs: list[WeatherEventSpec] = []
+        succeeded_endpoints = 0
 
         for url in endpoints:
             try:
@@ -289,6 +294,7 @@ class PolymarketGammaAdapter:
                 items = resp.json()
                 if not isinstance(items, list):
                     continue
+                succeeded_endpoints += 1
                 for raw in items:
                     if not isinstance(raw, dict):
                         continue
@@ -308,6 +314,10 @@ class PolymarketGammaAdapter:
             except Exception as e:
                 cause = f" (cause={e.__cause__!r})" if getattr(e, "__cause__", None) else ""
                 logger.warning(f"[Gamma] Fetch failed ({url}): {type(e).__name__}: {e!r}{cause}")
+        self.last_fetch_total_endpoints = len(endpoints)
+        self.last_fetch_succeeded_endpoints = succeeded_endpoints
+        self.last_fetch_ok = succeeded_endpoints > 0
+        self.last_fetch_all_ok = succeeded_endpoints == len(endpoints)
         return specs
 
     async def fetch_event_by_id(self, event_id: str) -> WeatherEventSpec | None:

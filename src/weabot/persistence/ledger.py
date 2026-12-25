@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import shutil
@@ -29,6 +30,38 @@ from ..domain.orders import (
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
 logger = logging.getLogger("AsyncLedger")
+
+
+def infer_row_protocol_version(
+    protocol_version: str | None,
+    token_id: str | None = "",
+    counter_token_id: str | None = "",
+) -> str:
+    """Return explicit 'v1'/'v2' if set, else infer from sequential Protocol V2 positionIds."""
+    pv = str(protocol_version or "").strip().lower()
+    if pv in ("v1", "v2"):
+        return pv
+    tok = str(token_id or "").strip()
+    ctok = str(counter_token_id or "").strip()
+    if tok.isdigit() and ctok.isdigit():
+        return "v2" if abs(int(tok) - int(ctok)) == 1 else "v1"
+    return ""
+
+
+def is_v2_protocol_row(
+    protocol_version: str | None,
+    token_id: str | None = "",
+    counter_token_id: str | None = "",
+) -> bool:
+    """Return True if a persisted order/position belongs to Protocol V2 (pUSD collateral)."""
+    pv = str(protocol_version or "").strip().lower()
+    if pv == "v2":
+        return True
+    if pv == "v1":
+        return False
+    tok = str(token_id or "").strip()
+    ctok = str(counter_token_id or "").strip()
+    return tok.isdigit() and ctok.isdigit() and abs(int(tok) - int(ctok)) == 1
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -80,6 +113,7 @@ CREATE TABLE IF NOT EXISTS orders (
     error_msg TEXT NOT NULL,
     tick_size TEXT NOT NULL,
     min_order_size TEXT NOT NULL,
+    protocol_version TEXT NOT NULL DEFAULT '',
     metadata_json TEXT NOT NULL,
     created_ts REAL NOT NULL,
     updated_ts REAL NOT NULL
@@ -121,6 +155,7 @@ CREATE TABLE IF NOT EXISTS positions (
     neg_risk INTEGER NOT NULL,
     tick_size TEXT NOT NULL,
     min_order_size TEXT NOT NULL,
+    protocol_version TEXT NOT NULL DEFAULT '',
     strategy_id TEXT NOT NULL,
     opened_ts REAL NOT NULL,
     closed_ts REAL
@@ -205,6 +240,20 @@ class AsyncLedger:
                     if await cur.fetchone() is None:
                         await conn.execute(
                             "INSERT INTO schema_migrations (version, applied_ts) VALUES (1, ?)",
+                            (time.time(),),
+                        )
+                # Schema migration v2: persist protocol_version ('v1'/'v2') on orders & positions
+                for tbl in ("orders", "positions"):
+                    async with conn.execute(f"PRAGMA table_info({tbl})") as cur:
+                        cols = {str(r["name"]) for r in await cur.fetchall()}
+                    if "protocol_version" not in cols:
+                        await conn.execute(
+                            f"ALTER TABLE {tbl} ADD COLUMN protocol_version TEXT NOT NULL DEFAULT ''"
+                        )
+                async with conn.execute("SELECT version FROM schema_migrations WHERE version = 2") as cur:
+                    if await cur.fetchone() is None:
+                        await conn.execute(
+                            "INSERT INTO schema_migrations (version, applied_ts) VALUES (2, ?)",
                             (time.time(),),
                         )
                 async with conn.execute("SELECT id FROM account_state WHERE id = 1") as cur:
@@ -352,6 +401,7 @@ class AsyncLedger:
                 min_order_size=_d(r["min_order_size"]),
                 strategy_id=r["strategy_id"],
                 opened_ts=float(r["opened_ts"]),
+                protocol_version=str(r["protocol_version"] or ""),
             )
             for r in rows
         ]
@@ -393,6 +443,8 @@ class AsyncLedger:
         allow_existing_position_topup: bool = False,
         wallet_cash_usdc: Decimal | None = None,
         wallet_cash_reader: Callable[[], Decimal | None] | None = None,
+        wallet_pusd_usdc: Decimal | None = None,
+        wallet_pusd_reader: Callable[[], Decimal | None] | None = None,
         now_ts: float | None = None,
     ) -> ReserveResult:
         """Atomically verify exposures/quotas, reserve capital, and write SIGNED_PENDING WAL."""
@@ -401,6 +453,19 @@ class AsyncLedger:
         order_id = f"ord_{uuid4().hex[:16]}"
         open_states_list = tuple(OPEN_ORDER_STATES)
         open_ph = ",".join("?" for _ in open_states_list)
+
+        metadata_payload = dict(intent.metadata)
+        if intent.strategy_name and not metadata_payload.get("strategy_name"):
+            metadata_payload["strategy_name"] = intent.strategy_name
+        proto_ver = str(metadata_payload.get("protocol_version") or "").strip().lower()
+        if proto_ver not in ("v1", "v2"):
+            ex_ver_meta = str(metadata_payload.get("exchange_version") or "").strip()
+            if ex_ver_meta == "3":
+                proto_ver = "v2"
+            elif ex_ver_meta == "2":
+                proto_ver = "v1"
+            else:
+                proto_ver = ""
 
         async with self._write_lock:
             await conn.execute("BEGIN IMMEDIATE;")
@@ -550,6 +615,45 @@ class AsyncLedger:
                             None,
                             f"Insufficient unreserved live USDC ({available_live} < {intent.amount_usdc})",
                         )
+                    if proto_ver == "v2" and (
+                        wallet_pusd_reader is not None or wallet_pusd_usdc is not None
+                    ):
+                        eff_wallet_pusd = (
+                            wallet_pusd_reader()
+                            if wallet_pusd_reader is not None
+                            else wallet_pusd_usdc
+                        )
+                        if eff_wallet_pusd is None:
+                            await conn.execute("ROLLBACK;")
+                            return ReserveResult(
+                                False,
+                                None,
+                                "Live wallet pUSD balance unavailable (Fail-Closed)",
+                            )
+                        async with conn.execute(
+                            f"SELECT reserved_usdc, protocol_version, token_id, counter_token_id FROM orders WHERE side = 'BUY' AND state IN ({open_ph})",
+                            open_states_list,
+                        ) as cur:
+                            v2_reserved = sum(
+                                (
+                                    _d(r["reserved_usdc"])
+                                    for r in await cur.fetchall()
+                                    if is_v2_protocol_row(
+                                        r["protocol_version"],
+                                        r["token_id"],
+                                        r["counter_token_id"],
+                                    )
+                                ),
+                                _ZERO,
+                            )
+                        available_pusd = eff_wallet_pusd - v2_reserved
+                        if available_pusd < intent.amount_usdc:
+                            await conn.execute("ROLLBACK;")
+                            return ReserveResult(
+                                False,
+                                None,
+                                f"Insufficient unreserved live pUSD for Protocol V2 ({available_pusd} < {intent.amount_usdc})",
+                            )
                     new_cash = eff_wallet_cash
                     new_reserved = acct_reserved + intent.amount_usdc
 
@@ -624,10 +728,6 @@ class AsyncLedger:
                         )
                     reserved_for_order = _ZERO
 
-                metadata_payload = dict(intent.metadata)
-                if intent.strategy_name and not metadata_payload.get("strategy_name"):
-                    metadata_payload["strategy_name"] = intent.strategy_name
-
                 await conn.execute(
                     """
                     INSERT INTO orders (
@@ -639,9 +739,9 @@ class AsyncLedger:
                         shares_requested, shares_filled, avg_fill_price, fee_usdc,
                         state, neg_risk, post_only, chain_expiration_ts, local_deadline_ts,
                         position_id, reason, error_msg, tick_size, min_order_size,
-                        metadata_json, created_ts, updated_ts
+                        protocol_version, metadata_json, created_ts, updated_ts
                     ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', '0', '0',
-                              'SIGNED_PENDING', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+                              'SIGNED_PENDING', ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         order_id,
@@ -673,6 +773,7 @@ class AsyncLedger:
                         intent.reason,
                         _s(intent.tick_size),
                         _s(intent.min_order_size),
+                        proto_ver,
                         json.dumps(metadata_payload, ensure_ascii=False),
                         ts,
                         ts,
@@ -787,7 +888,7 @@ class AsyncLedger:
         is_final: bool = True,
         clob_order_id: str | None = None,
         now_ts: float | None = None,
-        on_committed: Callable[[Decimal], None] | None = None,
+        on_committed: Callable[..., None] | None = None,
     ) -> Decimal:
         """Apply cumulative execution fill atomically & idempotently to order, fills, positions, and account state.
 
@@ -898,14 +999,16 @@ class AsyncLedger:
                             pos_row = await cur.fetchone()
                         if pos_row is None:
                             pos_id = f"pos_{uuid4().hex[:14]}"
+                            ord_proto = str(ord_row["protocol_version"] or "")
                             await conn.execute(
                                 """
                                 INSERT INTO positions (
                                     position_id, city, station_local_date, event_id, condition_id,
                                     market_id, market_question, bucket_label, token_id, counter_token_id,
                                     outcome, shares, avg_entry_price, cost_basis_usdc, realized_pnl_usdc,
-                                    status, neg_risk, tick_size, min_order_size, strategy_id, opened_ts, closed_ts
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', 'OPEN', ?, ?, ?, ?, ?, NULL)
+                                    status, neg_risk, tick_size, min_order_size, protocol_version,
+                                    strategy_id, opened_ts, closed_ts
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', 'OPEN', ?, ?, ?, ?, ?, ?, NULL)
                                 """,
                                 (
                                     pos_id,
@@ -925,6 +1028,7 @@ class AsyncLedger:
                                     ord_row["neg_risk"],
                                     ord_row["tick_size"],
                                     ord_row["min_order_size"],
+                                    ord_proto,
                                     ord_row["strategy_id"],
                                     ts,
                                 ),
@@ -935,13 +1039,22 @@ class AsyncLedger:
                             new_sh = old_sh + delta_shares
                             new_cost = old_cost + actual_cost
                             new_entry = new_cost / new_sh if new_sh > _ZERO else fill_price
+                            merged_proto = str(pos_row["protocol_version"] or "") or str(
+                                ord_row["protocol_version"] or ""
+                            )
                             await conn.execute(
                                 """
                                 UPDATE positions
-                                SET shares = ?, avg_entry_price = ?, cost_basis_usdc = ?
+                                SET shares = ?, avg_entry_price = ?, cost_basis_usdc = ?, protocol_version = ?
                                 WHERE position_id = ?
                                 """,
-                                (_s(new_sh), _s(new_entry), _s(new_cost), pos_row["position_id"]),
+                                (
+                                    _s(new_sh),
+                                    _s(new_entry),
+                                    _s(new_cost),
+                                    merged_proto,
+                                    pos_row["position_id"],
+                                ),
                             )
                 else:
                     # SELL fill: reduce open position(s) & realize PnL
@@ -1060,7 +1173,17 @@ class AsyncLedger:
                     and ord_row["side"] == "BUY"
                     and actual_cost > _ZERO
                 ):
-                    on_committed(actual_cost)
+                    if len(inspect.signature(on_committed).parameters) >= 2:
+                        on_committed(
+                            actual_cost,
+                            infer_row_protocol_version(
+                                ord_row["protocol_version"],
+                                ord_row["token_id"],
+                                ord_row["counter_token_id"],
+                            ),
+                        )
+                    else:
+                        on_committed(actual_cost)
                 return delta_shares
             except Exception:
                 await conn.execute("ROLLBACK;")
@@ -1222,6 +1345,64 @@ class AsyncLedger:
                 await conn.execute("ROLLBACK;")
                 raise
 
+    async def backfill_protocol_versions(self, market_versions: dict[str, str]) -> int:
+        """Backfill empty protocol_version on open positions & active orders from Gamma market map."""
+        clean = {
+            str(mid): str(pv).strip().lower()
+            for mid, pv in market_versions.items()
+            if mid and str(pv).strip().lower() in ("v1", "v2")
+        }
+        if not clean:
+            return 0
+        read_conn = self._require_read_conn()
+        open_states_list = tuple(OPEN_ORDER_STATES)
+        open_ph = ",".join("?" for _ in open_states_list)
+        pos_updates: list[tuple[str, str]] = []
+        ord_updates: list[tuple[str, str]] = []
+
+        async with read_conn.execute(
+            "SELECT position_id, market_id FROM positions WHERE status = 'OPEN' AND protocol_version = ''"
+        ) as cur:
+            for r in await cur.fetchall():
+                pv = clean.get(str(r["market_id"]))
+                if pv:
+                    pos_updates.append((pv, str(r["position_id"])))
+
+        async with read_conn.execute(
+            f"SELECT order_id, market_id FROM orders WHERE protocol_version = '' AND state IN ({open_ph})",
+            open_states_list,
+        ) as cur:
+            for r in await cur.fetchall():
+                pv = clean.get(str(r["market_id"]))
+                if pv:
+                    ord_updates.append((pv, str(r["order_id"])))
+
+        if not pos_updates and not ord_updates:
+            return 0
+
+        conn = self._require_conn()
+        async with self._write_lock:
+            await conn.execute("BEGIN IMMEDIATE;")
+            try:
+                updated = 0
+                for pv, pos_id in pos_updates:
+                    cur = await conn.execute(
+                        "UPDATE positions SET protocol_version = ? WHERE position_id = ? AND protocol_version = ''",
+                        (pv, pos_id),
+                    )
+                    updated += max(0, cur.rowcount or 0)
+                for pv, order_id in ord_updates:
+                    cur = await conn.execute(
+                        "UPDATE orders SET protocol_version = ? WHERE order_id = ? AND protocol_version = ''",
+                        (pv, order_id),
+                    )
+                    updated += max(0, cur.rowcount or 0)
+                await conn.execute("COMMIT;")
+                return updated
+            except Exception:
+                await conn.execute("ROLLBACK;")
+                raise
+
     async def seed_open_position_for_test(self, pos: OpenPositionView) -> None:
         """Helper used by replay/integration tests to seed a position cleanly."""
         conn = self._require_conn()
@@ -1234,8 +1415,8 @@ class AsyncLedger:
                         position_id, city, station_local_date, event_id, condition_id,
                         market_id, market_question, bucket_label, token_id, counter_token_id,
                         outcome, shares, avg_entry_price, cost_basis_usdc, realized_pnl_usdc,
-                        status, neg_risk, tick_size, min_order_size, strategy_id, opened_ts, closed_ts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', 'OPEN', ?, ?, ?, ?, ?, NULL)
+                        status, neg_risk, tick_size, min_order_size, protocol_version, strategy_id, opened_ts, closed_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0', 'OPEN', ?, ?, ?, ?, ?, ?, NULL)
                     """,
                     (
                         pos.position_id,
@@ -1255,6 +1436,7 @@ class AsyncLedger:
                         1 if pos.neg_risk else 0,
                         _s(pos.tick_size),
                         _s(pos.min_order_size),
+                        str(pos.protocol_version or ""),
                         pos.strategy_id,
                         pos.opened_ts,
                     ),

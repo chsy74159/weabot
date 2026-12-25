@@ -339,6 +339,21 @@ export interface MarketEventView {
   markets: MarketBucketView[];
 }
 
+export interface AllowanceHealthView {
+  query_success: boolean;
+  healthy: boolean;
+  wallet_address: string;
+  exchange_v3: string;
+  position_manager_v2: string;
+  pusd_allowance_v3_is_max: boolean;
+  pusd_allowance_v3_display: string;
+  v2_position_approved_v3: boolean;
+  pusd_allowance_ctf_is_max: boolean;
+  pusd_allowance_negrisk_is_max: boolean;
+  issues: string[];
+  checked_ts?: number;
+}
+
 export interface DashboardSnapshot {
   ts: number;
   signer_ready: boolean;
@@ -349,8 +364,16 @@ export interface DashboardSnapshot {
   clob_ws_status: string;
   clob_ws_subscribed_tokens?: number;
   clob_ws_messages?: number;
+  clob_ws_seq_gaps?: number;
+  clob_ws_epoch_changes?: number;
+  allowance_health?: AllowanceHealthView | null;
+  nex_maintenance_active?: boolean;
+  nex_maintenance_reason?: string;
   account: {
     cash_usdc: string;
+    pusd_usdc?: string | null;
+    available_pusd_usdc?: string | null;
+    usdc_e_usdc?: string | null;
     reserved_usdc: string;
     available_usdc: string;
     position_value_usdc: string;
@@ -538,6 +561,11 @@ export interface RuntimeSettingsData {
   stop_loss_temp_buffer_c: string;
   stop_loss_higher_bid_trigger: string;
   stop_loss_price_ratio: string;
+  nex_maintenance_guard_enabled?: boolean;
+  nex_maintenance_utc_hour?: number;
+  nex_maintenance_utc_minute?: number;
+  nex_maintenance_pre_cancel_minutes?: number;
+  nex_maintenance_duration_minutes?: number;
   proxy_enabled: boolean | null;
   proxy_url: string | null;
   proxy_polymarket: boolean | null;

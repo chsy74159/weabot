@@ -148,6 +148,13 @@ class RuntimeSettingsUpdate(BaseModel):
         default=None, gt=Decimal("0.1"), lt=Decimal("0.99")
     )
 
+    # NEX daily maintenance window guard
+    nex_maintenance_guard_enabled: bool | None = None
+    nex_maintenance_utc_hour: int | None = Field(default=None, ge=0, le=23)
+    nex_maintenance_utc_minute: int | None = Field(default=None, ge=0, le=59)
+    nex_maintenance_pre_cancel_minutes: int | None = Field(default=None, ge=0, le=60)
+    nex_maintenance_duration_minutes: int | None = Field(default=None, ge=5, le=180)
+
     # Proxy overrides
     proxy_enabled: bool | None = None
     proxy_url: str | None = None

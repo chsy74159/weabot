@@ -984,7 +984,8 @@ def test_observed_extremes_continuous_s5_and_cooling_drawdown() -> None:
     )
     assert exits_no_false_cool == []
 
-    # 2c. Inter-hour 6-hour max remark (10350 -> 35.0°C) raises obs_max_u to 35 - 0.5 = 34.5°C
+    # 2c. METAR 6-hour max remark (10350 -> 35.0°C) must NOT raise settlement truth or obs_max_u,
+    # whereas an official daily_max_settlement (e.g. HKO) raises obs_max_u to 35 - 0.5 = 34.5°C.
     r_rmk6h = build_observation_reading(
         obs_ts=int(t_1300),
         reported_temp_c=Decimal("34"),
@@ -994,9 +995,23 @@ def test_observed_extremes_continuous_s5_and_cooling_drawdown() -> None:
     truth_rmk6h = build_station_daily_truth(
         st, [r_rmk6h], target_date=date(2026, 8, 10), now_ts=t_1300
     )
-    assert truth_rmk6h.max_lower_bound == 35
+    assert truth_rmk6h.max_lower_bound == 34
     obs_max_6h, _, _ = _compute_observed_extremes(st, truth_rmk6h)
-    assert obs_max_6h == Decimal("34.5")
+    assert obs_max_6h == Decimal("33.8")
+
+    r_daily_max = build_observation_reading(
+        obs_ts=int(t_1300),
+        reported_temp_c=Decimal("33.8"),
+        settlement_unit="C",
+        raw_metar="HKO 202608101300 HKT HK Observatory 33.8C (Max 35.0C / Min 28.0C)",
+        daily_max_settlement=35,
+    )
+    truth_daily_max = build_station_daily_truth(
+        st, [r_daily_max], target_date=date(2026, 8, 10), now_ts=t_1300
+    )
+    assert truth_daily_max.max_lower_bound == 35
+    obs_max_daily, _, _ = _compute_observed_extremes(st, truth_daily_max)
+    assert obs_max_daily == Decimal("34.5")
 
     # 2d. S5 proximity: plain whole-degree 34°C (gap=0.50) gets 0; 34.1°C (gap=0.40) gets 10; 34.3°C (gap=0.20) gets 15
     r_whole_34 = build_observation_reading(

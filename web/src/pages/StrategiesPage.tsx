@@ -274,6 +274,23 @@ export const StrategiesPage: React.FC<StrategiesPageProps> = ({ onToast }) => {
         stop_loss_temp_buffer_c: runtime.stop_loss_temp_buffer_c,
         stop_loss_higher_bid_trigger: runtime.stop_loss_higher_bid_trigger,
         stop_loss_price_ratio: runtime.stop_loss_price_ratio,
+        nex_maintenance_guard_enabled: Boolean(runtime.nex_maintenance_guard_enabled),
+        nex_maintenance_utc_hour: Math.min(
+          23,
+          Math.max(0, Math.trunc(Number(runtime.nex_maintenance_utc_hour ?? 15))),
+        ),
+        nex_maintenance_utc_minute: Math.min(
+          59,
+          Math.max(0, Math.trunc(Number(runtime.nex_maintenance_utc_minute ?? 0))),
+        ),
+        nex_maintenance_pre_cancel_minutes: Math.min(
+          60,
+          Math.max(0, Math.trunc(Number(runtime.nex_maintenance_pre_cancel_minutes ?? 5))),
+        ),
+        nex_maintenance_duration_minutes: Math.min(
+          180,
+          Math.max(5, Math.trunc(Number(runtime.nex_maintenance_duration_minutes ?? 60))),
+        ),
       });
       setRuntime(res.runtime);
       onToast(`${subTab === 'highest' ? '高温盘' : '低温盘'}风控与增强参数已保存`);
